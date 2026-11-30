@@ -8,6 +8,8 @@ pub const SPEC_BINS: usize = FFT / 2;
 pub const FLOOR_DB: f32 = -90.0;
 /// Number of log-spaced bars of the average spectrum.
 pub const SPECTRUM_BARS: usize = 160;
+/// Number of points of the live analyser curve.
+pub const LIVE_BANDS: usize = 120;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -93,6 +95,169 @@ pub fn heat(v: u8) -> [u8; 3] {
     let (a, b) = (STOPS[i - 1], STOPS[i]);
     let k = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
     [0, 1, 2].map(|c| (a.1[c] + (b.1[c] - a.1[c]) * k) as u8)
+}
+
+/// Loudness under the playhead: `peaks` holds one amplitude per time slice, `t` is 0..1 through the sound.
+pub fn pulse_k(peaks: &[f32], t: f32) -> f32 {
+    if peaks.is_empty() {
+        return 0.0;
+    }
+    let i = (t.clamp(0.0, 1.0) * peaks.len() as f32) as usize;
+    peaks[i.min(peaks.len() - 1)].clamp(0.0, 1.0)
+}
+
+/// The accent pushed toward warm white by `k` (0 quiet .. 1 loud); `strength` caps the push.
+/// Session-only colour math: the stored accent never changes.
+pub fn pulse_rgb(base: [u8; 3], k: f32, strength: f32) -> [u8; 3] {
+    const HOT: [f32; 3] = [255.0, 244.0, 230.0];
+    let k = k.clamp(0.0, 1.0) * strength.clamp(0.0, 1.0);
+    [0, 1, 2].map(|c| (base[c] as f32 + (HOT[c] - base[c] as f32) * k).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Instantaneous spectral centroid (Hz) at time `t` (0..1), read from the nearest spectrogram column.
+pub fn live_centroid_hz(spectrogram: &[u8], cols: usize, rate: u32, t: f32) -> f32 {
+    if cols == 0 || rate == 0 || spectrogram.len() < cols * SPEC_BINS {
+        return 0.0;
+    }
+    let c = ((t.clamp(0.0, 1.0) * cols as f32) as usize).min(cols - 1);
+    let col = &spectrogram[c * SPEC_BINS..(c + 1) * SPEC_BINS];
+    let bin_hz = rate as f64 / FFT as f64;
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for (k, &v) in col.iter().enumerate() {
+        if v == 0 {
+            continue;
+        }
+        let p = 10f64.powf((v as f64 / 255.0 * -FLOOR_DB as f64 + FLOOR_DB as f64) / 10.0);
+        num += k as f64 * bin_hz * p;
+        den += p;
+    }
+    if den > 0.0 { (num / den) as f32 } else { 0.0 }
+}
+
+/// Linearly resamples a dB curve (e.g. `spectrum_db` at `SPECTRUM_BARS`) to `len` bands on the same axis.
+pub fn resample_db(src: &[f32], len: usize) -> Vec<f32> {
+    if src.is_empty() || len == 0 {
+        return Vec::new();
+    }
+    if src.len() == len {
+        return src.to_vec();
+    }
+    if src.len() == 1 || len == 1 {
+        return vec![src[0]; len];
+    }
+    let last = src.len() - 1;
+    (0..len)
+        .map(|i| {
+            let pos = i as f32 * last as f32 / (len - 1) as f32;
+            let a = (pos.floor() as usize).min(last);
+            let b = (a + 1).min(last);
+            let fr = pos - a as f32;
+            src[a] * (1.0 - fr) + src[b] * fr
+        })
+        .collect()
+}
+
+/// HSV (0..1) to 8-bit sRGB.
+pub fn hsv_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let (h, s, v) = (h.rem_euclid(1.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+    let i = (h * 6.0).floor() as usize % 6;
+    let fr = h * 6.0 - (h * 6.0).floor();
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - fr * s), v * (1.0 - (1.0 - fr) * s));
+    let (r, g, b) = match i {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8]
+}
+
+fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    let s = if max > 1e-6 { d / max } else { 0.0 };
+    (h, s, max)
+}
+
+/// Colour for Reactive mode from live loudness (0..1) and spectral centroid (Hz).
+pub fn reactive_rgb(palette: crate::settings::ReactivePalette, base: [u8; 3], loud: f32, centroid_hz: f32, nyquist: f32) -> [u8; 3] {
+    use crate::settings::ReactivePalette;
+    let loud = loud.clamp(0.0, 1.0);
+    let lo = 80f32.ln();
+    let hi = nyquist.clamp(2000.0, 12000.0).ln();
+    let c = if centroid_hz > 0.0 { ((centroid_hz.max(80.0).ln() - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
+    match palette {
+        ReactivePalette::Spectrum => hsv_rgb(0.02 + c * 0.76, 0.82 - 0.14 * loud, 0.45 + 0.55 * loud),
+        ReactivePalette::Thermal => {
+            const STOPS: [(f32, [f32; 3]); 5] = [
+                (0.0, [48.0, 32.0, 110.0]),
+                (0.28, [185.0, 38.0, 95.0]),
+                (0.55, [240.0, 110.0, 32.0]),
+                (0.82, [255.0, 200.0, 70.0]),
+                (1.0, [255.0, 245.0, 220.0]),
+            ];
+            let t = (0.6 * loud + 0.4 * c).clamp(0.0, 1.0);
+            let i = STOPS.iter().position(|s| s.0 >= t).unwrap_or(STOPS.len() - 1).max(1);
+            let (a, b) = (STOPS[i - 1], STOPS[i]);
+            let k = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+            [0, 1, 2].map(|ch| (a.1[ch] + (b.1[ch] - a.1[ch]) * k).round().clamp(0.0, 255.0) as u8)
+        }
+        ReactivePalette::Neon => hsv_rgb(0.50 + c * 0.38, 0.88 - 0.12 * loud, 0.50 + 0.50 * loud),
+        ReactivePalette::Accent => {
+            let (h, s, v) = rgb_to_hsv(base);
+            let shifted = hsv_rgb(h + (c - 0.4) * 0.25, (s * 0.9 + 0.1).clamp(0.0, 1.0), (v * 0.6 + 0.4 * loud).clamp(0.35, 1.0));
+            pulse_rgb(shifted, loud, 0.45)
+        }
+    }
+}
+
+/// A smoothed log-spaced spectrum at time `t` (0..1 through the sound), in dB, read from the nearest
+/// spectrogram column. Empty when there are no columns. Powers are averaged, like the mean spectrum.
+pub fn live_curve(spectrogram: &[u8], cols: usize, rate: u32, t: f32) -> Vec<f32> {
+    if cols == 0 || rate == 0 || spectrogram.len() < cols * SPEC_BINS {
+        return Vec::new();
+    }
+    let c = ((t.clamp(0.0, 1.0) * cols as f32) as usize).min(cols - 1);
+    let col = &spectrogram[c * SPEC_BINS..(c + 1) * SPEC_BINS];
+    let power = |v: u8| 10f64.powf((v as f64 / 255.0 * -FLOOR_DB as f64 + FLOOR_DB as f64) / 10.0);
+    let bin_hz = rate as f32 / FFT as f32;
+    let (lo, hi) = (20f32.ln(), (rate as f32 / 2.0).max(40.0).ln());
+    let mut bands: Vec<f32> = (0..LIVE_BANDS)
+        .map(|b| {
+            let f0 = (lo + (hi - lo) * b as f32 / LIVE_BANDS as f32).exp();
+            let f1 = (lo + (hi - lo) * (b + 1) as f32 / LIVE_BANDS as f32).exp();
+            let (b0, b1) = (f0 / bin_hz, f1 / bin_hz);
+            let p = if b1 - b0 < 1.0 {
+                // narrower than one FFT bin: interpolate between the neighbouring bins instead of repeating one
+                let mid = (0.5 * (b0 + b1)).min((SPEC_BINS - 1) as f32);
+                let (m, fr) = (mid as usize, mid.fract() as f64);
+                power(col[m]) * (1.0 - fr) + power(col[(m + 1).min(SPEC_BINS - 1)]) * fr
+            } else {
+                let (k0, k1) = ((b0 as usize).min(SPEC_BINS - 1), (b1.ceil() as usize).min(SPEC_BINS));
+                col[k0..k1.max(k0 + 1)].iter().map(|&v| power(v)).sum::<f64>() / (k1.max(k0 + 1) - k0) as f64
+            };
+            db(p.sqrt() as f32).max(FLOOR_DB)
+        })
+        .collect();
+    // one 3-tap pass so the curve reads like an analyser, not raw bins
+    let s = bands.clone();
+    for b in 0..LIVE_BANDS {
+        bands[b] = (s[b.saturating_sub(1)] + 2.0 * s[b] + s[(b + 1).min(LIVE_BANDS - 1)]) * 0.25;
+    }
+    bands
 }
 
 /// Analyses interleaved 16-bit samples (`channels` per frame). `None` when there are no samples.
@@ -264,5 +429,66 @@ mod tests {
     fn the_heat_ramp_runs_dark_to_bright() {
         let (a, b) = (heat(0), heat(255));
         assert!(a.iter().map(|&x| x as u32).sum::<u32>() < 60 && b.iter().map(|&x| x as u32).sum::<u32>() > 700);
+    }
+
+    #[test]
+    fn pulse_follows_the_loud_slice() {
+        assert_eq!(pulse_k(&[], 0.5), 0.0);
+        let peaks = vec![0.0, 0.0, 1.0, 0.0];
+        assert!((pulse_k(&peaks, 0.6) - 1.0).abs() < 1e-6);
+        assert!((pulse_k(&peaks, 0.1) - 0.0).abs() < 1e-6);
+        assert!((pulse_k(&peaks, 2.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pulse_leaves_the_accent_alone_when_quiet() {
+        let base = [90u8, 170, 255];
+        assert_eq!(pulse_rgb(base, 0.0, 0.65), base);
+        assert_eq!(pulse_rgb(base, 1.0, 0.0), base);
+        let hot = pulse_rgb(base, 1.0, 1.0);
+        assert!(hot.iter().map(|&x| x as u32).sum::<u32>() > base.iter().map(|&x| x as u32).sum::<u32>());
+        assert_eq!(hot, [255, 244, 230]);
+    }
+
+    #[test]
+    fn live_curve_reads_the_playhead_column() {
+        // two columns: silence, then full-scale
+        let mut spec = vec![0u8; 2 * SPEC_BINS];
+        for v in spec[SPEC_BINS..].iter_mut() {
+            *v = 255;
+        }
+        let quiet = live_curve(&spec, 2, 44100, 0.1);
+        let loud = live_curve(&spec, 2, 44100, 0.9);
+        assert_eq!((quiet.len(), loud.len()), (LIVE_BANDS, LIVE_BANDS));
+        assert!(quiet.iter().all(|&d| d <= FLOOR_DB + 1.0), "{:?}", &quiet[..4]);
+        assert!(loud.iter().all(|&d| d > -1.0), "{:?}", &loud[..4]);
+        assert!(live_curve(&[], 0, 44100, 0.5).is_empty());
+        assert!(live_curve(&spec[..SPEC_BINS], 2, 44100, 0.5).is_empty());
+    }
+
+    #[test]
+    fn live_centroid_and_reactive_track_frequency_and_loudness() {
+        let mut spec = vec![0u8; 2 * SPEC_BINS];
+        // column 0: low bin (~215 Hz); column 1: high bin (~6900 Hz)
+        spec[5] = 220;
+        spec[SPEC_BINS + 160] = 220;
+        let lo = live_centroid_hz(&spec, 2, 44100, 0.1);
+        let hi = live_centroid_hz(&spec, 2, 44100, 0.9);
+        assert!(lo > 100.0 && lo < 400.0, "{lo}");
+        assert!(hi > 5000.0 && hi < 9000.0, "{hi}");
+        let base = [90u8, 170, 255];
+        for p in [
+            crate::settings::ReactivePalette::Spectrum,
+            crate::settings::ReactivePalette::Thermal,
+            crate::settings::ReactivePalette::Neon,
+            crate::settings::ReactivePalette::Accent,
+        ] {
+            let a = reactive_rgb(p, base, 0.2, lo, 22050.0);
+            let b = reactive_rgb(p, base, 0.95, hi, 22050.0);
+            assert_ne!(a, b);
+        }
+        let r = resample_db(&[-60.0, -30.0, 0.0], 5);
+        assert_eq!(r.len(), 5);
+        assert!((r[2] + 30.0).abs() < 1e-4);
     }
 }

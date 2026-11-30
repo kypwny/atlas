@@ -61,7 +61,10 @@ usage:
                                                       Start the map with devmap MAP (or map MAP)
   atlas --zonewalk iw3|iw4|iw5|t6|nx1 FILE|FOLDER [-v] [--dump DIR]   walk the assets of Call of Duty 4, MW2, MW3 or Black Ops II zones (--t6walk = t6)
   atlas --nx1info FILE.ff...   the container of Future Warfare (NX1) Xbox 360 fastfiles and their assets by type
-  atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT]   the loaded sounds of Call of Duty 4, Modern Warfare 2 and 3 zones as WAV (search words: length:>2 rate:44100 !name)
+  atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT]   loaded zone sounds as WAV, plus streamed .iwd/.sabs sounds for a folder (search words: length:>2 rate:44100 !name)
+  atlas --sabinfo GAME_FOLDER|FILE.sabs   list sound bank entries (stream_key, codec, rate, size)
+  atlas --hashpkg GAME_FOLDER [HASH|NAME...]   list hash_pkg/*.cdb databases and resolve hashes (BO7/MW19+/Vanguard/WZM name lookup)
+  atlas --newinfo GAME_FOLDER [FILE]   detect the newer title and probe a blob as XModel/XAnim/GfxImage/Material/GfxWorld
   atlas --fxdump GAME_FOLDER ZONE.ff [NAME_PART]   the effects of a Call of Duty Online zone, element by element (spawn, life, velocity and visual samples)
   atlas --fxrender GAME_FOLDER ZONE.ff EFFECT OUT.png [--at MS,MS,...] [--size W,H] [--dist D] [--forward x|up] [--index MODEL_INDEX.tsv] [--no-images]
                                           play an effect without a window and write the frames at the given times side by side
@@ -149,8 +152,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("--animframe") => animframe(&args[1..]),
+        Some("--animdump") => animdump(&args[1..]),
         Some("--fxdump") => fxdump(&args[1..]),
         Some("--fxrender") => fxrender(&args[1..]),
+        Some("--skeldump") => skeldump(&args[1..]),
         Some("--replayreport") => {
             let root = path_arg(&args, 1)?;
             let key = zone::export::find_key(&root)?;
@@ -316,7 +321,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("--exportsound") => {
-            // atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT]: the loaded sounds of Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 zones as WAV
+            // atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT]: loaded zone sounds as WAV, plus streamed .iwd/.sabs sounds when given a folder
             let (input, out) = (path_arg(&args, 1)?, path_arg(&args, 2)?);
             let filter = args.iter().position(|a| a == "--filter").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
             let t = Instant::now();
@@ -337,7 +342,99 @@ fn main() -> Result<()> {
                     Err(e) => eprintln!("{}: {e:#}", f.display()),
                 }
             }
+            if input.is_dir() {
+                // streamed sounds: .sabs banks (hash_pkg-resolved) + audio blobs in .iwd archives
+                let streamed = atlas::sound::read_streamed(&input);
+                let keep: Vec<&atlas::sound::Sound> = streamed.iter().filter(|s| q.matches(&s.name.to_lowercase(), |p| atlas::sound::property(s, p))).collect();
+                skipped += streamed.len() - keep.len();
+                written += atlas::sound::write_all(&keep, &out)?;
+                if !streamed.is_empty() {
+                    zones += 1;
+                }
+            }
             println!("{zones} zones, {written} sounds -> {} ({skipped} filtered out, {:.1}s)", out.display(), t.elapsed().as_secs_f32());
+            Ok(())
+        }
+        Some("--hashpkg") => {
+            // atlas --hashpkg GAME_FOLDER [HASH_OR_NAME...]: list hash_pkg/*.cdb databases and resolve hashes/names via FNV-1a variants
+            let root = path_arg(&args, 1)?;
+            let pkg = atlas::hashpkg::HashPkg::open(&root)?;
+            if args.len() <= 2 {
+                for f in &pkg.files {
+                    println!("{f}");
+                }
+                println!("{} databases under {}", pkg.files.len(), root.join("hash_pkg").display());
+                return Ok(());
+            }
+            for q in &args[2..] {
+                if let Some(n) = pkg.lookup_name(q) {
+                    println!("{q} -> {n}");
+                    continue;
+                }
+                let h = q.strip_prefix("0x").or_else(|| q.strip_prefix("0X")).and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| q.parse::<u64>().ok());
+                match h.and_then(|h| pkg.lookup_hash(h)) {
+                    Some(n) => println!("{q} -> {n}"),
+                    None => println!("{q}: no match"),
+                }
+            }
+            Ok(())
+        }
+        Some("--newinfo") => {
+            // atlas --newinfo GAME_FOLDER [FILE]: detect the newer title (BO7/MW19-23/Vanguard/WZM) and probe XModel/XAnim/GfxImage/Material/GfxWorld blobs
+            let root = path_arg(&args, 1)?;
+            let t = atlas::zone::newtitles::detect_title(&root);
+            println!("{}: {} [{}] packages {:?} hash {:?}", root.display(), t.display, t.module, t.packages, t.hash_dbs);
+            println!("quirks: {}", t.quirks.join("; "));
+            println!("closure: {} functions, {} lines", t.closure.0, t.closure.1);
+            if let Some(f) = args.get(2) {
+                let b = std::fs::read(f).with_context(|| f.to_string())?;
+                let mw7 = t.module == "modern_warfare_7";
+                match atlas::zone::newtitles::probe_xmodel(&b) {
+                    Ok((p, i)) => println!("xmodel: parents={p} indices={i}"),
+                    Err(e) => println!("xmodel: {e:#}"),
+                }
+                match atlas::zone::newtitles::probe_xanim(&b) {
+                    Ok((fr, bo)) => println!("xanim: frames={fr} bones={bo}"),
+                    Err(e) => println!("xanim: {e:#}"),
+                }
+                match atlas::zone::newtitles::probe_image(&b, mw7) {
+                    Ok(p) => println!("image: {p:?}"),
+                    Err(e) => println!("image: {e:#}"),
+                }
+                match atlas::zone::newtitles::probe_material(&b) {
+                    Ok(s) => println!("material techset: {s}"),
+                    Err(e) => println!("material: {e:#}"),
+                }
+                match atlas::zone::newtitles::probe_gfxworld(&b) {
+                    Ok(l) => println!("gfxworld lumps: {l}"),
+                    Err(e) => println!("gfxworld: {e:#}"),
+                }
+            } else {
+                println!("pass a file to probe it as xmodel/xanim/image/material/gfxworld");
+            }
+            Ok(())
+        }
+        Some("--sabinfo") => {
+            // atlas --sabinfo GAME_FOLDER|FILE.sabs: list sound bank entries (stream_key, codec, rate, size)
+            let input = path_arg(&args, 1)?;
+            let files = if input.is_file() { vec![input.clone()] } else { atlas::sab::discover(&input) };
+            if files.is_empty() {
+                anyhow::bail!("no .sabs banks under {}", input.display());
+            }
+            for f in files {
+                match atlas::sab::Sab::open(&f) {
+                    Ok(b) => {
+                        println!("{}: {} entries", f.display(), b.entries.len());
+                        for e in b.entries.iter().take(40) {
+                            println!("  {:016x} hash {:016x} codec {:#x} {}ch {}Hz {} bytes", e.stream_key, e.name_hash, e.codec, e.channels, e.rate, e.size);
+                        }
+                        if b.entries.len() > 40 {
+                            println!("  ... and {} more", b.entries.len() - 40);
+                        }
+                    }
+                    Err(e) => eprintln!("{}: {e:#}", f.display()),
+                }
+            }
             Ok(())
         }
         Some("--t6info") => {
@@ -366,6 +463,10 @@ fn main() -> Result<()> {
         Some("--zonewalk") => zone::schema_walk::command(None, &args[1..]),
         Some("--t6export") => atlas::export::t6::command(&args[1..]),
         Some("--hqinfo") => zone::hq::command(&args[1..]),
+        Some("--s1info") => zone::s1::command(&args[1..]),
+        Some("--s1dump") => zone::s1::command_dump(&args[1..]),
+        Some("--iw7info") => zone::iw7::command(&args[1..]),
+        Some("--iw7dump") => zone::iw7::command_dump(&args[1..]),
         Some("--hash") => atlas::hashindex::command(&args[1..]),
         Some("--convertzone") => zone::convert_cli::command(&args[1..]),
         Some("--exportmap") => zone::export_map::command(&args[1..]),
@@ -1247,6 +1348,51 @@ fn dumpshaders(args: &[String]) -> Result<()> {
         }
     }
     println!("{written} shader programs written to {dir}");
+    Ok(())
+}
+
+/// `--animdump ANIMS.tsv ANIM [FRAME,...]`: every bone track of one animation as text (key count, value at each frame).
+fn animdump(args: &[String]) -> Result<()> {
+    use atlas::anim::{RawAnim, Rotation, Translation};
+    use std::io::{BufRead, BufReader};
+    let (Some(anims), Some(anim_name)) = (args.first(), args.get(1)) else { bail!("--animdump ANIMS.tsv ANIM [FRAME,...]") };
+    let raw = BufReader::new(std::fs::File::open(anims)?)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|l| RawAnim::from_line(&l).filter(|a| a.name == *anim_name))
+        .with_context(|| format!("animation {anim_name} not in {anims}"))?;
+    let anim = raw.decode()?;
+    let frames: Vec<f32> = match args.get(2) {
+        Some(f) => f.split(',').filter_map(|x| x.parse().ok()).collect(),
+        None => vec![0.0, anim.num_frames as f32],
+    };
+    println!("anim {} frames {} rate {} looped {} type {} bones {}", anim.name, anim.num_frames as u32 + 1, anim.frame_rate, anim.looped, anim.asset_type, anim.tracks.len());
+    for t in &anim.tracks {
+        let rk = match &t.rot { Rotation::None => 0, Rotation::Keys { q, .. } => q.len() };
+        let tk = match &t.trans { Translation::None => 0, Translation::Keys { v, .. } => v.len() };
+        let mut line = format!("bone	{}	{rk}	{tk}", t.name);
+        for &f in &frames {
+            let r = t.rotation_at(f).map(|q| format!("{:.5},{:.5},{:.5},{:.5}", q[0], q[1], q[2], q[3])).unwrap_or("-".into());
+            let v = t.translation_at(f).map(|v| format!("{:.4},{:.4},{:.4}", v[0], v[1], v[2])).unwrap_or("-".into());
+            line += &format!("	{r}	{v}");
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `--skeldump MODEL_INDEX.tsv MODEL`: the model's bones (parent, local rotation x,y,z,w and position).
+fn skeldump(args: &[String]) -> Result<()> {
+    let (Some(index), Some(name)) = (args.first(), args.get(1)) else { bail!("--skeldump MODEL_INDEX.tsv MODEL") };
+    let index = modelindex::ModelIndex::load(&PathBuf::from(index))?;
+    let m = index.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)).with_context(|| format!("no model {name} in the index"))?;
+    let skel = m.skeleton.as_ref().context("the index has no skeleton for this model")?;
+    for (i, n) in skel.names.iter().enumerate() {
+        let (q, v) = skel.local[i];
+        let p = skel.parents[i];
+        let pn = if p >= 0 { skel.names[p as usize].as_str() } else { "-" };
+        println!("skel	{n}	{pn}	{:.5},{:.5},{:.5},{:.5}	{:.4},{:.4},{:.4}", q[0], q[1], q[2], q[3], v[0], v[1], v[2]);
+    }
     Ok(())
 }
 

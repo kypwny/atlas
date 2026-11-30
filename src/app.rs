@@ -367,7 +367,7 @@ struct App {
     scroll_to: Option<usize>,
     games_open: bool,
     log_open: bool,
-    game_cache: workflow::KnownGames,
+    games: workflow::GamesState,
     maps: workflow::MapsState,
     data: datatab::DataState,
     sounds: soundtab::SoundState,
@@ -438,7 +438,7 @@ impl App {
             scroll_to: None,
             games_open: false,
             log_open: false,
-            game_cache: Default::default(),
+            games: Default::default(),
             maps: Default::default(),
             data: Default::default(),
             sounds: Default::default(),
@@ -459,6 +459,7 @@ impl App {
             if let Some(p) = crate::settings::config_path() {
                 app.settings = Settings::load(&p);
             }
+            app.games.load_cache();
         }
         if let Ok(ui) = crate::config::env_var("UI") {
             for part in ui.split(',') {

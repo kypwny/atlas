@@ -32,6 +32,10 @@ pub const VERSION_QA: u32 = 423;
 pub const VERSION_319: u32 = 461;
 /// Black Ops II (`TAff0100`).
 pub const VERSION_BO2: u32 = 147;
+/// Advanced Warfare (`S1ffu100`).
+pub const VERSION_AW: u32 = 1838;
+/// Infinite Warfare (`IWff0100`).
+pub const VERSION_IW7: u32 = 1619;
 
 /// Which header family a fastfile belongs to (from its magic).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +45,9 @@ pub enum Family {
     Iw,
     /// `TAff0100`: Treyarch (Black Ops II here).
     Treyarch,
+    /// `S1ffu100` / `S1ff0100`: the Sledgehammer/Infinity Ward container of Advanced Warfare, Modern
+    /// Warfare Remastered and Infinite Warfare. `zone::s1` reads the unsigned (`u100`) form.
+    S1,
 }
 
 /// What a fastfile version belongs to, and whether the zone replay (model index) can read it.
@@ -62,8 +69,12 @@ pub fn version_info(family: Family, version: u32) -> VersionInfo {
         (Family::Iw, VERSION_QA) => ("Call of Duty Online QA 3.3.3.3", true),
         (Family::Iw, VERSION_319) => ("Call of Duty Online 3.19", true),
         (Family::Iw, 253) => ("Modern Warfare 2 development build (Xbox 360)", false),
+        (Family::Iw, VERSION_IW7) => ("Infinite Warfare", false),
         (Family::Iw, _) => ("Infinity Ward engine, unknown build", false),
         (Family::Treyarch, VERSION_BO2) => ("Black Ops II", false),
+        (Family::S1, 66) => ("Modern Warfare Remastered", false),
+        (Family::S1, VERSION_AW) => ("Advanced Warfare", false),
+        (Family::S1, _) => ("Sledgehammer/Infinity Ward S1 engine, unknown build", false),
         (Family::Treyarch, _) => ("Treyarch, unknown game", false),
     };
     VersionInfo { build, replay }
@@ -87,6 +98,8 @@ pub fn peek(path: &Path) -> Result<Peek> {
         b"IWffu100" | b"IWffa100" => (Family::Iw, false),
         // Treyarch's header has no signed/unsigned split in the magic
         b"TAff0100" => (Family::Treyarch, false),
+        b"S1ffu100" => (Family::S1, false),
+        b"S1ff0100" => (Family::S1, true),
         other => bail!("not a known fastfile ({:?})", String::from_utf8_lossy(other)),
     };
     let le = u32::from_le_bytes(head[8..12].try_into().unwrap());
@@ -337,6 +350,17 @@ mod peek_tests {
         let q = temp("b.ff", &unsigned);
         assert_eq!(peek(&q).unwrap(), Peek { family: Family::Iw, signed: false, big_endian: false, version: VERSION_QA });
         assert!(version_info(Family::Iw, VERSION_QA).replay && version_info(Family::Iw, VERSION_319).replay && version_info(Family::Iw, VERSION_C1).replay);
+        // S1 family: Advanced Warfare, Modern Warfare Remastered (and the h1-mod/hmw-mod mods).
+        let mut s1u = b"S1ffu100".to_vec();
+        s1u.extend_from_slice(&66u32.to_le_bytes());
+        assert_eq!(peek(&temp("f.ff", &s1u)).unwrap(), Peek { family: Family::S1, signed: false, big_endian: false, version: 66 });
+        let mut s1s = b"S1ff0100".to_vec();
+        s1s.extend_from_slice(&VERSION_AW.to_le_bytes());
+        let s = peek(&temp("g.ff", &s1s)).unwrap();
+        assert_eq!((s.family, s.signed, s.version), (Family::S1, true, VERSION_AW));
+        assert_eq!(version_info(Family::S1, 66).build, "Modern Warfare Remastered");
+        assert_eq!(version_info(s.family, s.version).build, "Advanced Warfare");
+        assert_eq!(version_info(Family::Iw, VERSION_IW7).build, "Infinite Warfare");
         let mut ta = b"TAff0100".to_vec();
         ta.extend_from_slice(&147u32.to_le_bytes());
         let t = peek(&temp("e.ff", &ta)).unwrap();

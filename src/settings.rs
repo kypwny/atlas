@@ -34,6 +34,191 @@ impl GridBackground {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoundVisual {
+    #[default]
+    Waveform,
+    Spectrogram,
+    Spectrum,
+    ProQ,
+    Loudness,
+}
+
+impl SoundVisual {
+    pub const ALL: [(SoundVisual, &'static str); 5] = [
+        (SoundVisual::Waveform, "Waveform"),
+        (SoundVisual::Spectrogram, "Spectrogram"),
+        (SoundVisual::Spectrum, "Spectrum"),
+        (SoundVisual::ProQ, "Pro-Q"),
+        (SoundVisual::Loudness, "Loudness"),
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            SoundVisual::Waveform => "waveform",
+            SoundVisual::Spectrogram => "spectrogram",
+            SoundVisual::Spectrum => "spectrum",
+            SoundVisual::ProQ => "proq",
+            SoundVisual::Loudness => "loudness",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "waveform" => Some(SoundVisual::Waveform),
+            "spectrogram" => Some(SoundVisual::Spectrogram),
+            "spectrum" => Some(SoundVisual::Spectrum),
+            "proq" | "pro-q" | "analyser" | "analyzer" => Some(SoundVisual::ProQ),
+            "loudness" | "envelope" => Some(SoundVisual::Loudness),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoundVisualMode {
+    /// Uses your UI accent colour (plus optional loudness pulse).
+    #[default]
+    Studio,
+    /// Accent colour follows the live frequency centroid & loudness.
+    Reactive,
+}
+
+impl SoundVisualMode {
+    pub const ALL: [(SoundVisualMode, &'static str); 2] = [(SoundVisualMode::Studio, "Studio"), (SoundVisualMode::Reactive, "Reactive")];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            SoundVisualMode::Studio => "studio",
+            SoundVisualMode::Reactive => "reactive",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "studio" => Some(SoundVisualMode::Studio),
+            "reactive" => Some(SoundVisualMode::Reactive),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReactivePalette {
+    /// Warm red/amber bass through emerald/cyan mids to violet highs.
+    #[default]
+    Spectrum,
+    /// Deep indigo through crimson and orange to warm white.
+    Thermal,
+    /// Electric cyan to magenta and violet.
+    Neon,
+    /// Shifts around the chosen UI accent colour.
+    Accent,
+}
+
+impl ReactivePalette {
+    pub const ALL: [(ReactivePalette, &'static str); 4] = [
+        (ReactivePalette::Spectrum, "Spectrum"),
+        (ReactivePalette::Thermal, "Thermal"),
+        (ReactivePalette::Neon, "Neon"),
+        (ReactivePalette::Accent, "Accent"),
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            ReactivePalette::Spectrum => "spectrum",
+            ReactivePalette::Thermal => "thermal",
+            ReactivePalette::Neon => "neon",
+            ReactivePalette::Accent => "accent",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "spectrum" => Some(ReactivePalette::Spectrum),
+            "thermal" => Some(ReactivePalette::Thermal),
+            "neon" => Some(ReactivePalette::Neon),
+            "accent" => Some(ReactivePalette::Accent),
+            _ => None,
+        }
+    }
+}
+
+/// Themable sound player effects and visualiser look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundFx {
+    pub visual: SoundVisual,
+    pub mode: SoundVisualMode,
+    pub pulse: bool,
+    pub pulse_strength: f32,
+    pub glow_scan: bool,
+    pub scan_fade_s: f32,
+    pub reactive_palette: ReactivePalette,
+    pub analyser_fill: f32,
+    pub analyser_trail: bool,
+    pub analyser_peak_hold: bool,
+    pub analyser_hold_frames: u32,
+}
+
+pub const SCAN_FADE_RANGE: (f32, f32) = (0.2, 2.5);
+pub const ANALYSER_FILL_RANGE: (f32, f32) = (0.0, 0.6);
+pub const HOLD_FRAMES_RANGE: (u32, u32) = (0, 90);
+
+impl Default for SoundFx {
+    fn default() -> Self {
+        SoundFx {
+            visual: SoundVisual::Waveform,
+            mode: SoundVisualMode::Studio,
+            pulse: true,
+            pulse_strength: 0.65,
+            glow_scan: true,
+            scan_fade_s: 0.9,
+            reactive_palette: ReactivePalette::Spectrum,
+            analyser_fill: 0.28,
+            analyser_trail: true,
+            analyser_peak_hold: true,
+            analyser_hold_frames: 30,
+        }
+    }
+}
+
+impl SoundFx {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "visual": self.visual.code(),
+            "mode": self.mode.code(),
+            "pulse": self.pulse,
+            "pulse_strength": self.pulse_strength,
+            "glow_scan": self.glow_scan,
+            "scan_fade_s": self.scan_fade_s,
+            "reactive_palette": self.reactive_palette.code(),
+            "analyser_fill": self.analyser_fill,
+            "analyser_trail": self.analyser_trail,
+            "analyser_peak_hold": self.analyser_peak_hold,
+            "analyser_hold_frames": self.analyser_hold_frames,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Self {
+        let d = SoundFx::default();
+        let legacy_analyser = v["mode"].as_str().is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "analyser" | "analyzer"));
+        let visual = v["visual"].as_str().and_then(SoundVisual::from_code).unwrap_or(if legacy_analyser { SoundVisual::ProQ } else { d.visual });
+        SoundFx {
+            visual,
+            mode: v["mode"].as_str().and_then(SoundVisualMode::from_code).unwrap_or(d.mode),
+            pulse: v["pulse"].as_bool().unwrap_or(d.pulse),
+            pulse_strength: (v["pulse_strength"].as_f64().unwrap_or(d.pulse_strength as f64) as f32).clamp(0.0, 1.0),
+            glow_scan: v["glow_scan"].as_bool().unwrap_or(d.glow_scan),
+            scan_fade_s: (v["scan_fade_s"].as_f64().unwrap_or(d.scan_fade_s as f64) as f32).clamp(SCAN_FADE_RANGE.0, SCAN_FADE_RANGE.1),
+            reactive_palette: v["reactive_palette"].as_str().and_then(ReactivePalette::from_code).unwrap_or(d.reactive_palette),
+            analyser_fill: (v["analyser_fill"].as_f64().unwrap_or(d.analyser_fill as f64) as f32).clamp(ANALYSER_FILL_RANGE.0, ANALYSER_FILL_RANGE.1),
+            analyser_trail: v["analyser_trail"].as_bool().unwrap_or(d.analyser_trail),
+            analyser_peak_hold: v["analyser_peak_hold"].as_bool().unwrap_or(d.analyser_peak_hold),
+            analyser_hold_frames: (v["analyser_hold_frames"].as_u64().unwrap_or(d.analyser_hold_frames as u64) as u32).clamp(HOLD_FRAMES_RANGE.0, HOLD_FRAMES_RANGE.1),
+        }
+    }
+}
+
 /// A named set of filters.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedSearch {
@@ -65,6 +250,8 @@ pub struct Settings {
     pub normal_fix: crate::imgexport::NormalFix,
     /// How the mouse moves the camera of the model and map viewers.
     pub camera_style: crate::viewer::CameraStyle,
+    /// Sound player visualiser and reactive theme options.
+    pub sound_fx: SoundFx,
 }
 
 pub const MAX_RECENT: usize = 10;
@@ -74,7 +261,7 @@ pub const ACCENTS: [([u8; 3], &str); 6] = [([90, 170, 255], "Blue"), ([80, 200, 
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { dark: true, accent: ACCENTS[0].0, ui_scale: 1.0, thumb: 128, grid_bg: GridBackground::Dark, recent: Vec::new(), favourites: BTreeSet::new(), searches: Vec::new(), image_format: Default::default(), normal_fix: Default::default(), camera_style: Default::default() }
+        Settings { dark: true, accent: ACCENTS[0].0, ui_scale: 1.0, thumb: 128, grid_bg: GridBackground::Dark, recent: Vec::new(), favourites: BTreeSet::new(), searches: Vec::new(), image_format: Default::default(), normal_fix: Default::default(), camera_style: Default::default(), sound_fx: Default::default() }
     }
 }
 
@@ -93,6 +280,7 @@ impl Settings {
             "image_format": self.image_format.code(),
             "normal_fix": self.normal_fix.code(),
             "camera_style": self.camera_style.code(),
+            "sound_fx": self.sound_fx.to_json(),
             "recent": self.recent,
             "favourites": self.favourites.iter().collect::<Vec<_>>(),
             "searches": self.searches.iter().map(|s| json!({
@@ -118,6 +306,7 @@ impl Settings {
             image_format: v["image_format"].as_str().and_then(crate::imgexport::ImageFormat::from_code).unwrap_or(d.image_format),
             normal_fix: v["normal_fix"].as_str().and_then(crate::imgexport::NormalFix::from_code).unwrap_or(d.normal_fix),
             camera_style: v["camera_style"].as_str().and_then(crate::viewer::CameraStyle::from_code).unwrap_or(d.camera_style),
+            sound_fx: SoundFx::from_json(&v["sound_fx"]),
             favourites: strings("favourites").into_iter().collect(),
             searches: v["searches"]
                 .as_array()
@@ -214,6 +403,11 @@ mod tests {
         let _ = std::fs::remove_file(&damaged);
         let s = Settings::from_json(&json!({"ui_scale": 9.0, "thumb": 5, "accent": [1, 2], "grid_background": "plaid"}));
         assert_eq!((s.ui_scale, s.thumb, s.accent, s.grid_bg), (SCALE_RANGE.1, THUMB_RANGE.0, Settings::default().accent, GridBackground::Dark));
+        let fx = SoundFx::from_json(&json!({"mode": "analyser", "pulse_strength": 5.0, "scan_fade_s": 0.0, "reactive_palette": "neon", "analyser_fill": 9.0, "analyser_hold_frames": 999}));
+        assert_eq!(fx.visual, SoundVisual::ProQ);
+        assert_eq!(fx.mode, SoundVisualMode::Studio);
+        assert_eq!(fx.reactive_palette, ReactivePalette::Neon);
+        assert_eq!((fx.pulse_strength, fx.scan_fade_s, fx.analyser_fill, fx.analyser_hold_frames), (1.0, SCAN_FADE_RANGE.0, ANALYSER_FILL_RANGE.1, HOLD_FRAMES_RANGE.1));
     }
 
     #[test]

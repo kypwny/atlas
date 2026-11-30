@@ -386,6 +386,42 @@ impl App {
                 }
             }).response.on_hover_text("Rebuilds the blue channel from red and green. OpenGL for Blender and Maya, DirectX for Unreal and 3ds Max (green flipped)");
             ui.separator();
+            ui.strong("Sound player");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("View");
+                for (v, name) in settings::SoundVisual::ALL {
+                    ui.selectable_value(&mut s.sound_fx.visual, v, name);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                for (m, name) in settings::SoundVisualMode::ALL {
+                    ui.selectable_value(&mut s.sound_fx.mode, m, name);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.sound_fx.glow_scan, "Glow scan");
+                ui.add_enabled(s.sound_fx.glow_scan, egui::Slider::new(&mut s.sound_fx.scan_fade_s, settings::SCAN_FADE_RANGE.0..=settings::SCAN_FADE_RANGE.1).step_by(0.05).suffix(" s").text("fade"));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.sound_fx.pulse, "Pulse");
+                ui.add_enabled(s.sound_fx.pulse, egui::Slider::new(&mut s.sound_fx.pulse_strength, 0.0..=1.0).step_by(0.05).text("strength"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Reactive palette");
+                for (p, name) in settings::ReactivePalette::ALL {
+                    ui.selectable_value(&mut s.sound_fx.reactive_palette, p, name);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.sound_fx.analyser_trail, "Analyser trail");
+                ui.checkbox(&mut s.sound_fx.analyser_peak_hold, "Peak hold");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Analyser fill");
+                ui.add(egui::Slider::new(&mut s.sound_fx.analyser_fill, settings::ANALYSER_FILL_RANGE.0..=settings::ANALYSER_FILL_RANGE.1).step_by(0.02));
+            });
+            ui.separator();
             ui.strong("Data");
             ui.horizontal(|ui| {
                 ui.label(format!("{} favourites, {} saved searches, {} recent folders", s.favourites.len(), s.searches.len(), s.recent.len()));
@@ -399,7 +435,7 @@ impl App {
                 }
                 if ui.button("Reset look").clicked() {
                     let d = Settings::default();
-                    (s.dark, s.accent, s.ui_scale, s.thumb, s.grid_bg) = (d.dark, d.accent, d.ui_scale, d.thumb, d.grid_bg);
+                    (s.dark, s.accent, s.ui_scale, s.thumb, s.grid_bg, s.sound_fx) = (d.dark, d.accent, d.ui_scale, d.thumb, d.grid_bg, d.sound_fx);
                 }
             });
             if let Some(p) = settings::config_path() {

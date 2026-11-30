@@ -19,13 +19,14 @@ Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com
 - Browse images (IWI), materials, sounds, models, animations and maps.
 - Export images as PNG, TGA, TIFF or DDS, with normal maps repaired for OpenGL or DirectX.
 - Browse and play the effects of Call of Duty Online zones: sprites, tails, trails, spark fountains, debris models that bounce and settle, and the effects they start.
-- Play and export the loaded sounds of Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 zones as WAV, no game running.
+- Play and export the loaded sounds of Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 zones as WAV, no game running. Streamed `.iwd` sounds and `.sabs` sound banks export too (`--sabinfo`).
 - Export models and animations to Cast for Blender, or to glTF, OBJ, SEModel and SEAnim, in the unit you pick, with animations baked to a key per frame if you want.
 - Dump string tables, localize strings and raw files to CSV and JSON.
 - Unpack a zone to files, edit them, build it again (Call of Duty Online, Black Ops II).
 - Convert zones between Call of Duty 4, Modern Warfare 2, Modern Warfare 3 and Call of Duty Online (`--convertzone SRC.ff --to GAME`).
 - Check whether a zone reads cleanly (CoD4, MW2, MW3, Black Ops II).
 - Pack IWDs, convert DDS to IWI.
+- Resolve hashed names via `hash_pkg/*.cdb` (`--hashpkg`) and detect modern packages (BO7, MW 2019+, Vanguard, WZM: detection and name lookup, `--newinfo`).
 
 > [!NOTE]
 > Nothing atlas converts or writes has been tried in a game. The Black Ops II zones it writes are unsigned and the game may refuse them.
@@ -39,6 +40,7 @@ Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com
 - Modern Warfare 3 (the 64-bit build)
 - Future Warfare, Xbox 360 development build (NX1), zones only
 - Call of Duty HQ (`cod26`), containers only, no decoding
+- Modern titles (Black Ops 7, Modern Warfare 2019+, Vanguard, WZM): package detection and hash name lookup only, no asset decoding
 
 ## Build
 

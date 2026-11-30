@@ -4,15 +4,17 @@
 use crate::iwi;
 use crate::zone::export;
 use crate::zone::fastfile::version_info;
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub ok: bool,
     pub text: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GameInfo {
     pub root: PathBuf,
     /// Best guess at the game and build, for headings.
@@ -70,6 +72,7 @@ pub fn detect(root: &Path, deep: bool) -> GameInfo {
     if info.name.is_empty() {
         info.name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
     }
+    detect_newer_packages(root, &mut info);
     let ifs_dir = root.join("IIPS").join("IIPSDownload");
     let dll = root.join("IIPS").join("IFS2.dll");
     if ifs_dir.is_dir() && dll.is_file() {
@@ -97,6 +100,97 @@ pub fn detect(root: &Path, deep: bool) -> GameInfo {
     info
 }
 
+/// Newer titles (BO7 / MW 2019-2026 / Vanguard / WZM): no `.ff` zones on disk.
+/// Saluki loads them from `*.ipak / *.xpak (+*.toc) / *.xsub / *.sabs` plus the
+/// `hash_pkg/*.cdb` name databases (or Blizzard CASC `Data/`). This only reports
+/// what is present so the viewer/extractor can pick the right package reader;
+/// per-title `XModel/XAnim/GfxImage` layouts are still decoded title by title.
+fn detect_newer_packages(root: &Path, info: &mut GameInfo) {
+    let count_ext = |ext: &str| {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)))
+            .count()
+    };
+    let hash_pkg = root.join("hash_pkg");
+    if hash_pkg.is_dir() {
+        let cdbs = std::fs::read_dir(&hash_pkg).map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("cdb"))).count()).unwrap_or(0);
+        info.notes.push(ok(format!("hash_pkg: {cdbs} .cdb name databases (Saluki hash_pkg.zip set)")));
+        if info.name == root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() {
+            info.name = "Modern CoD packages (hash_pkg present: BO7 / MW 2019+ / Vanguard / WZM)".to_string();
+        }
+    }
+    for (ext, what) in [("sabs", "sound banks"), ("sabl", "sound bank labels"), ("ipak", "texture packages"), ("xpak", "stream packages"), ("xsub", "sub-packages"), ("pk3", "zip packages")] {
+        let n = count_ext(ext);
+        if n > 0 {
+            info.notes.push(ok(format!("{n} .{ext} {what}")));
+        }
+    }
+    // `*xpakfile.toc` sidecars Saluki's xpak TOC reader expects.
+    let tocs = std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with("xpakfile.toc")).count();
+    if tocs > 0 {
+        info.notes.push(ok(format!("{tocs} xpak TOC sidecars (*xpakfile.toc)")));
+    }
+    if root.join("Data").join("data.idx").is_file() || root.join("Data").is_dir() && root.join("Data").join("config").is_dir() {
+        info.notes.push(ok("CASC storage (Data/): MW 2019+ / Vanguard / WZM / HQ layout; names resolve via .wni or hash_pkg".to_string()));
+    }
+}
+
+pub fn cache_path() -> Option<PathBuf> {
+    crate::config::env_var_os("CACHE").map(PathBuf::from).or_else(crate::config::cache_dir).map(|d| d.join("games.json"))
+}
+
+impl GameInfo {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "root": self.root.to_string_lossy(),
+            "name": self.name,
+            "zones": self.zones,
+            "images": self.images,
+            "notes": self.notes.iter().map(|n| json!({ "ok": n.ok, "text": n.text })).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<GameInfo> {
+        let root = PathBuf::from(v["root"].as_str()?);
+        let name = v["name"].as_str()?.to_string();
+        let strings = |k: &str| -> Vec<String> {
+            v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        };
+        let notes = v["notes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|n| Some(Note { ok: n["ok"].as_bool()?, text: n["text"].as_str()?.to_string() }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(GameInfo { root, name, zones: strings("zones"), images: strings("images"), notes })
+    }
+}
+
+/// Loads cached folder summaries from disk; missing or damaged files return an empty map.
+pub fn load_cache(path: &Path) -> HashMap<String, GameInfo> {
+    let Some(v) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+        return HashMap::new();
+    };
+    let Some(obj) = v["games"].as_object() else {
+        return HashMap::new();
+    };
+    obj.iter().filter_map(|(k, entry)| GameInfo::from_json(entry).map(|info| (k.clone(), info))).collect()
+}
+
+pub fn save_cache(path: &Path, cache: &HashMap<String, GameInfo>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let games: serde_json::Map<String, Value> = cache.iter().map(|(k, info)| (k.clone(), info.to_json())).collect();
+    let doc = json!({ "v": 1, "games": games });
+    std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +215,27 @@ mod tests {
         let g = detect(&dir, false);
         assert!(g.notes.iter().any(|n| !n.ok && n.text.contains("no zones")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_survives_a_save_and_load() {
+        let path = std::env::temp_dir().join(format!("atlas-games-cache-{}.json", std::process::id()));
+        let mut map = HashMap::new();
+        map.insert(
+            "D:/Games/mwr".into(),
+            GameInfo {
+                root: PathBuf::from("D:/Games/mwr"),
+                name: "Modern Warfare Remastered".into(),
+                zones: vec!["205 zones, fastfile v66: Modern Warfare Remastered".into()],
+                images: vec!["Call of Duty: MWR (IWI v13)".into()],
+                notes: vec![ok("ready"), problem("missing key")],
+            },
+        );
+        save_cache(&path, &map).unwrap();
+        assert_eq!(load_cache(&path), map);
+        std::fs::write(&path, b"{ broken").unwrap();
+        assert!(load_cache(&path).is_empty());
+        let _ = std::fs::remove_file(&path);
+        assert!(load_cache(Path::new("/nonexistent/atlas-games-cache.json")).is_empty());
     }
 }

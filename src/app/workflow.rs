@@ -63,7 +63,17 @@ pub(super) fn asset_list_text(zone: &str, assets: &[(&'static str, String)]) -> 
 impl App {
     // ---- Games window ---------------------------------------------------------------------------------------
 
+    fn save_game_cache(&self) {
+        if self.capture.is_some() {
+            return;
+        }
+        self.games.save_cache();
+    }
+
     pub(super) fn games_window(&mut self, ctx: &egui::Context) {
+        if self.games.poll() {
+            self.save_game_cache();
+        }
         if !self.games_open {
             return;
         }
@@ -81,6 +91,7 @@ impl App {
         let mut open_folder = None;
         let mut remove = None;
         let mut check = None;
+        let mut check_shallow = Vec::new();
         egui::Window::new("Games").open(&mut open).default_width(560.0).default_height(420.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Add a folder…").clicked() {
@@ -88,7 +99,7 @@ impl App {
                         open_folder = Some(dir);
                     }
                 }
-                ui.weak("Folders you open are remembered here. Each is looked at once, when shown.");
+                ui.weak("Folders you open are remembered here and cached on disk. Use Check again to refresh.");
             });
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -96,24 +107,45 @@ impl App {
                     ui.weak("No folder yet: use Add a folder, or open one from the top bar.");
                 }
                 for f in &folders {
-                    let info = self.game_cache.entry(f.clone()).or_insert_with(|| gameinfo::detect(Path::new(f), false)).clone();
+                    let checking = self.games.is_checking(f);
+                    let cached = self.games.cache.get(f).cloned();
+                    if cached.is_none() && !checking {
+                        check_shallow.push(f.clone());
+                    }
                     let current = self.root.as_ref().is_some_and(|r| r.display().to_string() == *f);
-                    ui.horizontal(|ui| {
-                        ui.heading(&info.name);
-                        if current {
-                            ui.label(egui::RichText::new("open").color(ui.visuals().hyperlink_color));
+                    if let Some(info) = cached {
+                        ui.horizontal(|ui| {
+                            ui.heading(&info.name);
+                            if current {
+                                ui.label(egui::RichText::new("open").color(ui.visuals().hyperlink_color));
+                            }
+                            if checking {
+                                ui.spinner();
+                                ui.weak("Checking…");
+                            }
+                        });
+                        ui.weak(f);
+                        for z in &info.zones {
+                            ui.label(format!("• {z}"));
                         }
-                    });
-                    ui.weak(f);
-                    for z in &info.zones {
-                        ui.label(format!("• {z}"));
-                    }
-                    for i in &info.images {
-                        ui.label(format!("• images: {i}"));
-                    }
-                    for n in &info.notes {
-                        let (mark, colour) = if n.ok { ("ok", Color32::LIGHT_GREEN) } else { ("!", Color32::LIGHT_RED) };
-                        ui.colored_label(colour, format!("[{mark}] {}", n.text));
+                        for i in &info.images {
+                            ui.label(format!("• images: {i}"));
+                        }
+                        for n in &info.notes {
+                            let (mark, colour) = if n.ok { ("ok", Color32::LIGHT_GREEN) } else { ("!", Color32::LIGHT_RED) };
+                            ui.colored_label(colour, format!("[{mark}] {}", n.text));
+                        }
+                    } else {
+                        let fallback = Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.clone());
+                        ui.horizontal(|ui| {
+                            ui.heading(fallback);
+                            if current {
+                                ui.label(egui::RichText::new("open").color(ui.visuals().hyperlink_color));
+                            }
+                            ui.spinner();
+                            ui.weak("Checking…");
+                        });
+                        ui.weak(f);
                     }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!current, egui::Button::new("Open")).clicked() {
@@ -122,7 +154,7 @@ impl App {
                         if ui.button("Show in folder").clicked() {
                             reveal(Path::new(f));
                         }
-                        if ui.button("Check again").on_hover_text("Looks again, including whether the client key can be found").clicked() {
+                        if ui.add_enabled(!checking, egui::Button::new("Check again")).on_hover_text("Looks again in the background, including whether the client key can be found").clicked() {
                             check = Some(f.clone());
                         }
                         if ui.button("Forget").clicked() {
@@ -134,15 +166,17 @@ impl App {
             });
         });
         self.games_open = open;
+        for f in check_shallow {
+            self.games.start_check(ctx, f, false);
+        }
         if let Some(f) = check {
-            let info = gameinfo::detect(Path::new(&f), true);
-            log::log(format!("checked {f}: {}", info.name));
-            self.game_cache.insert(f, info);
+            self.games.start_check(ctx, f, true);
         }
         if let Some(f) = remove {
             self.settings.recent.retain(|r| *r != f);
-            self.game_cache.remove(&f);
+            self.games.forget(&f);
             self.save_settings();
+            self.save_game_cache();
         }
         if let Some(dir) = open_folder {
             self.open_root(dir);
@@ -329,7 +363,74 @@ impl App {
     }
 }
 
-pub(super) type KnownGames = HashMap<String, GameInfo>;
+#[derive(Default)]
+pub(super) struct GamesState {
+    pub cache: HashMap<String, GameInfo>,
+    in_flight: HashMap<String, u64>,
+    generation: HashMap<String, u64>,
+    next_gen: u64,
+    tx: Option<Sender<(String, u64, GameInfo)>>,
+    rx: Option<Receiver<(String, u64, GameInfo)>>,
+}
+
+impl GamesState {
+    pub fn load_cache(&mut self) {
+        if let Some(p) = gameinfo::cache_path() {
+            self.cache = gameinfo::load_cache(&p);
+        }
+    }
+
+    pub fn save_cache(&self) {
+        if let Some(p) = gameinfo::cache_path() {
+            let _ = gameinfo::save_cache(&p, &self.cache);
+        }
+    }
+
+    fn is_checking(&self, folder: &str) -> bool {
+        self.in_flight.contains_key(folder)
+    }
+
+    fn start_check(&mut self, ctx: &egui::Context, folder: String, deep: bool) {
+        if self.tx.is_none() {
+            let (tx, rx) = channel();
+            self.tx = Some(tx);
+            self.rx = Some(rx);
+        }
+        self.next_gen += 1;
+        let id = self.next_gen;
+        self.generation.insert(folder.clone(), id);
+        self.in_flight.insert(folder.clone(), id);
+        let tx = self.tx.as_ref().unwrap().clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let info = gameinfo::detect(Path::new(&folder), deep);
+            let _ = tx.send((folder, id, info));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(rx) = &self.rx else { return false };
+        let mut changed = false;
+        while let Ok((folder, id, info)) = rx.try_recv() {
+            if self.in_flight.get(&folder) == Some(&id) {
+                self.in_flight.remove(&folder);
+            }
+            if self.generation.get(&folder) == Some(&id) {
+                log::log(format!("checked {folder}: {}", info.name));
+                self.cache.insert(folder, info);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn forget(&mut self, folder: &str) {
+        self.cache.remove(folder);
+        self.in_flight.remove(folder);
+        self.generation.remove(folder);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -341,5 +442,32 @@ mod tests {
         let lines: Vec<&str> = t.lines().collect();
         assert!(lines[0].starts_with("//") && lines[1].starts_with("//"));
         assert_eq!(&lines[2..], ["xmodel,a_b", "image,c"]);
+    }
+
+    #[test]
+    fn forgotten_or_stale_game_checks_do_not_overwrite_cache() {
+        let mut gs = GamesState::default();
+        let (tx, rx) = channel();
+        gs.tx = Some(tx.clone());
+        gs.rx = Some(rx);
+        gs.generation.insert("D:/a".into(), 2);
+        gs.in_flight.insert("D:/a".into(), 2);
+        // stale generation 1 arrives after gen 2 was issued
+        let _ = tx.send(("D:/a".into(), 1, GameInfo { name: "old".into(), ..Default::default() }));
+        assert!(!gs.poll());
+        assert!(gs.cache.is_empty());
+        assert!(gs.is_checking("D:/a"));
+        // gen 2 arrives
+        let _ = tx.send(("D:/a".into(), 2, GameInfo { name: "new".into(), ..Default::default() }));
+        assert!(gs.poll());
+        assert_eq!(gs.cache.get("D:/a").unwrap().name, "new");
+        assert!(!gs.is_checking("D:/a"));
+        // forgotten while in flight must stay absent
+        gs.generation.insert("D:/b".into(), 3);
+        gs.in_flight.insert("D:/b".into(), 3);
+        gs.forget("D:/b");
+        let _ = tx.send(("D:/b".into(), 3, GameInfo { name: "ghost".into(), ..Default::default() }));
+        assert!(!gs.poll());
+        assert!(!gs.cache.contains_key("D:/b"));
     }
 }

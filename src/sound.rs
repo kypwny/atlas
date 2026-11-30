@@ -9,7 +9,7 @@
 use crate::zone::fastfile::{self, Family, Peek};
 use crate::zone::schema_walk::{Game, View, ZoneImage, walk_with};
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `WAVEFORMATEX` tags the Miles sounds use.
 pub const FORMAT_PCM: u16 = 1;
@@ -501,4 +501,73 @@ mod tests {
         s.format = 0x1234;
         assert_eq!(s.export_bytes().0, "bin");
     }
+}
+
+// -------------------------------------------------------------------------------------------------- streamed banks
+
+/// Streamed sounds of a game folder: `.sabs` banks (resolved via `hash_pkg`
+/// when present) plus sound blobs inside `.iwd` archives. Zone `LoadedSound`s
+/// stay in [`read_zone`]; this covers what that function explicitly refuses:
+/// streamed `.iwd` sounds and Black Ops II sound banks.
+///
+/// Entries whose bank info is missing are skipped, matching Saluki's
+/// `Sound asset is streamed but no SndBank info available`.
+pub fn read_streamed(root: &Path) -> Vec<Sound> {
+    let mut out = Vec::new();
+    let names = crate::hashpkg::HashPkg::open(root).ok();
+    for sab in crate::sab::discover(root) {
+        let bytes = match std::fs::read(&sab) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping {}: {e:#}", sab.display());
+                continue;
+            }
+        };
+        let bank = match crate::sab::Sab::from_bytes(&sab, bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping {}: {e:#}", sab.display());
+                continue;
+            }
+        };
+        let empty = crate::hashpkg::HashPkg::default();
+        let pkg = names.as_ref().unwrap_or(&empty);
+        for s in bank.sounds(pkg) {
+            // Opus/FLAC/XMA payloads export as raw blobs; PCM/ADPCM as WAV.
+            let (format, bits, block_align) = match s.codec {
+                crate::sab::CODEC_PCM => (FORMAT_PCM, 16u16, 0u16),
+                crate::sab::CODEC_MS_ADPCM => (FORMAT_MS_ADPCM, 4, 0),
+                crate::sab::CODEC_IMA_ADPCM => (FORMAT_IMA_ADPCM, 4, 0),
+                crate::sab::CODEC_OPUS => (0x6F6Fu16, 0, 0),
+                crate::sab::CODEC_FLAC => (0xF1ACu16, 0, 0),
+                crate::sab::CODEC_XMA => (0x165u16, 0, 0),
+                c => (c, 0, 0),
+            };
+            out.push(Sound { name: s.name, zone: s.bank, format, channels: s.channels, rate: s.rate, bits, block_align, data: s.data });
+        }
+    }
+    // `.iwd` archives: keep the audio blobs as MP3/Opus/FLAC/raw entries.
+    let mut iwds: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iwd")))
+        .collect();
+    iwds.sort();
+    for p in iwds {
+        let list = match crate::sab::read_iwd_audio(&p) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("skipping {}: {e:#}", p.display());
+                continue;
+            }
+        };
+        for s in list {
+            let (format, ext_stripped) = if s.name.to_ascii_lowercase().ends_with(".mp3") { (FORMAT_MP3, true) } else { (0x6F6Fu16, false) };
+            let name = if ext_stripped { s.name.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(s.name) } else { s.name };
+            out.push(Sound { name, zone: s.bank, format, channels: s.channels, rate: s.rate, bits: 0, block_align: 0, data: s.data });
+        }
+    }
+    out
 }
