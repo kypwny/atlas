@@ -16,15 +16,15 @@ Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com
 
 ## What it does
 
-- Browse images (IWI), materials, sounds, models, animations and maps.
+- Browse images (IWI, IPAK, and DXGI BC1–BC7 inline + `.pak`-streamed textures), materials, sounds, models, animations, weapons, effects and maps.
 - Export images as PNG, TGA, TIFF or DDS, with normal maps repaired for OpenGL or DirectX.
-- Browse and play the effects of Call of Duty Online zones: sprites, tails, trails, spark fountains, debris models that bounce and settle, and the effects they start.
-- Play and export the loaded sounds of Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 zones as WAV, no game running. Streamed `.iwd` sounds and `.sabs` sound banks export too (`--sabinfo`).
-- Export models and animations to Cast for Blender, or to glTF, OBJ, SEModel and SEAnim, in the unit you pick, with animations baked to a key per frame if you want.
-- Dump string tables, localize strings and raw files to CSV and JSON.
+- Browse and play effects across CoD4, WaW, MW2, BO1, MW3, BO2, CoD Online, Ghosts and Infinite Warfare (including IW7 `ParticleSystemDef` VFX).
+- Play and export loaded and streamed sounds across CoD4, WaW, MW2, BO1, MW3, CoD Online, NX1, Ghosts (`soundfile*.pak` FLAC), Infinite Warfare (`.sabl`/`.sabs` FLAC), and BO2/BO3 `.sabs`/`.sabl` sound banks (`--sabinfo`).
+- Export models, weapons and animations to Cast for Blender, or to glTF, OBJ, SEModel, SEAnim, XMODEL_EXPORT and XANIM_EXPORT, in the unit you pick, with animations baked to a key per frame if you want.
+- Dump string tables, localize strings, weapon tables and raw files to CSV and JSON across every supported offline title.
 - Unpack a zone to files, edit them, build it again (Call of Duty Online, Black Ops II).
 - Convert zones between Call of Duty 4, Modern Warfare 2, Modern Warfare 3 and Call of Duty Online (`--convertzone SRC.ff --to GAME`).
-- Check whether a zone reads cleanly (CoD4, MW2, MW3, Black Ops II).
+- Check whether a zone reads cleanly (`--zonewalk iw3|t4|iw4|t5|iw5|t6|nx1|iw6|iw7`).
 - Pack IWDs, convert DDS to IWI.
 - Resolve hashed names via `hash_pkg/*.cdb` (`--hashpkg`) and detect modern packages (BO7, MW 2019+, Vanguard, WZM: detection and name lookup, `--newinfo`).
 
@@ -33,12 +33,17 @@ Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com
 
 ## Tested games
 
-- Call of Duty Online, all builds
-- Black Ops II
-- Modern Warfare 2
-- Call of Duty 4
-- Modern Warfare 3 (the 64-bit build)
-- Future Warfare, Xbox 360 development build (NX1), zones only
+- Call of Duty 4 (`iw3`)
+- World at War (`t4`)
+- Modern Warfare 2 (`iw4`)
+- Black Ops (`t5`)
+- Modern Warfare 3 (`iw5`, 32-bit and 64-bit)
+- Black Ops II (`t6`)
+- Call of Duty Online (all builds)
+- Future Warfare, Xbox 360 development build (`nx1`)
+- Call of Duty: Ghosts (`iw6`, all 812 zones verified, `imagefile*.pak` / `soundfile*.pak`, models, anims, weapons, FX, maps)
+- Call of Duty: Infinite Warfare (`iw7`, all 682 zones verified, `imagefile*.pak` / `assetfile*.pak`, `.sabl`/`.sabs` FLAC audio, models, anims, weapons, VFX, maps)
+- Advanced Warfare / Modern Warfare Remastered (`S1ff0100` / `S1ffu100` containers) and WWII (`s2`) container readers
 - Call of Duty HQ (`cod26`), containers only, no decoding
 - Modern titles (Black Ops 7, Modern Warfare 2019+, Vanguard, WZM): package detection and hash name lookup only, no asset decoding
 
@@ -110,7 +115,7 @@ Sounds come from the zone files, not from a running game. Streamed sounds (`.iwd
 
 ### Look at a map
 
-Maps tab, pick a zone, View map. Drag rotates, right-drag pans, wheel zooms, Shift for fine. The Lights box shows the sun and the omni, spot and hero lights.
+Maps tab, pick a zone, View map. Drag rotates, right-drag pans, wheel zooms, Shift for fine. The Lights box shows the sun and the omni, spot and hero lights. Map viewing supports Call of Duty 4, World at War, Modern Warfare 2 (PC), Black Ops, Modern Warfare 3, Call of Duty Online (all builds), Black Ops II, Future Warfare (NX1), Ghosts (IW6) and Infinite Warfare (IW7).
 
 ### Edit a raw file or string table
 
@@ -147,7 +152,7 @@ Converts the zone and writes a folder to copy into the game: `usermaps/MAP` for 
 ### Check a zone
 
 ```text
-atlas --zonewalk iw3|iw4|iw5|t6 FILE_OR_FOLDER
+atlas --zonewalk iw3|t4|iw4|t5|iw5|t6|nx1|iw6|iw7 FILE_OR_FOLDER
 ```
 
 Prints `exact`, or the asset, offset and reason where it stopped.

@@ -131,6 +131,7 @@ mod tests {
                 weights: vec![vec![(0, 1.0)]; 3],
                 faces: vec![[0, 1, 2]],
                 material: 0,
+                ..Default::default()
             }],
             materials: vec![ExportMaterial { name: "mat".into(), ..Default::default() }],
             bones: vec![],

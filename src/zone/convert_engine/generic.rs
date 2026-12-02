@@ -299,7 +299,7 @@ impl Conv {
     }
 
     /// The source walker, valid while an entry is being converted (`convert_entry`).
-    pub fn w(&self) -> &'static Walker<'static> {
+    pub(crate) fn w(&self) -> &'static Walker<'static> {
         // SAFETY: `w_ptr` is set from a live `&Walker` at the start of `convert_entry` and the reference never outlives that call:
         // nothing keeps it, and every user of `w()` runs inside the conversion of the entry.
         unsafe { &*self.w_ptr }
@@ -363,11 +363,11 @@ impl Conv {
         self.w().rd_cstr(addr).unwrap_or_default()
     }
 
-    pub fn smember(&self, sid: usize, name: &str) -> Option<&'static Member> {
+    pub(crate) fn smember(&self, sid: usize, name: &str) -> Option<&'static Member> {
         self.ss.structs[sid].members.iter().find(|m| m.name == name)
     }
 
-    pub fn tmember(&self, tid: usize, name: &str) -> Option<&'static Member> {
+    pub(crate) fn tmember(&self, tid: usize, name: &str) -> Option<&'static Member> {
         self.ts.structs[tid].members.iter().find(|m| m.name == name)
     }
 

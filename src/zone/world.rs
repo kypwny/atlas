@@ -172,7 +172,7 @@ pub fn material_textures(rec: &Recorder) -> HashMap<String, SurfaceTextures> {
         };
         let image = |semantic: u8| m.textures.iter().filter(|t| t.semantic == semantic).find_map(name_of);
         let color = image(SEMANTIC_COLOR).or_else(|| m.textures.iter().find_map(name_of));
-        out.entry(name.clone()).or_insert(SurfaceTextures { color, normal: image(SEMANTIC_NORMAL), spec: image(SEMANTIC_SPECULAR) });
+        out.entry(name.clone()).or_insert(SurfaceTextures { color, normal: image(SEMANTIC_NORMAL), spec: image(SEMANTIC_SPECULAR), ..Default::default() });
     }
     out
 }

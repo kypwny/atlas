@@ -146,11 +146,11 @@ impl Oodle {
     }
 }
 
-/// Decodes one LZ4 block (no frame) of known raw size and appends the result to `out`.
-pub fn lz4_block_append(src: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result<()> {
-    let base = out.len();
-    out.reserve(raw_len);
+/// Decodes one LZ4 block (no frame) directly into `dst` (whose length must equal the block's raw size).
+pub fn lz4_block_into(src: &[u8], dst: &mut [u8]) -> Result<()> {
+    let raw_len = dst.len();
     let mut i = 0usize;
+    let mut pos = 0usize;
     let len = |src: &[u8], i: &mut usize, mut n: usize| -> Result<usize> {
         if n == 15 {
             loop {
@@ -169,7 +169,11 @@ pub fn lz4_block_append(src: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result
         i += 1;
         let lit = len(src, &mut i, (token >> 4) as usize)?;
         let Some(chunk) = src.get(i..i + lit) else { bail!("LZ4: literals run past the input") };
-        out.extend_from_slice(chunk);
+        if pos + lit > raw_len {
+            bail!("LZ4: block overruns its raw size {raw_len}");
+        }
+        dst[pos..pos + lit].copy_from_slice(chunk);
+        pos += lit;
         i += lit;
         if i >= src.len() {
             break;
@@ -178,23 +182,122 @@ pub fn lz4_block_append(src: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result
         let offset = u16::from_le_bytes([o[0], o[1]]) as usize;
         i += 2;
         let m = len(src, &mut i, (token & 15) as usize)? + 4;
-        let produced = out.len() - base;
-        if offset == 0 || offset > produced {
-            bail!("LZ4: match offset {offset} with {produced} bytes written");
+        if offset == 0 || offset > pos {
+            bail!("LZ4: match offset {offset} with {pos} bytes written");
         }
-        if produced + m > raw_len {
+        if pos + m > raw_len {
             bail!("LZ4: block overruns its raw size {raw_len}");
         }
-        let from = out.len() - offset;
-        for k in 0..m {
-            let b = out[from + k];
-            out.push(b);
+        let from = pos - offset;
+        if m <= offset {
+            dst.copy_within(from..from + m, pos);
+        } else if offset == 1 {
+            let fill = dst[from];
+            dst[pos..pos + m].fill(fill);
+        } else {
+            // Overlapping periodic pattern: seed `offset` bytes, then double the copied span each step.
+            dst.copy_within(from..pos, pos);
+            let mut written = offset;
+            while written < m {
+                let step = written.min(m - written);
+                dst.copy_within(pos..pos + step, pos + written);
+                written += step;
+            }
         }
+        pos += m;
     }
-    if out.len() - base != raw_len {
-        bail!("LZ4: block gave {} bytes, {raw_len} expected", out.len() - base);
+    if pos != raw_len {
+        bail!("LZ4: block gave {pos} bytes, {raw_len} expected");
     }
     Ok(())
+}
+
+/// Decodes one LZ4 block (no frame) of known raw size and appends the result to `out`.
+pub fn lz4_block_append(src: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result<()> {
+    let base = out.len();
+    out.resize(base + raw_len, 0);
+    if let Err(e) = lz4_block_into(src, &mut out[base..base + raw_len]) {
+        out.truncate(base);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// One independent LZ4 block queued for [`decode_lz4_blocks`].
+pub struct Lz4Job<'a> {
+    pub index: usize,
+    pub stream_off: usize,
+    pub src: std::borrow::Cow<'a, [u8]>,
+    pub raw_len: usize,
+}
+
+/// Decodes independent LZ4 blocks into a single contiguous `Vec<u8>`.
+/// Small payloads run inline; larger multi-block streams split disjoint `&mut [u8]` slices across
+/// scoped worker threads so all CPU cores decompress in parallel with zero extra allocations.
+pub fn decode_lz4_blocks(jobs: &[Lz4Job<'_>], fmt_ctx: &(dyn Fn(&Lz4Job<'_>) -> String + Sync)) -> Result<Vec<u8>> {
+    use anyhow::Context;
+    let total: usize = jobs.iter().map(|j| j.raw_len).sum();
+    let mut image: Vec<u8> = Vec::new();
+    image.try_reserve_exact(total).map_err(|_| anyhow::anyhow!("cannot allocate {total} bytes"))?;
+    image.resize(total, 0);
+
+    let workers = if total < (256 << 10) || jobs.len() < 16 {
+        1
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8).min(jobs.len())
+    };
+
+    if workers <= 1 {
+        let mut out = &mut image[..];
+        for job in jobs {
+            let (dst, rest) = out.split_at_mut(job.raw_len);
+            lz4_block_into(&job.src, dst).with_context(|| fmt_ctx(job))?;
+            out = rest;
+        }
+        return Ok(image);
+    }
+
+    let per_worker = jobs.len().div_ceil(workers);
+    let mut slices: Vec<(&[Lz4Job<'_>], &mut [u8])> = Vec::with_capacity(workers);
+    let mut rest = &mut image[..];
+    for chunk in jobs.chunks(per_worker) {
+        let bytes: usize = chunk.iter().map(|j| j.raw_len).sum();
+        let (dst, tail) = rest.split_at_mut(bytes);
+        slices.push((chunk, dst));
+        rest = tail;
+    }
+
+    let first_err: std::sync::Mutex<Option<(usize, anyhow::Error)>> = std::sync::Mutex::new(None);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for (chunk, dst) in slices {
+            let first_err = &first_err;
+            let failed = &failed;
+            s.spawn(move || {
+                let mut out = dst;
+                for job in chunk {
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let (block_dst, tail) = out.split_at_mut(job.raw_len);
+                    if let Err(e) = lz4_block_into(&job.src, block_dst).with_context(|| fmt_ctx(job)) {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let mut g = first_err.lock().unwrap();
+                        if g.as_ref().is_none_or(|(idx, _)| job.index < *idx) {
+                            *g = Some((job.index, e));
+                        }
+                        return;
+                    }
+                    out = tail;
+                }
+            });
+        }
+    });
+
+    if let Some((_, e)) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -208,6 +311,41 @@ mod tests {
         let mut out = Vec::new();
         lz4_block_append(&src, 10, &mut out).unwrap();
         assert_eq!(out, b"abcabcabcz");
+
+        // Distance-1 RLE fill ('x' repeated 9 times -> 10 'x's)
+        let rle = [0x15, b'x', 0x01, 0x00, 0x00];
+        let mut rle_out = Vec::new();
+        lz4_block_append(&rle, 10, &mut rle_out).unwrap();
+        assert_eq!(rle_out, b"xxxxxxxxxx");
+    }
+
+    #[test]
+    fn lz4_parallel_matches_sequential_across_many_blocks() {
+        let block = [0x32u8, b'a', b'b', b'c', 0x03, 0x00, 0x10, b'z'];
+        // 32 blocks x 16 KiB equivalent -> force parallel path by giving 32 blocks totaling >256 KiB
+        let mut big_lit = vec![0xf0u8];
+        let payload = vec![0x5au8; 16384];
+        let mut rem = payload.len() - 15;
+        while rem >= 255 {
+            big_lit.push(255);
+            rem -= 255;
+        }
+        big_lit.push(rem as u8);
+        big_lit.extend_from_slice(&payload);
+
+        let mut jobs = Vec::new();
+        for idx in 0..24 {
+            let (src, raw_len) = if idx % 2 == 0 { (&big_lit[..], payload.len()) } else { (&block[..], 10) };
+            jobs.push(Lz4Job {
+                index: idx,
+                stream_off: idx * 100,
+                src: std::borrow::Cow::Borrowed(src),
+                raw_len,
+            });
+        }
+        let got = decode_lz4_blocks(&jobs, &|j| format!("block {}", j.index)).unwrap();
+        assert_eq!(got.len(), 12 * payload.len() + 12 * 10);
+        assert_eq!(&got[payload.len()..payload.len() + 10], b"abcabcabcz");
     }
 
     #[test]

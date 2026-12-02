@@ -233,7 +233,7 @@ fn parse_cast(b: &[u8]) -> Seen {
 fn exported_cast_files_are_well_formed_and_agree_with_the_model() {
     let Some(path) = zone("faction_fbi_mp.ff") else { return };
     let out = std::env::temp_dir().join(format!("atlas_t6export_{}", std::process::id()));
-    let sum = t6::export_zones(&path, &out, atlas::export::Formats { glb: false, obj: true, xmodel_export: false, semodel: false, cast: true, seanim: false }, 0, None).unwrap();
+    let sum = t6::export_zones(&path, &out, atlas::export::Formats { glb: false, obj: true, xmodel_export: false, xanim_export: false, semodel: false, cast: true, separate_cast_anims: false, seanim: false }, 0, None).unwrap();
     assert_eq!(sum.models, 7);
     assert!(sum.problems.is_empty(), "{:?}", sum.problems);
     let (models, _) = read_models_file(&path).unwrap();

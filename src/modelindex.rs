@@ -21,12 +21,18 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The images a surface samples: colour, normal and specular map names (None = the material has none).
+/// The images a surface samples: colour, normal, specular, and extra map names (None = the material has none).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceTextures {
     pub color: Option<String>,
     pub normal: Option<String>,
     pub spec: Option<String>,
+    pub detail: Option<String>,
+    pub gloss: Option<String>,
+    pub ao: Option<String>,
+    pub emissive: Option<String>,
+    pub camo: Option<String>,
+    pub extra: Vec<(u8, String)>,
 }
 
 /// Texture semantics seen in material definitions (the IW4 set).
@@ -373,15 +379,28 @@ impl ModelIndex {
         (0..surfaces).map(|k| self.surface_material(file_name, k).and_then(|m| m.color_image()).map(str::to_string)).collect()
     }
 
-    /// Colour, normal and specular image names of every surface of a streamed file.
+    /// Colour, normal, specular and extra image names of every surface of a streamed file.
     pub fn surface_textures(&self, file_name: &str, surfaces: usize) -> Vec<SurfaceTextures> {
         (0..surfaces)
             .map(|k| match self.surface_material(file_name, k) {
-                Some(m) => SurfaceTextures {
-                    color: m.color_image().map(str::to_string),
-                    normal: m.image_for(SEMANTIC_NORMAL).map(str::to_string),
-                    spec: m.image_for(SEMANTIC_SPECULAR).map(str::to_string),
-                },
+                Some(m) => {
+                    let color = m.color_image().map(str::to_string);
+                    let normal = m.image_for(SEMANTIC_NORMAL).map(str::to_string);
+                    let spec = m.image_for(SEMANTIC_SPECULAR).map(str::to_string);
+                    let detail = m.image_for(SEMANTIC_DETAIL).map(str::to_string);
+                    let extra = m
+                        .textures
+                        .iter()
+                        .filter_map(|t| {
+                            let img = t.image.as_deref()?;
+                            if matches!(t.semantic, SEMANTIC_COLOR | SEMANTIC_NORMAL | SEMANTIC_SPECULAR | SEMANTIC_DETAIL) {
+                                return None;
+                            }
+                            Some((t.semantic, img.to_string()))
+                        })
+                        .collect();
+                    SurfaceTextures { color, normal, spec, detail, extra, ..Default::default() }
+                }
                 None => SurfaceTextures::default(),
             })
             .collect()

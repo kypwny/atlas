@@ -176,6 +176,163 @@ pub fn zone_anims(zone: &Zone) -> Vec<crate::anim::RawAnim> {
     replay.rec.anims.iter().filter_map(|a| raw_anim(a, &strings)).collect()
 }
 
+/// Replays a zone and returns its resolved weapon bundles (CoDOL QA / 3.19).
+pub fn zone_weapons(zone: &Zone, zone_name: &str) -> Vec<super::iw_assets::WeaponBundle> {
+    use super::iw_assets::{WeaponBundle, WeaponSlotAnim, weap_anim_slot_name};
+    let Ok(mut replay) = Replay::new(zone) else { return Vec::new() };
+    for i in 0..zone.assets.len() {
+        let _ = replay.replay_asset(zone, i);
+    }
+    replay
+        .rec
+        .weapons
+        .into_iter()
+        .map(|w| WeaponBundle {
+            name: w.name,
+            display_name: w.display_name,
+            zone: zone_name.to_string(),
+            game: "codol".to_string(),
+            viewmodels: w.viewmodels,
+            worldmodels: w.worldmodels,
+            hand_model: w.hand_model,
+            extra_models: w.extra_models,
+            anims: w
+                .anims
+                .into_iter()
+                .map(|(slot_idx, anim_name)| WeaponSlotAnim {
+                    slot: weap_anim_slot_name(slot_idx),
+                    anim_name,
+                })
+                .collect(),
+            hide_tags: Vec::new(),
+            notetrack_sounds: Vec::new(),
+            sound_aliases: w.sound_aliases,
+            effects: w.effects,
+            materials: w.materials,
+        })
+        .collect()
+}
+
+/// Replays a zone and returns its sound aliases.
+pub fn zone_sound_aliases(zone: &Zone, zone_name: &str) -> Vec<super::iw_assets::SoundAliasDef> {
+    let Ok(mut replay) = Replay::new(zone) else { return Vec::new() };
+    for i in 0..zone.assets.len() {
+        let _ = replay.replay_asset(zone, i);
+    }
+    replay
+        .rec
+        .sound_aliases
+        .into_iter()
+        .map(|a| super::iw_assets::SoundAliasDef {
+            alias_name: a.alias_name,
+            sound_file: a.sound_file,
+            is_streamed: a.is_streamed,
+            vol_min: a.vol_min,
+            vol_max: a.vol_max,
+            pitch_min: a.pitch_min,
+            pitch_max: a.pitch_max,
+            dist_min: a.dist_min,
+            dist_max: a.dist_max,
+            looping: a.looping,
+            secondary_alias: a.secondary_alias,
+            zone: zone_name.to_string(),
+        })
+        .collect()
+}
+
+/// Replays a CoDOL zone once and returns its weapons, sound aliases, and `(key, text)` localised strings.
+pub fn zone_weapons_aliases_localize(
+    zone: &Zone,
+    zone_name: &str,
+) -> (Vec<super::iw_assets::WeaponBundle>, Vec<super::iw_assets::SoundAliasDef>, Vec<(String, String)>) {
+    use super::iw_assets::{SoundAliasDef, WeaponBundle, WeaponSlotAnim, weap_anim_slot_name};
+    use super::replay::DataRec;
+    let Ok(mut replay) = Replay::new(zone) else { return (Vec::new(), Vec::new(), Vec::new()) };
+    for i in 0..zone.assets.len() {
+        let _ = replay.replay_asset(zone, i);
+    }
+    let weapons = replay
+        .rec
+        .weapons
+        .into_iter()
+        .map(|w| WeaponBundle {
+            name: w.name,
+            display_name: w.display_name,
+            zone: zone_name.to_string(),
+            game: "codol".to_string(),
+            viewmodels: w.viewmodels,
+            worldmodels: w.worldmodels,
+            hand_model: w.hand_model,
+            extra_models: w.extra_models,
+            anims: w
+                .anims
+                .into_iter()
+                .map(|(slot_idx, anim_name)| WeaponSlotAnim {
+                    slot: weap_anim_slot_name(slot_idx),
+                    anim_name,
+                })
+                .collect(),
+            hide_tags: Vec::new(),
+            notetrack_sounds: Vec::new(),
+            sound_aliases: w.sound_aliases,
+            effects: w.effects,
+            materials: w.materials,
+        })
+        .collect();
+    let aliases = replay
+        .rec
+        .sound_aliases
+        .into_iter()
+        .map(|a| SoundAliasDef {
+            alias_name: a.alias_name,
+            sound_file: a.sound_file,
+            is_streamed: a.is_streamed,
+            vol_min: a.vol_min,
+            vol_max: a.vol_max,
+            pitch_min: a.pitch_min,
+            pitch_max: a.pitch_max,
+            dist_min: a.dist_min,
+            dist_max: a.dist_max,
+            looping: a.looping,
+            secondary_alias: a.secondary_alias,
+            zone: zone_name.to_string(),
+        })
+        .collect();
+    let localize = replay
+        .rec
+        .data
+        .into_iter()
+        .filter_map(|d| match d {
+            DataRec::Localize { key: Some(k), text } => Some((k, text.unwrap_or_default())),
+            _ => None,
+        })
+        .collect();
+    (weapons, aliases, localize)
+}
+
+/// Replays a CoDOL zone and returns its embedded `LoadedSound` assets.
+pub fn zone_loaded_sounds(zone: &Zone, zone_name: &str) -> Vec<crate::sound::Sound> {
+    let Ok(mut replay) = Replay::new(zone) else { return Vec::new() };
+    for i in 0..zone.assets.len() {
+        let _ = replay.replay_asset(zone, i);
+    }
+    replay
+        .rec
+        .loaded_sounds
+        .into_iter()
+        .map(|s| crate::sound::Sound {
+            name: s.name,
+            zone: zone_name.to_string(),
+            format: s.format,
+            channels: s.channels,
+            rate: s.rate,
+            bits: s.bits,
+            block_align: s.block_align,
+            data: s.data,
+        })
+        .collect()
+}
+
 /// The assets a zone defines, by name, as (zone builder type, name): models, materials, images, technique sets, model surfaces and
 /// animations (the types whose names the replay records), in the order the zone stores them, each once.
 pub fn zone_asset_list(zone: &Zone) -> Vec<(&'static str, String)> {
@@ -246,7 +403,7 @@ pub fn build_anim_index(root: &Path, progress: &(AtomicUsize, AtomicUsize), filt
 ");
     for path in &zones {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if let Ok(zone) = Zone::open(path, &key) {
+        if let Ok(zone) = Zone::open_shared(path, &key) {
             let _ = writeln!(out, "zone	{name}	{}", zone.version);
             export_zone_anims(&zone, &mut out, filter);
         }
@@ -359,22 +516,64 @@ pub fn survey(root: &Path) -> ZoneSurvey {
 }
 
 /// Replays every zone of a game folder and returns the model index text. `progress` is (zones done, zones total).
+/// Per-zone exported chunks are cached on disk (`zone-models-<hash>.bin`), so unchanged `.ff` files are not
+/// decrypted or inflated again.
 pub fn build_index(root: &Path, progress: &(AtomicUsize, AtomicUsize)) -> Result<String> {
-    let key = find_key(root)?;
+    use crate::ifs_cache::fingerprint;
+    use crate::zone_cache::{ModelExportCache, cache_file, zone_key};
+
     let zones = zone_files(root);
     if zones.is_empty() {
         bail!("no fastfiles found under {}", root.display());
     }
     progress.1.store(zones.len(), Ordering::Relaxed);
+
+    let cpath = cache_file("zone-models", root);
+    let mut cache = cpath.as_deref().map(ModelExportCache::load).unwrap_or_default();
+    let mut dirty = false;
+    let mut key: Option<ArchiveKey> = None;
     let mut out = String::from("#codol-zone-export 1\n");
+    let mut live_keys = HashSet::with_capacity(zones.len());
+
     for path in &zones {
+        let zkey = zone_key(root, path);
+        live_keys.insert(zkey.clone());
+        let fp = fingerprint(path);
+        if let Some(fp) = fp
+            && let Some((cached_fp, chunk)) = cache.zones.get(&zkey)
+            && *cached_fp == fp
+        {
+            out.push_str(chunk);
+            progress.0.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let archive_key = match &key {
+            Some(k) => k,
+            None => key.insert(find_key(root)?),
+        };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // A zone that will not open (for example another game version's) is skipped, not fatal.
-        if let Ok(zone) = Zone::open(path, &key) {
-            export_zone(&zone, &name, &mut out);
+        if let Ok(zone) = Zone::open_shared(path, archive_key) {
+            let mut chunk = String::new();
+            export_zone(&zone, &name, &mut chunk);
+            out.push_str(&chunk);
+            if let Some(fp) = fp {
+                cache.zones.insert(zkey, (fp, chunk));
+                dirty = true;
+            }
         }
         progress.0.fetch_add(1, Ordering::Relaxed);
     }
+
+    let before = cache.zones.len();
+    cache.zones.retain(|k, _| live_keys.contains(k));
+    if cache.zones.len() != before {
+        dirty = true;
+    }
+    if dirty && let Some(cp) = cpath.as_deref() {
+        let _ = cache.save(cp);
+    }
+
     if !out.contains("\nmodel\t") {
         bail!("no models were found in {} zones", zones.len());
     }

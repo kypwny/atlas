@@ -41,6 +41,8 @@ enum Layout {
     /// `src_bpp` bytes per texel; `map[i]` = source byte for destination byte i
     /// (255 = constant 0xFF). Destination is BGRA (4) or BGR (3).
     Shuffle { src_bpp: usize, map: [u8; 4], out: Format },
+    /// Modern block-compressed formats (BC4, BC6H, BC7) not in legacy IWI.
+    Bcn(crate::bc::Bc),
 }
 
 pub struct Dds {
@@ -73,6 +75,7 @@ fn layout_from_pixel_format(flags: u32, four: u32, bits: u32, r: u32, g: u32, b:
             f if f == fourcc(b"DXT3") => Format::Dxt3,
             f if f == fourcc(b"DXT5") => Format::Dxt5,
             f if f == fourcc(b"ATI2") || f == fourcc(b"BC5U") => Format::Dxn,
+            f if f == fourcc(b"ATI1") || f == fourcc(b"BC4U") => return Ok(Layout::Bcn(crate::bc::Bc::Bc4)),
             f if f == fourcc(b"DXT2") || f == fourcc(b"DXT4") => {
                 bail!("premultiplied-alpha DXT2/DXT4 is not supported; save as DXT3/DXT5")
             }
@@ -123,6 +126,10 @@ fn layout_from_dxgi(f: u32) -> Result<Layout> {
         74 | 75 => Layout::Plain(Format::Dxt3),
         77 | 78 => Layout::Plain(Format::Dxt5),
         83 => Layout::Plain(Format::Dxn),
+        80 | 81 => Layout::Bcn(crate::bc::Bc::Bc4),
+        95 => Layout::Bcn(crate::bc::Bc::Bc6hUnsigned),
+        96 => Layout::Bcn(crate::bc::Bc::Bc6hSigned),
+        98 | 99 => Layout::Bcn(crate::bc::Bc::Bc7),
         87 | 91 => Layout::Plain(Format::Bgra),
         28 | 29 => Layout::Shuffle { src_bpp: 4, map: [2, 1, 0, 3], out: Format::Bgra },
         61 => Layout::Plain(Format::Lum),
@@ -135,6 +142,7 @@ fn src_bytes(layout: Layout, w: u32, h: u32) -> usize {
     match layout {
         Layout::Plain(f) => iwi::surface_bytes(f, w, h).unwrap(),
         Layout::Shuffle { src_bpp, .. } => w as usize * h as usize * src_bpp,
+        Layout::Bcn(bc) => crate::bc::surface_size(bc, w, h),
     }
 }
 
@@ -202,10 +210,49 @@ impl Dds {
 
     pub fn describe(&self) -> String {
         let f = match self.layout {
-            Layout::Plain(f) => f,
-            Layout::Shuffle { out, .. } => out,
+            Layout::Plain(f) => f.name(),
+            Layout::Shuffle { out, .. } => out.name(),
+            Layout::Bcn(bc) => match bc {
+                crate::bc::Bc::Bc4 => "BC4",
+                crate::bc::Bc::Bc6hSigned => "BC6H_SF16",
+                crate::bc::Bc::Bc6hUnsigned => "BC6H_UF16",
+                crate::bc::Bc::Bc7 => "BC7",
+                _ => "BCn",
+            },
         };
-        format!("{}x{} {} {} mip(s){}", self.width, self.height, f.name(), self.mip_count(), if self.faces() == 6 { ", cubemap" } else { "" })
+        format!("{}x{} {} {} mip(s){}", self.width, self.height, f, self.mip_count(), if self.faces() == 6 { ", cubemap" } else { "" })
+    }
+
+    /// Decodes the largest mip (face 0) to tightly packed RGBA8.
+    pub fn decode_rgba(&self) -> Result<Vec<u8>> {
+        let top = &self.data[0][0];
+        match self.layout {
+            Layout::Bcn(bc) => Ok(crate::bc::decode(bc, top, self.width, self.height)),
+            Layout::Plain(f) => match f {
+                Format::Dxt1 => Ok(crate::bc::decode(crate::bc::Bc::Dxt1, top, self.width, self.height)),
+                Format::Dxt3 => Ok(crate::bc::decode(crate::bc::Bc::Dxt3, top, self.width, self.height)),
+                Format::Dxt5 => Ok(crate::bc::decode(crate::bc::Bc::Dxt5, top, self.width, self.height)),
+                Format::Dxn => Ok(crate::bc::decode(crate::bc::Bc::Dxn, top, self.width, self.height)),
+                Format::Bgra => Ok(top.chunks_exact(4).flat_map(|c| [c[2], c[1], c[0], c[3]]).collect()),
+                Format::Bgr => Ok(top.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect()),
+                Format::LumAlpha => Ok(top.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect()),
+                Format::Lum | Format::R8 => Ok(top.iter().flat_map(|&l| [l, l, l, 255]).collect()),
+                Format::Alpha => Ok(top.iter().flat_map(|&a| [255, 255, 255, a]).collect()),
+                _ => bail!("DDS decode_rgba: unsupported format {:?}", f),
+            },
+            Layout::Shuffle { src_bpp, map, .. } => {
+                let mut out = vec![255u8; self.width as usize * self.height as usize * 4];
+                for (i, px) in out.chunks_exact_mut(4).enumerate() {
+                    let s = &top[i * src_bpp..];
+                    // map is BGRA order; convert to RGBA
+                    px[0] = s[map[2] as usize];
+                    px[1] = s[map[1] as usize];
+                    px[2] = s[map[0] as usize];
+                    px[3] = if src_bpp == 4 && map[3] < 4 { s[map[3] as usize] } else { 255 };
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Converts to stored IWI form with the given flags. DDS stores each face's
@@ -215,6 +262,7 @@ impl Dds {
         let out_fmt = match layout {
             Layout::Plain(f) => f,
             Layout::Shuffle { out, .. } => out,
+            Layout::Bcn(_) => bail!("BC4/BC6H/BC7 cannot be stored in legacy IWI"),
         };
         let n = self.mip_count();
         let mut mips: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n];
@@ -232,6 +280,7 @@ impl Dds {
                         }
                         v
                     }
+                    Layout::Bcn(_) => unreachable!(),
                 });
             }
         }

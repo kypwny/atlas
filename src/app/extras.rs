@@ -178,7 +178,8 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let Some(dir) = rfd::FileDialog::new().set_title("Folder for the files").pick_folder() else { return };
+        let Some(base) = rfd::FileDialog::new().set_title("Folder for the files (a named folder is created inside)").pick_folder() else { return };
+        let dir = crate::export::named_dir(&base, &if items.len() == 1 { items[0].name.clone() } else { "images".to_string() });
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.batch_message = Some(format!("Writing {} file(s) ...", items.len()));
@@ -414,12 +415,16 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut s.sound_fx.analyser_trail, "Analyser trail");
+                ui.checkbox(&mut s.sound_fx.analyser_trail, "Pro trail");
                 ui.checkbox(&mut s.sound_fx.analyser_peak_hold, "Peak hold");
             });
             ui.horizontal(|ui| {
-                ui.label("Analyser fill");
+                ui.label("Pro fill");
                 ui.add(egui::Slider::new(&mut s.sound_fx.analyser_fill, settings::ANALYSER_FILL_RANGE.0..=settings::ANALYSER_FILL_RANGE.1).step_by(0.02));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Pro tilt");
+                ui.add(egui::Slider::new(&mut s.sound_fx.analyser_tilt, settings::ANALYSER_TILT_RANGE.0..=settings::ANALYSER_TILT_RANGE.1).step_by(0.5).suffix(" dB/oct"));
             });
             ui.separator();
             ui.strong("Data");

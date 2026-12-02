@@ -286,6 +286,10 @@ pub fn encode(kind: Bc, rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
                     out.extend_from_slice(&alpha_block(&px.map(|p| p[0])));
                     out.extend_from_slice(&alpha_block(&px.map(|p| p[1])));
                 }
+                Bc::Bc4 => out.extend_from_slice(&alpha_block(&px.map(|p| p[0]))),
+                Bc::Bc6hSigned | Bc::Bc6hUnsigned | Bc::Bc7 => {
+                    panic!("BC6H/BC7 encoding is not supported");
+                }
             }
         }
     }

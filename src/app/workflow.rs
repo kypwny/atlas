@@ -14,14 +14,20 @@ pub(super) fn reveal(path: &Path) {
     {
         use std::process::Command;
         if path.is_file() {
-            let _ = Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+            let _ = Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
         } else {
             let _ = Command::new("explorer").arg(path).spawn();
         }
     }
     #[cfg(not(windows))]
     {
-        let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+        let dir = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
 }
@@ -37,7 +43,10 @@ pub(super) struct ZoneRow {
 /// What a background zone job found.
 enum MapJob {
     /// Assets of a zone, to be turned into IWD entries on the UI thread.
-    Pack { zone: String, assets: Vec<(&'static str, String)> },
+    Pack {
+        zone: String,
+        assets: Vec<(String, String)>,
+    },
     Message(String),
 }
 
@@ -52,10 +61,12 @@ pub(super) struct MapsState {
 }
 
 /// The asset list as zone builder CSV lines (`type,name`), with a comment header.
-pub(super) fn asset_list_text(zone: &str, assets: &[(&'static str, String)]) -> String {
-    let mut s = format!("// asset list of {zone}, written by atlas\n// only the types whose names the zone reader records: xmodel, xmodelsurfs, material, techset, image, xanim\n");
+pub(super) fn asset_list_text(zone: &str, assets: &[(impl AsRef<str>, String)]) -> String {
+    let mut s = format!(
+        "// asset list of {zone}, written by atlas\n// only the types whose names the zone reader records: xmodel, xmodelsurfs, material, techset, image, xanim\n"
+    );
     for (ty, name) in assets {
-        s.push_str(&format!("{ty},{name}\n"));
+        s.push_str(&format!("{},{name}\n", ty.as_ref()));
     }
     s
 }
@@ -75,7 +86,12 @@ impl App {
             self.save_game_cache();
         }
         if !self.games_open {
+            self.games.was_open = false;
             return;
+        }
+        if !self.games.was_open {
+            self.games.was_open = true;
+            self.games.verified.clear();
         }
         let mut open = true;
         // known folders: the one open now and the recent ones
@@ -92,12 +108,13 @@ impl App {
         let mut remove = None;
         let mut check = None;
         let mut check_shallow = Vec::new();
+        let mut revalidate = Vec::new();
         egui::Window::new("Games").open(&mut open).default_width(560.0).default_height(420.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Add a folder…").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().set_title("Game folder").pick_folder() {
-                        open_folder = Some(dir);
-                    }
+                if ui.button("Add a folder…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().set_title("Game folder").pick_folder()
+                {
+                    open_folder = Some(dir);
                 }
                 ui.weak("Folders you open are remembered here and cached on disk. Use Check again to refresh.");
             });
@@ -111,6 +128,11 @@ impl App {
                     let cached = self.games.cache.get(f).cloned();
                     if cached.is_none() && !checking {
                         check_shallow.push(f.clone());
+                    } else if let Some(info) = &cached
+                        && !checking
+                        && self.games.verified.insert(f.clone())
+                    {
+                        revalidate.push((f.clone(), info.clone()));
                     }
                     let current = self.root.as_ref().is_some_and(|r| r.display().to_string() == *f);
                     if let Some(info) = cached {
@@ -167,9 +189,14 @@ impl App {
         });
         self.games_open = open;
         for f in check_shallow {
+            self.games.verified.insert(f.clone());
             self.games.start_check(ctx, f, false);
         }
+        for (f, prev) in revalidate {
+            self.games.revalidate_if_stale(ctx, f, prev);
+        }
         if let Some(f) = check {
+            self.games.verified.insert(f.clone());
             self.games.start_check(ctx, f, true);
         }
         if let Some(f) = remove {
@@ -190,22 +217,29 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Log").open(&mut open).default_width(640.0).default_height(300.0).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(log::lines().join("\n"));
-                }
-                if ui.button("Clear").clicked() {
-                    log::clear();
-                }
-                ui.weak(format!("{} lines", log::count()));
+        egui::Window::new("Log")
+            .open(&mut open)
+            .default_width(640.0)
+            .default_height(300.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(log::lines().join("\n"));
+                    }
+                    if ui.button("Clear").clicked() {
+                        log::clear();
+                    }
+                    ui.weak(format!("{} lines", log::count()));
+                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for l in log::lines() {
+                            ui.label(egui::RichText::new(l).monospace().size(12.0));
+                        }
+                    });
             });
-            egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                for l in log::lines() {
-                    ui.label(egui::RichText::new(l).monospace().size(12.0));
-                }
-            });
-        });
         self.log_open = open;
         // keep refreshing while it is open, so lines from background jobs appear
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -214,23 +248,43 @@ impl App {
     // ---- Maps tab ---------------------------------------------------------------------------------------------
 
     fn load_zone_rows(&mut self) {
-        let Some(root) = self.root.clone() else { return };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         if self.maps.for_root.as_ref() == Some(&root) {
             return;
         }
         let mut rows: Vec<ZoneRow> = zexport::survey_files(&root)
             .into_iter()
             .filter_map(|p| {
-                let peek = fastfile::peek(&p).ok()?;
+                // the NX1 development build (`NXff0100` / `NXffu100`) is not a CoDOL/S1 fastfile: label it from its own header.
+                let build = match fastfile::peek(&p) {
+                    Ok(peek) => fastfile::version_info(peek.family, peek.version)
+                        .build
+                        .to_string(),
+                    Err(_) => {
+                        use std::io::Read;
+                        let mut head = [0u8; 12];
+                        std::fs::File::open(&p).ok()?.read_exact(&mut head).ok()?;
+                        if head.starts_with(b"NXff") {
+                            format!(
+                                "Future Warfare (NX1, v{})",
+                                u32::from_be_bytes(head[8..12].try_into().ok()?)
+                            )
+                        } else {
+                            return None;
+                        }
+                    }
+                };
                 Some(ZoneRow {
                     name: p.file_name()?.to_string_lossy().into_owned(),
-                    build: fastfile::version_info(peek.family, peek.version).build.to_string(),
+                    build,
                     size: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
                     path: p,
                 })
             })
             .collect();
-        rows.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        rows.sort_by_key(|r| r.name.to_ascii_lowercase());
         self.maps.rows = rows;
         self.maps.for_root = Some(root);
         self.maps.selected = None;
@@ -247,19 +301,31 @@ impl App {
             }
             MapJob::Pack { zone, assets } => {
                 let Some(cat) = self.catalog.clone() else {
-                    self.maps.message = Some("Open the game folder's images first (Images tab).".into());
+                    self.maps.message =
+                        Some("Open the game folder's images first (Images tab).".into());
                     return;
                 };
                 let (mut entries, mut missing) = (Vec::new(), 0usize);
-                for (ty, name) in assets.iter().filter(|(t, _)| *t == "image") {
+                for (ty, name) in assets.iter().filter(|(t, _)| t == "image") {
                     let _ = ty;
                     let key = name.to_ascii_lowercase();
-                    match cat.entries.binary_search_by(|e| e.name.as_str().cmp(key.as_str())) {
+                    match cat
+                        .entries
+                        .binary_search_by(|e| e.name.as_str().cmp(key.as_str()))
+                    {
                         Ok(i) => entries.extend(self.pack_entry(&cat, i, None)),
                         Err(_) => missing += 1,
                     }
                 }
-                let m = format!("{zone}: {} image(s) added to the Pack IWD window{}", entries.len(), if missing > 0 { format!(", {missing} not installed as images here") } else { String::new() });
+                let m = format!(
+                    "{zone}: {} image(s) added to the Pack IWD window{}",
+                    entries.len(),
+                    if missing > 0 {
+                        format!(", {missing} not installed as images here")
+                    } else {
+                        String::new()
+                    }
+                );
                 log::log(&m);
                 self.iwd.add(entries);
                 self.maps.message = Some(m);
@@ -267,21 +333,27 @@ impl App {
         }
     }
 
-    /// Runs `work` on a thread against the opened zone; the key comes from the game folder.
-    fn zone_job(&mut self, row: usize, work: impl FnOnce(&crate::zone::Zone, String) -> MapJob + Send + 'static) {
-        let Some(root) = self.root.clone() else { return };
-        let (path, name) = (self.maps.rows[row].path.clone(), self.maps.rows[row].name.clone());
+    /// Runs `work` on a thread against the zone's cached (or freshly extracted) asset list.
+    fn zone_job(
+        &mut self,
+        row: usize,
+        work: impl FnOnce(Vec<(String, String)>, String) -> MapJob + Send + 'static,
+    ) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let (path, name) = (
+            self.maps.rows[row].path.clone(),
+            self.maps.rows[row].name.clone(),
+        );
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.maps.message = Some(format!("Reading {name} ..."));
         log::log(format!("reading zone {name}"));
         std::thread::spawn(move || {
-            let job = (|| -> Result<MapJob> {
-                let key = zexport::find_key(&root)?;
-                let zone = crate::zone::Zone::open(&path, &key)?;
-                Ok(work(&zone, name))
-            })()
-            .unwrap_or_else(|e| MapJob::Message(format!("{e:#}")));
+            let job = crate::zone_cache::codol_asset_list(&root, &path)
+                .map(|assets| work(assets, name))
+                .unwrap_or_else(|e| MapJob::Message(format!("{e:#}")));
             let _ = tx.send(job);
             ctx.request_repaint();
         });
@@ -294,7 +366,15 @@ impl App {
         if let Some(want) = self.pending_map.clone() {
             // a zone file name, or the end of its path (`iw4x/x86/english/mp_rust.ff`) to pick one of several folders' copies
             let tail = want.replace('\\', "/").to_ascii_lowercase();
-            if let Some(row) = self.maps.rows.iter().find(|r| r.name.eq_ignore_ascii_case(&want) || (tail.contains('/') && r.path.to_string_lossy().replace('\\', "/").to_ascii_lowercase().ends_with(&tail))) {
+            if let Some(row) = self.maps.rows.iter().find(|r| {
+                r.name.eq_ignore_ascii_case(&want)
+                    || (tail.contains('/')
+                        && r.path
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .to_ascii_lowercase()
+                            .ends_with(&tail))
+            }) {
                 let (path, name) = (row.path.clone(), row.name.clone());
                 self.pending_map = None;
                 self.open_map(path, name);
@@ -307,59 +387,118 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.maps.filter).hint_text("filter zones…").desired_width(220.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.maps.filter)
+                    .hint_text("filter zones…")
+                    .desired_width(220.0),
+            );
             ui.weak(format!("{} zones", self.maps.rows.len()));
         });
-        let words: Vec<String> = self.maps.filter.split_whitespace().map(str::to_lowercase).collect();
-        let shown: Vec<usize> = (0..self.maps.rows.len()).filter(|&i| words.iter().all(|w| self.maps.rows[i].name.to_ascii_lowercase().contains(w))).collect();
+        let words: Vec<String> = self
+            .maps
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let shown: Vec<usize> = (0..self.maps.rows.len())
+            .filter(|&i| {
+                words
+                    .iter()
+                    .all(|w| self.maps.rows[i].name.to_ascii_lowercase().contains(w))
+            })
+            .collect();
         // actions for the selected zone
         let selected = self.maps.selected.filter(|i| *i < self.maps.rows.len());
         ui.horizontal_wrapped(|ui| {
             let busy = self.maps.rx.is_some();
             let can = selected.is_some() && !busy;
-            if ui.add_enabled(can, egui::Button::new("Pack its images into an IWD")).on_hover_text("Reads the zone and adds the images it defines to the Pack IWD window").clicked() {
-                if let Some(i) = selected {
-                    self.zone_job(i, |z, name| MapJob::Pack { zone: name, assets: zexport::zone_asset_list(z) });
+            if ui
+                .add_enabled(can, egui::Button::new("Pack its images into an IWD"))
+                .on_hover_text(
+                    "Reads the zone and adds the images it defines to the Pack IWD window",
+                )
+                .clicked()
+                && let Some(i) = selected
+            {
+                self.zone_job(i, |assets, name| MapJob::Pack {
+                    zone: name,
+                    assets,
+                });
+            }
+            if ui
+                .add_enabled(can, egui::Button::new("Write asset list…"))
+                .on_hover_text("Zone builder CSV lines (type,name) for the assets the zone defines")
+                .clicked()
+                && let Some(i) = selected
+            {
+                let stem = self.maps.rows[i].name.trim_end_matches(".ff").to_string();
+                if let Some(out) = rfd::FileDialog::new()
+                    .set_file_name(format!("{stem}.csv"))
+                    .add_filter("CSV", &["csv"])
+                    .save_file()
+                {
+                    self.zone_job(i, move |assets, name| {
+                        match std::fs::write(&out, asset_list_text(&name, &assets)) {
+                            Ok(()) => MapJob::Message(format!(
+                                "{name}: {} assets written to {}",
+                                assets.len(),
+                                out.display()
+                            )),
+                            Err(e) => MapJob::Message(format!("{}: {e}", out.display())),
+                        }
+                    });
                 }
             }
-            if ui.add_enabled(can, egui::Button::new("Write asset list…")).on_hover_text("Zone builder CSV lines (type,name) for the assets the zone defines").clicked() {
-                if let Some(i) = selected {
-                    let stem = self.maps.rows[i].name.trim_end_matches(".ff").to_string();
-                    if let Some(out) = rfd::FileDialog::new().set_file_name(format!("{stem}.csv")).add_filter("CSV", &["csv"]).save_file() {
-                        self.zone_job(i, move |z, name| {
-                            let assets = zexport::zone_asset_list(z);
-                            match std::fs::write(&out, asset_list_text(&name, &assets)) {
-                                Ok(()) => MapJob::Message(format!("{name}: {} assets written to {}", assets.len(), out.display())),
-                                Err(e) => MapJob::Message(format!("{}: {e}", out.display())),
-                            }
-                        });
-                    }
-                }
+            if ui
+                .add_enabled(
+                    selected.is_some() && self.mapview.rx.is_none(),
+                    egui::Button::new("View map"),
+                )
+                .on_hover_text(
+                    "Shows the zone's world geometry in the 3D viewer, a surface per material",
+                )
+                .clicked()
+                && let Some(i) = selected
+            {
+                let (path, name) = (
+                    self.maps.rows[i].path.clone(),
+                    self.maps.rows[i].name.clone(),
+                );
+                self.open_map(path, name);
             }
-            if ui.add_enabled(selected.is_some() && self.mapview.rx.is_none(), egui::Button::new("View map")).on_hover_text("Shows the zone's world geometry in the 3D viewer, a surface per material").clicked() {
-                if let Some(i) = selected {
-                    let (path, name) = (self.maps.rows[i].path.clone(), self.maps.rows[i].name.clone());
-                    self.open_map(path, name);
-                }
-            }
-            if ui.add_enabled(selected.is_some(), egui::Button::new("Show in folder")).clicked() {
-                if let Some(i) = selected {
-                    reveal(&self.maps.rows[i].path);
-                }
+            if ui
+                .add_enabled(selected.is_some(), egui::Button::new("Show in folder"))
+                .clicked()
+                && let Some(i) = selected
+            {
+                reveal(&self.maps.rows[i].path);
             }
         });
         ui.separator();
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, shown.len(), |ui, range| {
-            for k in range {
-                let i = shown[k];
-                let r = &self.maps.rows[i];
-                let text = format!("{:<44} {:>9}   {}", r.name, format!("{:.1} MB", r.size as f64 / 1048576.0), r.build);
-                if ui.selectable_label(self.maps.selected == Some(i), egui::RichText::new(text).monospace()).clicked() {
-                    self.maps.selected = Some(i);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, shown.len(), |ui, range| {
+                for k in range {
+                    let i = shown[k];
+                    let r = &self.maps.rows[i];
+                    let text = format!(
+                        "{:<44} {:>9}   {}",
+                        r.name,
+                        format!("{:.1} MB", r.size as f64 / 1048576.0),
+                        r.build
+                    );
+                    if ui
+                        .selectable_label(
+                            self.maps.selected == Some(i),
+                            egui::RichText::new(text).monospace(),
+                        )
+                        .clicked()
+                    {
+                        self.maps.selected = Some(i);
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
@@ -368,6 +507,8 @@ pub(super) struct GamesState {
     pub cache: HashMap<String, GameInfo>,
     in_flight: HashMap<String, u64>,
     generation: HashMap<String, u64>,
+    verified: std::collections::HashSet<String>,
+    was_open: bool,
     next_gen: u64,
     tx: Option<Sender<(String, u64, GameInfo)>>,
     rx: Option<Receiver<(String, u64, GameInfo)>>,
@@ -390,22 +531,41 @@ impl GamesState {
         self.in_flight.contains_key(folder)
     }
 
-    fn start_check(&mut self, ctx: &egui::Context, folder: String, deep: bool) {
+    fn ensure_channel(&mut self) -> Sender<(String, u64, GameInfo)> {
         if self.tx.is_none() {
             let (tx, rx) = channel();
             self.tx = Some(tx);
             self.rx = Some(rx);
         }
+        self.tx.as_ref().unwrap().clone()
+    }
+
+    fn start_check(&mut self, ctx: &egui::Context, folder: String, deep: bool) {
+        let tx = self.ensure_channel();
         self.next_gen += 1;
         let id = self.next_gen;
         self.generation.insert(folder.clone(), id);
         self.in_flight.insert(folder.clone(), id);
-        let tx = self.tx.as_ref().unwrap().clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let info = gameinfo::detect(Path::new(&folder), deep);
             let _ = tx.send((folder, id, info));
             ctx.request_repaint();
+        });
+    }
+
+    fn revalidate_if_stale(&mut self, ctx: &egui::Context, folder: String, prev: GameInfo) {
+        let tx = self.ensure_channel();
+        self.next_gen += 1;
+        let id = self.next_gen;
+        self.generation.insert(folder.clone(), id);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if prev.is_stale() {
+                let info = gameinfo::detect(Path::new(&folder), prev.deep);
+                let _ = tx.send((folder, id, info));
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -429,6 +589,7 @@ impl GamesState {
         self.cache.remove(folder);
         self.in_flight.remove(folder);
         self.generation.remove(folder);
+        self.verified.remove(folder);
     }
 }
 
@@ -438,7 +599,10 @@ mod tests {
 
     #[test]
     fn the_asset_list_is_zone_builder_csv_with_a_comment_header() {
-        let t = asset_list_text("mp_x.ff", &[("xmodel", "a_b".into()), ("image", "c".into())]);
+        let t = asset_list_text(
+            "mp_x.ff",
+            &[("xmodel", "a_b".into()), ("image", "c".into())],
+        );
         let lines: Vec<&str> = t.lines().collect();
         assert!(lines[0].starts_with("//") && lines[1].starts_with("//"));
         assert_eq!(&lines[2..], ["xmodel,a_b", "image,c"]);
@@ -453,12 +617,26 @@ mod tests {
         gs.generation.insert("D:/a".into(), 2);
         gs.in_flight.insert("D:/a".into(), 2);
         // stale generation 1 arrives after gen 2 was issued
-        let _ = tx.send(("D:/a".into(), 1, GameInfo { name: "old".into(), ..Default::default() }));
+        let _ = tx.send((
+            "D:/a".into(),
+            1,
+            GameInfo {
+                name: "old".into(),
+                ..Default::default()
+            },
+        ));
         assert!(!gs.poll());
         assert!(gs.cache.is_empty());
         assert!(gs.is_checking("D:/a"));
         // gen 2 arrives
-        let _ = tx.send(("D:/a".into(), 2, GameInfo { name: "new".into(), ..Default::default() }));
+        let _ = tx.send((
+            "D:/a".into(),
+            2,
+            GameInfo {
+                name: "new".into(),
+                ..Default::default()
+            },
+        ));
         assert!(gs.poll());
         assert_eq!(gs.cache.get("D:/a").unwrap().name, "new");
         assert!(!gs.is_checking("D:/a"));
@@ -466,7 +644,14 @@ mod tests {
         gs.generation.insert("D:/b".into(), 3);
         gs.in_flight.insert("D:/b".into(), 3);
         gs.forget("D:/b");
-        let _ = tx.send(("D:/b".into(), 3, GameInfo { name: "ghost".into(), ..Default::default() }));
+        let _ = tx.send((
+            "D:/b".into(),
+            3,
+            GameInfo {
+                name: "ghost".into(),
+                ..Default::default()
+            },
+        ));
         assert!(!gs.poll());
         assert!(!gs.cache.contains_key("D:/b"));
     }

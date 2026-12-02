@@ -12,8 +12,10 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 
 const PROPS: &[&str] = &["textures", "images"];
 
@@ -24,8 +26,30 @@ pub(super) struct MaterialState {
     visible: Vec<usize>,
     selected: Option<String>,
     pub(super) message: Option<String>,
-    /// Which index the visible list was made from (its address), so a rebuilt index refreshes it.
+    /// Which index (or zone material list) the visible list was made from, so a rebuild refreshes it.
     index_key: usize,
+    zone_materials: Vec<Material>,
+    for_root: Option<PathBuf>,
+    rx: Option<Receiver<Result<Vec<Material>, String>>>,
+    progress: Arc<(AtomicUsize, AtomicUsize)>,
+    generation: usize,
+}
+
+impl MaterialState {
+    pub(super) fn reset(&mut self) {
+        self.zone_materials.clear();
+        self.for_root = None;
+        self.rx = None;
+        self.applied = None;
+        self.visible.clear();
+        self.selected = None;
+        self.message = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.rx.is_some()
+    }
 }
 
 fn semantic_name(s: u8) -> String {
@@ -109,22 +133,98 @@ pub(super) fn export_materials(mats: &[&Material], cat: Option<&Catalog>, out: &
 }
 
 impl App {
+    fn start_zone_material_scan(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        if self.materials.rx.is_some() {
+            return;
+        }
+        let progress = Arc::clone(&self.materials.progress);
+        progress.0.store(0, Ordering::Relaxed);
+        progress.1.store(0, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        self.materials.rx = Some(rx);
+        self.materials.for_root = Some(root.clone());
+        self.materials.message = None;
+        std::thread::spawn(move || {
+            let r = crate::export::weapon::collect_materials(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_zone_materials(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.materials.rx else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        let Ok(res) = rx.try_recv() else { return };
+        self.materials.rx = None;
+        match res {
+            Ok(list) => {
+                log::log(format!("materials: loaded {} zone materials", list.len()));
+                self.materials.message = Some(format!("Loaded {} zone materials", list.len()));
+                self.materials.zone_materials = list;
+                self.materials.generation = self.materials.generation.wrapping_add(1);
+                self.materials.applied = None;
+            }
+            Err(e) => {
+                log::log(format!("materials: {e}"));
+                self.materials.message = Some(e);
+            }
+        }
+    }
+
     pub(super) fn materials_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(index) = self.models.index() else {
+        let ctx = ui.ctx().clone();
+        self.poll_zone_materials(&ctx);
+        let index = self.models.index();
+        let is_zone_game = self
+            .root
+            .as_deref()
+            .and_then(crate::export::weapon::detect_game_kind)
+            .is_some_and(|k| k != crate::export::weapon::GameKind::CoDol);
+        if index.is_none() && is_zone_game && self.materials.rx.is_none() && self.materials.for_root != self.root {
+            self.start_zone_material_scan();
+        }
+        if index.is_none() && self.materials.zone_materials.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
-                ui.label("Materials come from the model index, which reads the game's zones.");
-                if ui.add_enabled(self.root.is_some() && !self.models.is_busy(), egui::Button::new("Build the model index")).clicked() {
-                    self.models.build_index();
-                }
-                if self.root.is_none() {
-                    ui.weak("Open a game folder first.");
+                if self.materials.rx.is_some() {
+                    let done = self.materials.progress.0.load(Ordering::Relaxed);
+                    let total = self.materials.progress.1.load(Ordering::Relaxed);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if total > 0 {
+                            format!("Scanning zone materials ({done}/{total})…")
+                        } else {
+                            "Scanning zone materials…".to_string()
+                        });
+                    });
+                } else if is_zone_game {
+                    ui.label("Materials live inside the game's .ff zones.");
+                    if ui.button("Scan zone materials").clicked() {
+                        self.start_zone_material_scan();
+                    }
+                } else {
+                    ui.label("Materials come from the model index, which reads the game's zones.");
+                    if ui.add_enabled(self.root.is_some() && !self.models.is_busy(), egui::Button::new("Build the model index")).clicked() {
+                        self.models.build_index();
+                    }
+                    if self.root.is_none() {
+                        ui.weak("Open a game folder first.");
+                    }
                 }
             });
             return;
+        }
+        let zone_mats = self.materials.zone_materials.clone();
+        let all: Vec<&Material> = match &index {
+            Some(idx) => idx.materials(),
+            None => zone_mats.iter().collect(),
         };
-        let all = index.materials();
-        let key = Arc::as_ptr(&index) as usize;
+        let key = match &index {
+            Some(idx) => Arc::as_ptr(idx) as usize,
+            None => self.materials.generation.wrapping_mul(2) | 1,
+        };
         if self.materials.index_key != key {
             self.materials.index_key = key;
             self.materials.applied = None;
@@ -146,12 +246,14 @@ impl App {
             let (format, fix) = (self.settings.image_format, self.settings.normal_fix);
             let sel = self.materials.selected.as_ref().and_then(|n| all.iter().find(|m| &m.name == n).copied());
             if ui.add_enabled(sel.is_some(), egui::Button::new("Export…")).on_hover_text(format!("Writes the material as JSON and its images as {}", format.label())).clicked() {
-                if let (Some(m), Some(dir)) = (sel, rfd::FileDialog::new().set_title("Folder for the material").pick_folder()) {
+                if let (Some(m), Some(base)) = (sel, rfd::FileDialog::new().set_title("Folder for the material (a folder named after it is created inside)").pick_folder()) {
+                    let dir = crate::export::named_dir(&base, &m.name);
                     self.finish_material_export(&[m], &dir, format, fix);
                 }
             }
             if ui.add_enabled(!self.materials.visible.is_empty(), egui::Button::new(format!("Export {} shown…", self.materials.visible.len()))).clicked() {
-                if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the materials").pick_folder() {
+                if let Some(base) = rfd::FileDialog::new().set_title("Folder for the materials (a \"materials\" folder is created inside)").pick_folder() {
+                    let dir = crate::export::named_dir(&base, "materials");
                     let list: Vec<&Material> = self.materials.visible.iter().map(|&i| all[i]).collect();
                     self.finish_material_export(&list, &dir, format, fix);
                 }
@@ -160,13 +262,13 @@ impl App {
         ui.separator();
 
         let sel = self.materials.selected.clone().and_then(|n| all.iter().find(|m| m.name == n).copied());
-        egui::Panel::right("material_details").resizable(true).default_size(420.0).show(ui, |ui| match sel {
+        egui::Panel::right("material_details").resizable(true).default_size(420.0).show(ui, |ui| super::fixed_panel_ui(ui, |ui| match sel {
             None => {
                 ui.weak("Select a material.");
             }
             Some(m) => {
-                ui.horizontal(|ui| {
-                    ui.heading(&m.name);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&m.name).heading()).wrap());
                     if ui.button("Copy name").clicked() {
                         ui.ctx().copy_text(m.name.clone());
                     }
@@ -179,7 +281,7 @@ impl App {
                 }
                 ui.separator();
                 for t in &m.textures {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.weak(format!("{:<9}", semantic_name(t.semantic)));
                         match &t.image {
                             Some(img) => {
@@ -202,9 +304,10 @@ impl App {
                     }
                 }
             }
-        });
+        }));
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, self.materials.visible.len(), |ui, range| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for k in range {
                 let Some(&mi) = self.materials.visible.get(k) else { continue };
                 let Some(&m) = all.get(mi) else { continue };

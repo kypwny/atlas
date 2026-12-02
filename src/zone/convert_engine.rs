@@ -84,7 +84,7 @@ enum Mod {
 }
 
 #[derive(Debug)]
-struct Member {
+pub(crate) struct Member {
     name: String,
     off: u32,
     ty: Option<usize>,
@@ -170,7 +170,9 @@ impl Schema {
         let text = match game {
             Game::T6 => panic!("the converter has no Black Ops II layout"),
             Game::Iw3 => include_str!("schema/iw3.json"),
+            Game::T4 => include_str!("schema/t4.json"),
             Game::Iw4 => include_str!("schema/iw4.json"),
+            Game::T5 => include_str!("schema/t5.json"),
             Game::Iw5 => include_str!("schema/iw5.json"),
         };
         let root: Value = serde_json::from_str(text)?;
@@ -262,12 +264,16 @@ impl Schema {
     pub fn get(game: Game) -> &'static Schema {
         static T6: OnceLock<Schema> = OnceLock::new();
         static IW3: OnceLock<Schema> = OnceLock::new();
+        static T4: OnceLock<Schema> = OnceLock::new();
         static IW4: OnceLock<Schema> = OnceLock::new();
+        static T5: OnceLock<Schema> = OnceLock::new();
         static IW5: OnceLock<Schema> = OnceLock::new();
         let cell = match game {
             Game::T6 => &T6,
             Game::Iw3 => &IW3,
+            Game::T4 => &T4,
             Game::Iw4 => &IW4,
+            Game::T5 => &T5,
             Game::Iw5 => &IW5,
         };
         cell.get_or_init(|| Schema::load(game).expect("zone schema"))
@@ -419,7 +425,7 @@ struct Scope {
     root: usize,
 }
 
-struct Walker<'a> {
+pub(crate) struct Walker<'a> {
     s: &'static Schema,
     img: &'a [u8],
     pos: usize,
@@ -432,7 +438,7 @@ struct Walker<'a> {
     following: u64,
     mem: Vec<Vec<u8>>,
     off: Vec<usize>,
-    game: Game,
+    _game: Game,
     stack: Vec<usize>,
     temp_stack: Vec<usize>,
     temp_peak: usize,
@@ -466,7 +472,7 @@ struct Walker<'a> {
     /// Write mode state.
     wm: Option<Box<WriteState>>,
     /// The asset-list entry slot being loaded.
-    entry_slot: u32,
+    _entry_slot: u32,
     /// Slots of the asset-list entries (read mode).
     pub top_slots: HashSet<u32>,
     /// Read mode: for a pointer slot of a reusable member in the temporary block, the insert slot of the data it designates
@@ -636,10 +642,6 @@ fn is_array_eval(e: &Expr) -> bool {
 }
 
 impl<'a> Walker<'a> {
-    fn new(game: Game, zone: &'a ZoneImage) -> Walker<'a> {
-        Walker::new_s(Schema::get(game), game, zone)
-    }
-
     fn new_s(s: &'static Schema, game: Game, zone: &'a ZoneImage) -> Walker<'a> {
         let n = s.blocks.len();
         let mut sizes = vec![0usize; n];
@@ -659,7 +661,7 @@ impl<'a> Walker<'a> {
         let n = s.blocks.len();
         Walker {
             s,
-            game,
+            _game: game,
             shift: s.shift,
             psz: s.ptr,
             sshift: s.shift,
@@ -691,7 +693,7 @@ impl<'a> Walker<'a> {
             keep_temp: false,
             events: Vec::new(),
             wm: None,
-            entry_slot: 0,
+            _entry_slot: 0,
             top_slots: HashSet::new(),
             reuse_key: HashMap::new(),
             sync: ExtSync::default(),
@@ -700,6 +702,7 @@ impl<'a> Walker<'a> {
     }
 
     /// Starts recording block operations (32-bit games only).
+    #[allow(dead_code)]
     fn start_recording(&mut self) {
         // the temporary block holds packed structures, so every byte has an entry there; the others every aligned word
         let words = (0..self.s.blocks.len()).map(|b| if self.kind(b) == 0 { vec![u32::MAX; self.sizes[b] + 4] } else if self.kind(b) == 3 { vec![u32::MAX; self.sizes[b] / 4 + 1] } else { Vec::new() }).collect();
@@ -1828,7 +1831,6 @@ impl<'a> Walker<'a> {
         if p == 0 {
             return Ok(());
         }
-        let st = &self.s.structs[sid];
         if in_temp {
             self.push_block(self.s.default_temp);
         }
@@ -2557,7 +2559,8 @@ pub fn emit(game: Game, mut heap: Heap, strings: &[u32], assets: &[(u32, u32)]) 
 
 /// Walks `zone` in read mode (it has to walk exactly), calling `cb` after every asset-list entry while the entry's memory (the
 /// temporary block included) can still be read; the temporary block is reused for the next entry.
-pub fn walk_entries<'a>(game: Game, zone: &'a ZoneImage, cb: &mut dyn FnMut(&Walker<'a>, usize)) -> std::result::Result<Vec<WalkedAsset>, String> {
+#[allow(dead_code)]
+pub(crate) fn walk_entries<'a>(game: Game, zone: &'a ZoneImage, cb: &mut dyn FnMut(&Walker<'a>, usize)) -> std::result::Result<Vec<WalkedAsset>, String> {
     walk_entries_s(Schema::get(game), game, zone, ExtSync::default(), cb)
 }
 
@@ -2575,7 +2578,7 @@ pub struct ExtSync {
 }
 
 /// `walk_entries` for any schema (`label` names the game in messages).
-pub fn walk_entries_s<'a>(s: &'static Schema, game: Game, zone: &'a ZoneImage, sync: ExtSync, cb: &mut dyn FnMut(&Walker<'a>, usize)) -> std::result::Result<Vec<WalkedAsset>, String> {
+pub(crate) fn walk_entries_s<'a>(s: &'static Schema, game: Game, zone: &'a ZoneImage, sync: ExtSync, cb: &mut dyn FnMut(&Walker<'a>, usize)) -> std::result::Result<Vec<WalkedAsset>, String> {
     let n = s.blocks.len();
     let mut w = Walker::new_s(s, game, zone);
     w.sync = sync;

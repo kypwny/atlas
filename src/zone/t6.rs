@@ -254,7 +254,7 @@ impl T6Zone {
         let w = |o: usize| -> Result<u32> { img.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).context("asset list runs past the image") };
         let (string_count, strings_ptr, depend_count, depends_ptr, asset_count, assets_ptr) = (w(40)?, w(44)?, w(48)?, w(52)?, w(56)?, w(60)?);
         let mut pos = 64usize;
-        let mut read_strings = |count: u32, ptr: u32, pos: &mut usize| -> Result<Vec<String>> {
+        let read_strings = |count: u32, ptr: u32, pos: &mut usize| -> Result<Vec<String>> {
             let mut out = Vec::new();
             if ptr == 0 {
                 return Ok(out);

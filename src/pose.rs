@@ -47,7 +47,7 @@ pub fn pose(skel: &Skeleton, anim: &Animation, frame: f32) -> Vec<Xform> {
     let n = skel.names.len();
     let mut world: Vec<Xform> = Vec::with_capacity(n);
     for i in 0..n {
-        let track = anim.tracks.iter().find(|t| t.name == skel.names[i]);
+        let track = anim.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(&skel.names[i]));
         let (bind_q, bind_p) = skel.local[i];
         let rot = track.and_then(|t| t.rotation_at(frame)).map(quat).unwrap_or_else(|| quat(bind_q));
         let pos = track.and_then(|t| t.translation_at(frame)).map(Vec3::from).unwrap_or_else(|| Vec3::from(bind_p));
@@ -65,26 +65,31 @@ pub fn pose(skel: &Skeleton, anim: &Animation, frame: f32) -> Vec<Xform> {
 /// A copy of `model` with positions and normals moved by the pose.
 pub fn skin(model: &Model, bind: &[Xform], posed: &[Xform]) -> Model {
     let mut out = model.clone();
+    skin_into(&mut out, model, &model.skin_weights(), bind, posed);
+    out
+}
+
+/// Writes the posed positions and normals of `base` into `out` (a clone of it), with `weights` from
+/// [`Model::skin_weights`] computed once: for posing the same model every frame.
+pub fn skin_into(out: &mut Model, base: &Model, weights: &[Vec<Vec<(u32, f32)>>], bind: &[Xform], posed: &[Xform]) {
     let skin_mats: Vec<Xform> = bind.iter().zip(posed).map(|(b, p)| p.then(b.inverse())).collect();
-    for (surface, weights) in out.surfaces.iter_mut().zip(model.skin_weights()) {
-        for (v, w) in surface.vertices.iter_mut().zip(weights) {
+    for ((o, s), weights) in out.surfaces.iter_mut().zip(&base.surfaces).zip(weights) {
+        for ((ov, v), w) in o.vertices.iter_mut().zip(&s.vertices).zip(weights) {
             if w.is_empty() {
                 continue;
             }
             let (p, nrm) = (Vec3::from(v.pos), Vec3::from(v.normal));
             let (mut np, mut nn) = (Vec3::ZERO, Vec3::ZERO);
-            for (bone, weight) in w {
+            for &(bone, weight) in w {
                 let m = skin_mats.get(bone as usize).copied().unwrap_or(Xform::IDENTITY);
                 np += m.apply(p) * weight;
                 nn += (m.rot * nrm) * weight;
             }
-            v.pos = np.into();
-            v.normal = nn.normalize_or_zero().into();
+            ov.pos = np.into();
+            ov.normal = nn.normalize_or_zero().into();
         }
     }
-    out
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

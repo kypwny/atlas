@@ -1,11 +1,14 @@
-//! Model export: the shared in-memory model and the writers (SEModel, OBJ, glTF, XMODEL_EXPORT).
+//! Model export: the shared in-memory model and the writers (SEModel, OBJ, glTF, XMODEL_EXPORT, XANIM_EXPORT, Cast).
 
 pub mod cast;
+pub mod gdt;
 pub mod gltf;
 pub mod obj;
 pub mod seanim;
-pub mod t6;
 pub mod semodel;
+pub mod t6;
+pub mod weapon;
+pub mod xanim_export;
 pub mod xmodel_export;
 
 use crate::model::Model;
@@ -19,6 +22,7 @@ pub struct Part {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub uvs1: Vec<[f32; 2]>,
     pub colors: Vec<[u8; 4]>,
     /// (bone, weight) per vertex; weights sum to 1.
     pub weights: Vec<Vec<(u32, f32)>>,
@@ -33,6 +37,8 @@ pub struct ExportMaterial {
     pub name: String,
     pub textures: SurfaceTextures,
     pub state: Option<MaterialState>,
+    pub techset: Option<String>,
+    pub constants: Vec<(String, [f32; 4])>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +88,8 @@ impl ExportModel {
                         name,
                         textures: index.map(|i| i.surface_textures(file, model.surfaces.len())[k].clone()).unwrap_or_default(),
                         state: material.and_then(|m| m.render),
+                        techset: material.and_then(|m| m.techset.clone()),
+                        constants: material.map(|m| m.constants.clone()).unwrap_or_default(),
                     });
                     out.materials.len() - 1
                 }
@@ -91,6 +99,7 @@ impl ExportModel {
                 positions: s.vertices.iter().map(|v| v.pos).collect(),
                 normals: s.vertices.iter().map(|v| v.normal).collect(),
                 uvs: s.vertices.iter().map(|v| v.uv).collect(),
+                uvs1: Vec::new(),
                 colors: s.vertices.iter().map(|v| v.color).collect(),
                 weights: weights[k].iter().map(|w| if w.is_empty() { vec![(0, 1.0)] } else { w.clone() }).collect(),
                 faces: s.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
@@ -107,13 +116,23 @@ pub fn to_y_up(p: [f32; 3]) -> [f32; 3] {
 }
 
 impl ExportModel {
-    /// Every image the materials refer to (colour, normal, specular), each once.
+    /// Every image the materials refer to (colour, normal, specular, detail, gloss, ao, emissive, camo, extra), each once.
     pub fn image_names(&self) -> Vec<String> {
         let mut v: Vec<String> = Vec::new();
         for m in &self.materials {
-            for n in [&m.textures.color, &m.textures.normal, &m.textures.spec].into_iter().flatten() {
+            let slots = [
+                &m.textures.color,
+                &m.textures.normal,
+                &m.textures.spec,
+                &m.textures.detail,
+                &m.textures.gloss,
+                &m.textures.ao,
+                &m.textures.emissive,
+                &m.textures.camo,
+            ];
+            for n in slots.into_iter().flatten().chain(m.textures.extra.iter().map(|(_, n)| n)) {
                 let n = n.trim_start_matches(',').to_string();
-                if !v.contains(&n) {
+                if !n.is_empty() && !v.contains(&n) {
                     v.push(n);
                 }
             }
@@ -131,7 +150,12 @@ impl ExportModel {
 
     /// File name for an image as the writers refer to it (`<name>.png`, without a leading comma).
     pub fn image_file(name: &str) -> String {
-        format!("{}.png", name.trim_start_matches(','))
+        Self::image_file_ext(name, "png")
+    }
+
+    /// File name for an image with the given extension (`<name>.<ext>`, without a leading comma).
+    pub fn image_file_ext(name: &str, ext: &str) -> String {
+        format!("{}.{ext}", name.trim_start_matches(','))
     }
 }
 
@@ -141,7 +165,7 @@ pub fn find_animations(root: &std::path::Path, names: &[String]) -> anyhow::Resu
     let key = crate::zone::export::find_key(root)?;
     let (mut found, mut problems) = (Vec::<crate::anim::Animation>::new(), Vec::new());
     for path in crate::zone::export::zone_files(root) {
-        let Ok(z) = crate::zone::Zone::open(&path, &key) else { continue };
+        let Ok(z) = crate::zone::Zone::open_shared(&path, &key) else { continue };
         for raw in crate::zone::export::zone_anims(&z) {
             let wanted = names.iter().any(|n| match n.strip_suffix('*') {
                 Some(prefix) => raw.name.starts_with(prefix),
@@ -164,24 +188,35 @@ pub struct Formats {
     pub glb: bool,
     pub obj: bool,
     pub xmodel_export: bool,
+    pub xanim_export: bool,
     pub semodel: bool,
     /// A Cast file (`xmodel/<name>.cast`) with the model and every animation given, for Blender and Maya.
     pub cast: bool,
+    /// Also write each animation as its own `xanim/<name>.cast`.
+    pub separate_cast_anims: bool,
     /// Write each animation given to `export` as `xanim/<name>.seanim`.
     pub seanim: bool,
 }
 
 impl Default for Formats {
     fn default() -> Self {
-        Formats { glb: true, obj: false, xmodel_export: false, semodel: false, cast: false, seanim: true }
+        Formats { glb: true, obj: false, xmodel_export: false, xanim_export: false, semodel: false, cast: false, separate_cast_anims: false, seanim: true }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Options {
     pub formats: Formats,
-    /// Also write the textures the model's materials use (as PNG) and embed them in the glTF.
+    /// Also write the textures the model's materials use and embed them in the glTF.
     pub images: bool,
+    /// Loose image output format (PNG, TGA, TIFF, DDS).
+    pub image_format: crate::imgexport::ImageFormat,
+    /// Normal map Z-rebuild & Y-orientation convention for loose images.
+    pub normal_fix: crate::imgexport::NormalFix,
+    /// How CoD normal-map XY channels are decoded before rebuilding Z.
+    pub normal_mode: crate::imgexport::NormalDecodeMode,
+    /// How packed specular/gloss maps are split or converted to PBR.
+    pub texture_pack: crate::imgexport::TexturePackMode,
     /// Multiplies positions; 1.0 keeps the game's inches. SEModel is always written in centimetres on top of this.
     pub scale: f32,
     /// The unit the files are written in. `Default` keeps each format as it was (glTF, OBJ and XMODEL_EXPORT in the game's
@@ -236,7 +271,17 @@ impl Unit {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { formats: Formats::default(), images: true, scale: 1.0, unit: Unit::Default, bake: false }
+        Options {
+            formats: Formats::default(),
+            images: true,
+            image_format: crate::imgexport::ImageFormat::Png,
+            normal_fix: crate::imgexport::NormalFix::None,
+            normal_mode: crate::imgexport::NormalDecodeMode::Auto,
+            texture_pack: crate::imgexport::TexturePackMode::Raw,
+            scale: 1.0,
+            unit: Unit::Default,
+            bake: false,
+        }
     }
 }
 
@@ -261,37 +306,103 @@ fn safe(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect()
 }
 
+/// The default folder of an export: `base/<label>` (the item's name, or a collective name such as `animations`), so
+/// every export lands in a folder named after what it holds. Only the last path part of `label` is used.
+pub fn named_dir(base: &std::path::Path, label: &str) -> std::path::PathBuf {
+    let leaf = label.rsplit(['/', '\\']).next().unwrap_or(label);
+    let s = safe(leaf);
+    base.join(if s.is_empty() { "export".to_string() } else { s })
+}
+
 fn png_bytes(rgba: &[u8], w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     image::write_buffer_with_format(&mut std::io::Cursor::new(&mut out), rgba, w, h, image::ColorType::Rgba8, image::ImageFormat::Png)?;
     Ok(out)
 }
 
-/// Writes the model under `dir`: `xmodel/<name>.<ext>` for each format and `images/<image>.png` for its textures
-/// (the paths the OBJ/MTL, XMODEL_EXPORT and SEModel files refer to). Returns the files written. Images that cannot be
-/// loaded are skipped and listed in the second result.
+/// Writes the model under `dir`: `xmodel/<name>.<ext>` for each format, `xanim/<name>.<ext>` for animations, and
+/// `images/<image>.<ext>` for its textures. Returns the files written and the image names that could not be loaded.
 pub fn export(model: &ExportModel, dir: &std::path::Path, catalog: Option<&crate::source::Catalog>, opts: &Options, anims: &[crate::anim::Animation]) -> anyhow::Result<(Vec<std::path::PathBuf>, Vec<String>)> {
+    use crate::imgexport::{self, ImageFormat, NormalFix, TexturePackMode};
     use anyhow::Context;
+    let mut model = model.clone();
     let mut written = Vec::new();
     let mut missing = Vec::new();
     let base = safe(&model.name);
     let xdir = dir.join("xmodel");
     std::fs::create_dir_all(&xdir).with_context(|| xdir.display().to_string())?;
 
-    // images: the raw decoded picture for the loose files, and the same (normal maps converted) for the glTF
-    let mut raw: HashMap<String, Vec<u8>> = HashMap::new();
+    let ext = opts.image_format.extension();
+    let mut raw_files: HashMap<String, Vec<u8>> = HashMap::new();
     let mut embedded: HashMap<String, Vec<u8>> = HashMap::new();
     if opts.images {
+        let normals: Vec<String> = model
+            .materials
+            .iter()
+            .filter_map(|m| m.textures.normal.clone())
+            .map(|n| n.trim_start_matches(',').to_ascii_lowercase())
+            .collect();
+        let specs: Vec<String> = model
+            .materials
+            .iter()
+            .filter_map(|m| m.textures.spec.clone())
+            .map(|n| n.trim_start_matches(',').to_ascii_lowercase())
+            .collect();
+
         if let Some(cat) = catalog {
-            let normals: Vec<String> = model.materials.iter().filter_map(|m| m.textures.normal.clone()).map(|n| n.trim_start_matches(',').to_string()).collect();
             for name in model.image_names() {
+                let lower = name.trim_start_matches(',').to_ascii_lowercase();
+                let is_normal = normals.contains(&lower) || imgexport::looks_like_normal_map(&lower, false);
+                let is_spec = specs.contains(&lower);
+
                 match crate::modeltex::load_image(cat, &name) {
                     Ok(img) => {
                         let m = &img.mips[0];
-                        let file = ExportModel::image_file(&name);
-                        raw.insert(file.clone(), png_bytes(&m.rgba, m.width, m.height)?);
-                        let e = if normals.contains(&name) { png_bytes(&gltf::normal_map_to_standard(&m.rgba), m.width, m.height)? } else { raw[&file].clone() };
-                        embedded.insert(file, e);
+                        let file_png = ExportModel::image_file(&name);
+                        let file_out = ExportModel::image_file_ext(&name, ext);
+
+                        // glTF always embeds PNGs with standard OpenGL normal map reconstruction
+                        let gltf_png = if is_normal {
+                            png_bytes(&gltf::normal_map_to_standard(&m.rgba), m.width, m.height)?
+                        } else {
+                            png_bytes(&m.rgba, m.width, m.height)?
+                        };
+                        embedded.insert(file_png, gltf_png);
+
+                        // Loose output image: lossless DDS passthrough when possible, otherwise decoded + repaired/packed
+                        let idir = dir.join("images");
+                        if opts.image_format == ImageFormat::Dds && (!is_normal || opts.normal_fix == NormalFix::None) && !(is_spec && opts.texture_pack != TexturePackMode::Raw) {
+                            if let Ok(idx) = cat.entries.binary_search_by(|e| e.name.as_str().cmp(lower.as_str())) {
+                                let entry = &cat.entries[idx];
+                                if let Some(v) = entry.variants.iter().filter(|v| v.header.is_some()).max_by_key(|v| v.header.as_ref().map_or(0, |h| h.width as u64 * h.height as u64)) {
+                                    if let Ok(iwi_bytes) = cat.providers[v.provider].read(&v.key) {
+                                        std::fs::create_dir_all(&idir)?;
+                                        let p = idir.join(&file_out);
+                                        if imgexport::write_raw_dds(&p, &iwi_bytes).is_ok() {
+                                            written.push(p);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut loose_rgba = m.rgba.clone();
+                        if is_normal {
+                            imgexport::fix_normals_mode(&mut loose_rgba, opts.normal_fix, opts.normal_mode);
+                        }
+                        if is_spec && opts.texture_pack == TexturePackMode::SplitSpecGloss {
+                            let (spec_rgb, gloss_rgba) = imgexport::split_spec_gloss(&loose_rgba);
+                            loose_rgba = spec_rgb;
+                            let gloss_name = format!("{}_gloss", name.trim_start_matches(','));
+                            raw_files.insert(ExportModel::image_file_ext(&gloss_name, ext), imgexport::encode_rgba(&gloss_rgba, m.width, m.height, opts.image_format)?);
+                        } else if is_spec && opts.texture_pack == TexturePackMode::PbrMetRough {
+                            let (rough_rgba, metal_rgba) = imgexport::spec_gloss_to_pbr(&loose_rgba);
+                            let stem = name.trim_start_matches(',');
+                            raw_files.insert(ExportModel::image_file_ext(&format!("{stem}_roughness"), ext), imgexport::encode_rgba(&rough_rgba, m.width, m.height, opts.image_format)?);
+                            raw_files.insert(ExportModel::image_file_ext(&format!("{stem}_metallic"), ext), imgexport::encode_rgba(&metal_rgba, m.width, m.height, opts.image_format)?);
+                        }
+                        raw_files.insert(file_out, imgexport::encode_rgba(&loose_rgba, m.width, m.height, opts.image_format)?);
                     }
                     Err(_) => missing.push(name),
                 }
@@ -299,10 +410,24 @@ pub fn export(model: &ExportModel, dir: &std::path::Path, catalog: Option<&crate
         } else {
             missing.extend(model.image_names());
         }
-        if !raw.is_empty() {
+        if opts.texture_pack != TexturePackMode::Raw {
+            for mat in &mut model.materials {
+                if mat.textures.gloss.is_none() {
+                    if let Some(sp) = &mat.textures.spec {
+                        let stem = sp.trim_start_matches(',');
+                        mat.textures.gloss = Some(match opts.texture_pack {
+                            TexturePackMode::SplitSpecGloss => format!("{stem}_gloss"),
+                            TexturePackMode::PbrMetRough => format!("{stem}_roughness"),
+                            TexturePackMode::Raw => unreachable!(),
+                        });
+                    }
+                }
+            }
+        }
+        if !raw_files.is_empty() {
             let idir = dir.join("images");
             std::fs::create_dir_all(&idir)?;
-            for (file, bytes) in &raw {
+            for (file, bytes) in &raw_files {
                 let p = idir.join(file);
                 std::fs::write(&p, bytes)?;
                 written.push(p);
@@ -316,43 +441,77 @@ pub fn export(model: &ExportModel, dir: &std::path::Path, catalog: Option<&crate
         Ok(())
     };
     if opts.formats.glb {
-        put(format!("{base}.glb"), gltf::write_glb(model, opts.scale_inches(), &embedded, anims))?;
+        put(format!("{base}.glb"), gltf::write_glb(&model, opts.scale_inches(), &embedded, anims))?;
     }
     if opts.formats.obj {
-        let (obj, mtl) = obj::write(model, &format!("{base}.mtl"), opts.scale_inches());
+        let (obj, mtl) = obj::write(&model, &format!("{base}.mtl"), opts.scale_inches());
         put(format!("{base}.obj"), obj.into_bytes())?;
         put(format!("{base}.mtl"), mtl.into_bytes())?;
     }
     if opts.formats.xmodel_export {
-        put(format!("{base}.XMODEL_EXPORT"), xmodel_export::write(model, opts.scale_inches()).into_bytes())?;
+        put(format!("{base}.XMODEL_EXPORT"), xmodel_export::write(&model, opts.scale_inches()).into_bytes())?;
     }
     if opts.formats.semodel {
-        put(format!("{base}.semodel"), semodel::from_export(model, 2.54 * opts.scale_centimeters()).write())?;
+        put(format!("{base}.semodel"), semodel::from_export_with_ext(&model, 2.54 * opts.scale_centimeters(), ext).write())?;
     }
     if opts.formats.cast {
         let converted: Vec<seanim::SeAnim> = anims
             .iter()
             .map(|a| {
-                let mut c = seanim::from_animation(a, Some(model), 2.54 * opts.scale_centimeters());
+                let mut c = seanim::from_animation(a, Some(&model), 2.54 * opts.scale_centimeters());
                 if opts.bake {
                     seanim::bake(&mut c);
                 }
                 c
             })
             .collect();
-        put(format!("{base}.cast"), cast::write(model, &converted, 2.54 * opts.scale_centimeters()))?;
+        let bundled = if opts.formats.separate_cast_anims { &[][..] } else { &converted[..] };
+        put(format!("{base}.cast"), cast::write_with_ext(&model, bundled, 2.54 * opts.scale_centimeters(), ext))?;
+        drop(put);
+        if opts.formats.separate_cast_anims && !converted.is_empty() {
+            let adir = dir.join("xanim");
+            std::fs::create_dir_all(&adir)?;
+            for (a, c) in anims.iter().zip(&converted) {
+                let p = adir.join(format!("{}.cast", safe(&a.name)));
+                std::fs::write(&p, cast::write_animation(c))?;
+                written.push(p);
+            }
+        }
+    } else {
+        drop(put);
+        if opts.formats.separate_cast_anims && !anims.is_empty() {
+            let adir = dir.join("xanim");
+            std::fs::create_dir_all(&adir)?;
+            for a in anims {
+                let mut c = seanim::from_animation(a, Some(&model), 2.54 * opts.scale_centimeters());
+                if opts.bake {
+                    seanim::bake(&mut c);
+                }
+                let p = adir.join(format!("{}.cast", safe(&a.name)));
+                std::fs::write(&p, cast::write_animation(&c))?;
+                written.push(p);
+            }
+        }
     }
-    drop(put);
     if opts.formats.seanim && !anims.is_empty() {
         let adir = dir.join("xanim");
         std::fs::create_dir_all(&adir)?;
         for a in anims {
             let p = adir.join(format!("{}.seanim", safe(&a.name)));
-            let mut c = seanim::from_animation(a, Some(model), 2.54 * opts.scale_centimeters());
+            let mut c = seanim::from_animation(a, Some(&model), 2.54 * opts.scale_centimeters());
             if opts.bake {
                 seanim::bake(&mut c);
             }
             std::fs::write(&p, c.write())?;
+            written.push(p);
+        }
+    }
+    if opts.formats.xanim_export && !anims.is_empty() {
+        let adir = dir.join("xanim");
+        std::fs::create_dir_all(&adir)?;
+        for a in anims {
+            let p = adir.join(format!("{}.XANIM_EXPORT", safe(&a.name)));
+            std::fs::write(&p, xanim_export::write(a, Some(&model), opts.scale_inches()))?;
             written.push(p);
         }
     }

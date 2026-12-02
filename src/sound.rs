@@ -11,6 +11,42 @@ use crate::zone::schema_walk::{Game, View, ZoneImage, walk_with};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+pub mod codecs;
+
+/// Supported audio export container formats.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AudioFormat {
+    #[default]
+    Wav,
+    Flac,
+    Ogg,
+}
+
+impl AudioFormat {
+    pub const ALL: [(AudioFormat, &'static str); 3] = [
+        (AudioFormat::Wav, "WAV"),
+        (AudioFormat::Flac, "FLAC"),
+        (AudioFormat::Ogg, "OGG"),
+    ];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            AudioFormat::Wav => "wav",
+            AudioFormat::Flac => "flac",
+            AudioFormat::Ogg => "ogg",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "wav" => Some(AudioFormat::Wav),
+            "flac" => Some(AudioFormat::Flac),
+            "ogg" | "vorbis" => Some(AudioFormat::Ogg),
+            _ => None,
+        }
+    }
+}
+
 /// `WAVEFORMATEX` tags the Miles sounds use.
 pub const FORMAT_PCM: u16 = 1;
 pub const FORMAT_MS_ADPCM: u16 = 2;
@@ -39,6 +75,10 @@ impl Sound {
             FORMAT_MS_ADPCM => "MS ADPCM".to_string(),
             FORMAT_IMA_ADPCM => "IMA ADPCM".to_string(),
             FORMAT_MP3 => "MP3".to_string(),
+            crate::sab::CODEC_OPUS => "Opus".to_string(),
+            crate::sab::CODEC_FLAC => "FLAC".to_string(),
+            crate::sab::CODEC_XMA => "XMA2".to_string(),
+            crate::sab::CODEC_OGG => "Ogg Vorbis".to_string(),
             other => format!("format {other:#x}"),
         }
     }
@@ -80,12 +120,63 @@ impl Sound {
         self.frames().map(|f| f as f32 / self.rate as f32)
     }
 
-    /// The file extension and the bytes to write: a WAV when the format can be one, the bare data (`.mp3`, `.bin`) otherwise.
+    /// The file extension and the bytes to write: a WAV when the format can be one, the bare data (`.mp3`, `.ogg`, `.flac`, `.opus`, `.xma`, `.bin`) otherwise.
     pub fn export_bytes(&self) -> (&'static str, Vec<u8>) {
-        match to_wav(self) {
-            Some(w) => ("wav", w),
-            None if self.format == FORMAT_MP3 => ("mp3", self.data.clone()),
-            None => ("bin", self.data.clone()),
+        self.export_as(AudioFormat::Wav)
+    }
+
+    /// Exports the sound in the requested format (`Wav`, `Flac`, or `Ogg`), falling back to raw container bytes when transcoding is unavailable.
+    pub fn export_as(&self, fmt: AudioFormat) -> (&'static str, Vec<u8>) {
+        match fmt {
+            AudioFormat::Wav => {
+                if let Some(w) = to_wav(self) {
+                    return ("wav", w);
+                }
+                if let Some(pcm) = self.pcm16() {
+                    let pcm_bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    let s = Sound {
+                        name: self.name.clone(),
+                        zone: self.zone.clone(),
+                        format: FORMAT_PCM,
+                        channels: self.channels.max(1),
+                        rate: self.rate.max(8000),
+                        bits: 16,
+                        block_align: self.channels.max(1) * 2,
+                        data: pcm_bytes,
+                    };
+                    if let Some(w) = to_wav(&s) {
+                        return ("wav", w);
+                    }
+                }
+            }
+            AudioFormat::Flac => {
+                if self.format == crate::sab::CODEC_FLAC {
+                    return ("flac", self.data.clone());
+                }
+                if let Some(pcm) = self.pcm16() {
+                    if let Some(f) = codecs::encode_flac(&pcm, self.channels, self.rate) {
+                        return ("flac", f);
+                    }
+                }
+            }
+            AudioFormat::Ogg => {
+                if self.format == crate::sab::CODEC_OGG {
+                    return ("ogg", self.data.clone());
+                }
+                if let Some(pcm) = self.pcm16() {
+                    if let Some(o) = codecs::encode_ogg(&pcm, self.channels, self.rate) {
+                        return ("ogg", o);
+                    }
+                }
+            }
+        }
+        match self.format {
+            FORMAT_MP3 => ("mp3", self.data.clone()),
+            crate::sab::CODEC_OGG => ("ogg", self.data.clone()),
+            crate::sab::CODEC_FLAC => ("flac", self.data.clone()),
+            crate::sab::CODEC_OPUS => ("opus", self.data.clone()),
+            crate::sab::CODEC_XMA => ("xma", self.data.clone()),
+            _ => ("bin", self.data.clone()),
         }
     }
 
@@ -101,6 +192,9 @@ impl Sound {
             },
             FORMAT_MS_ADPCM => decode_ms_adpcm(&self.data, ch, self.block_align as usize),
             FORMAT_IMA_ADPCM => decode_ima_adpcm(&self.data, ch, self.block_align as usize),
+            crate::sab::CODEC_FLAC => codecs::decode_flac(&self.data),
+            crate::sab::CODEC_OGG => codecs::decode_ogg(&self.data),
+            crate::sab::CODEC_OPUS => codecs::decode_opus(&self.data, self.channels, self.rate),
             _ => None,
         }
     }
@@ -123,31 +217,77 @@ pub const PROPERTIES: &[&str] = &["length", "rate", "channels", "bits", "size", 
 
 // ---------------------------------------------------------------------------------------------------------------- zones
 
-/// The game a zone belongs to, when its sounds can be read.
+/// The game a zone belongs to, when its sounds can be read via `schema_walk`.
 pub fn game_of(p: &Peek) -> Option<Game> {
     if p.big_endian {
         return None;
     }
     match (p.family, p.version) {
         (Family::Iw, 5) => Some(Game::Iw3),
+        (Family::Iw, fastfile::VERSION_T4) => Some(Game::T4),
         (Family::Iw, 276) => Some(Game::Iw4),
+        (Family::Iw, fastfile::VERSION_T5) => Some(Game::T5),
         (Family::Iw, 1) => Some(Game::Iw5),
         _ => None,
     }
 }
 
-/// Reads every loaded sound of a zone file (Call of Duty 4, Modern Warfare 2, Modern Warfare 3).
+/// Whether a zone fastfile's `LoadedSound`s can be read by [`read_zone`] (CoD4, WaW, MW2, BO1, MW3, CoDOL, or Ghosts).
+pub fn can_read_zone(p: &Peek) -> bool {
+    if game_of(p).is_some() {
+        return true;
+    }
+    !p.big_endian
+        && p.family == Family::Iw
+        && matches!(
+            p.version,
+            fastfile::VERSION_C1
+                | fastfile::VERSION_QA
+                | fastfile::VERSION_319
+                | crate::zone::iw6::VERSION_IW6
+                | crate::zone::iw7::VERSION_IW7
+        )
+}
+
+/// Whether a zone file at `path` can be read by [`read_zone`] (CoD4, MW2, MW3, CoDOL, or NX1).
+pub fn can_read_zone_path(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && &magic == b"NXff" {
+        return true;
+    }
+    fastfile::peek(path).ok().is_some_and(|k| can_read_zone(&k))
+}
+
+/// Reads every loaded sound of a zone file (Call of Duty 4, Modern Warfare 2, Modern Warfare 3, Call of Duty Online, or NX1).
 pub fn read_zone(path: &Path) -> Result<Vec<Sound>> {
+    let mut magic = [0u8; 4];
+    if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && &magic == b"NXff" {
+        return crate::zone::iw_assets::read_nx1_sounds(path);
+    }
     let peek = fastfile::peek(path)?;
+    if !peek.big_endian && peek.family == Family::Iw && peek.version == crate::zone::iw6::VERSION_IW6 {
+        return crate::zone::iw6_assets::read_iw6_sounds(path);
+    }
+    if !peek.big_endian && peek.family == Family::Iw && peek.version == crate::zone::iw7::VERSION_IW7 {
+        return crate::zone::iw7_assets::read_iw7_sounds(path);
+    }
+    if peek.family == Family::Iw && matches!(peek.version, fastfile::VERSION_C1 | fastfile::VERSION_QA | fastfile::VERSION_319) {
+        let dir = path.parent().unwrap_or(path);
+        let key = crate::zone::export::find_key(dir)
+            .or_else(|_| crate::zone::export::find_key(dir.parent().unwrap_or(dir)))
+            .or_else(|_| crate::zone::export::find_key(dir.parent().and_then(|p| p.parent()).unwrap_or(dir)))?;
+        let z = crate::zone::Zone::open_shared(path, &key)?;
+        let zone = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Ok(crate::zone::export::zone_loaded_sounds(&z, &zone));
+    }
     let Some(game) = game_of(&peek) else {
         if peek.family == Family::Treyarch {
             bail!("Black Ops II keeps its sounds in the .sabs and .sabl banks, not in the zone");
         }
-        bail!("sounds are read from Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 zones");
+        bail!("sounds are read from Call of Duty 4, Modern Warfare 2, Modern Warfare 3 and CoDOL zones");
     };
-    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     let zone = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let image = ZoneImage::open(game, &zone, &bytes)?;
+    let image = ZoneImage::open_shared(game, path)?;
     let mut out = Vec::new();
     let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
         if ty == "LoadedSound" {
@@ -167,17 +307,49 @@ fn read_loaded(v: &View, game: Game, hdr: u32) -> Option<Sound> {
         return None;
     }
     let base = hdr + v.member("LoadedSound", "sound")?;
+    if game == Game::T4 {
+        // T4 LoadedSound.sound is `snd_asset { char* data; int data_size; }` holding a full RIFF/WAVE blob.
+        let ptr = v.ptr(base + v.member("snd_asset", "data")?)?;
+        let len = v.u32(base + v.member("snd_asset", "data_size")?)? as i32;
+        if ptr == 0 || len <= 0 {
+            return None;
+        }
+        let blob = v.bytes(ptr, len as usize)?;
+        if let Some((format, channels, rate, bits, block_align, data)) = parse_wav(blob) {
+            return Some(Sound { name, zone: String::new(), format, channels, rate, bits, block_align, data });
+        }
+        return Some(Sound { name, zone: String::new(), format: FORMAT_PCM, channels: 1, rate: 44100, bits: 16, block_align: 2, data: blob.to_vec() });
+    }
+    if game == Game::T5 {
+        // T5 LoadedSound.sound is `snd_asset` (56 bytes) with explicit rate/channels/format/data_size/data.
+        let sa = |n: &str| v.member("snd_asset", n);
+        let rate = v.u32(base + sa("frame_rate")?)?;
+        let channels = v.u32(base + sa("channel_count")?)? as u16;
+        let block_align = v.u32(base + sa("block_size")?)? as u16;
+        let fmt_enum = v.u32(base + sa("format")?)?;
+        let len = v.u32(base + sa("data_size")?)? as usize;
+        let ptr = v.ptr(base + sa("data")?)?;
+        if ptr == 0 || len == 0 {
+            return None;
+        }
+        let (format, bits) = match fmt_enum {
+            0 => (FORMAT_PCM, 16),
+            1 => (FORMAT_PCM, 24),
+            2 => (FORMAT_PCM, 32),
+            3 => (3, 32), // IEEE float
+            5 => (FORMAT_MP3, 0),
+            6 => (FORMAT_MS_ADPCM, 4),
+            4 => (0x0165, 16), // XMA4
+            7 => (0x0161, 16), // WMA
+            _ => (FORMAT_PCM, 16),
+        };
+        let data = v.bytes(ptr, len)?.to_vec();
+        return Some(Sound { name, zone: String::new(), format, channels, rate, bits, block_align, data });
+    }
     let m = |n: &str| v.member("MssSound", n);
     let (format, channels, rate, bits, block_align, len);
-    if game == Game::Iw5 {
-        format = v.u16(base + m("format")?)?;
-        channels = v.u16(base + m("channels")?)?;
-        rate = v.u32(base + m("sampleRate")?)?;
-        bits = v.u16(base + m("bits")?)?;
-        block_align = v.u16(base + m("blockAlign")?)?;
-        len = v.u32(base + m("data_len")?)? as usize;
-    } else {
-        let info = base + m("info")?;
+    if let Some(info_off) = m("info") {
+        let info = base + info_off;
         let a = |n: &str| v.member("AILSOUNDINFO", n);
         format = v.u32(info + a("format")?)? as u16;
         channels = v.u32(info + a("channels")?)? as u16;
@@ -185,6 +357,13 @@ fn read_loaded(v: &View, game: Game, hdr: u32) -> Option<Sound> {
         bits = v.u32(info + a("bits")?)? as u16;
         block_align = v.u32(info + a("block_size")?)? as u16;
         len = v.u32(info + a("data_len")?)? as usize;
+    } else {
+        format = v.u16(base + m("format")?)?;
+        channels = v.u16(base + m("channels")?)?;
+        rate = v.u32(base + m("sampleRate")?)?;
+        bits = v.u16(base + m("bits")?)?;
+        block_align = v.u16(base + m("blockAlign")?)?;
+        len = v.u32(base + m("data_len")?)? as usize;
     }
     let ptr = v.ptr(base + m("data")?)?;
     if ptr == 0 || len == 0 {
@@ -417,11 +596,20 @@ pub fn safe_name(name: &str) -> std::path::PathBuf {
 
 /// Writes the sounds under `out`, one file per sound named after it (`name.wav`, folders kept). Returns how many were written.
 pub fn write_all(sounds: &[&Sound], out: &Path) -> Result<usize> {
+    write_all_as(sounds, out, AudioFormat::Wav)
+}
+
+/// Writes the sounds under `out` in the requested [`AudioFormat`] (`Wav`, `Flac`, or `Ogg`), falling back to raw bytes when transcoding is unavailable.
+pub fn write_all_as(sounds: &[&Sound], out: &Path, fmt: AudioFormat) -> Result<usize> {
     let mut n = 0;
     for s in sounds {
-        let (ext, bytes) = s.export_bytes();
+        let (ext, bytes) = s.export_as(fmt);
         // names like `nvintro.wav` already carry an extension of the source file
-        let stem = s.name.rsplit_once('.').filter(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "wav" | "mp3" | "ogg" | "flac")).map_or(s.name.as_str(), |(a, _)| a);
+        let stem = s
+            .name
+            .rsplit_once('.')
+            .filter(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "wav" | "mp3" | "ogg" | "flac" | "opus" | "xma"))
+            .map_or(s.name.as_str(), |(a, _)| a);
         let mut path = out.join(safe_name(stem));
         let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "sound".into());
         path.set_file_name(format!("{file}.{ext}"));
@@ -498,17 +686,273 @@ mod tests {
         let mut s = pcm(4);
         s.format = FORMAT_MP3;
         assert_eq!(s.export_bytes().0, "mp3");
+        s.format = crate::sab::CODEC_OGG;
+        assert_eq!(s.export_bytes().0, "ogg");
+        s.format = crate::sab::CODEC_FLAC;
+        assert_eq!(s.export_bytes().0, "flac");
+        s.format = crate::sab::CODEC_OPUS;
+        assert_eq!(s.export_bytes().0, "opus");
+        s.format = crate::sab::CODEC_XMA;
+        assert_eq!(s.export_bytes().0, "xma");
         s.format = 0x1234;
         assert_eq!(s.export_bytes().0, "bin");
+    }
+
+    #[test]
+    fn read_iwd_reads_wav_and_streamed_audio_and_skips_non_audio() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("atlas-iwd-snd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let iwd_path = dir.join("test_audio.iwd");
+        let wav_bytes = to_wav(&pcm(12)).unwrap();
+        {
+            let f = std::fs::File::create(&iwd_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("sound/weapons/fire.wav", opts).unwrap();
+            zw.write_all(&wav_bytes).unwrap();
+            zw.start_file("sound/music/theme.ogg", opts).unwrap();
+            zw.write_all(b"OggS\x00").unwrap();
+            zw.start_file("images/wall.iwi", opts).unwrap();
+            zw.write_all(b"IWi\x06").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(iwd_has_audio(&iwd_path));
+        let sounds = read_iwd(&iwd_path).unwrap();
+        assert_eq!(sounds.len(), 2);
+        assert_eq!(sounds[0].name, "weapons/fire.wav");
+        assert_eq!(sounds[0].format, FORMAT_PCM);
+        assert_eq!(sounds[0].rate, 22050);
+        assert_eq!(sounds[0].channels, 1);
+        assert_eq!(sounds[0].bits, 16);
+        assert_eq!(sounds[0].frames(), Some(12));
+        assert_eq!(sounds[1].name, "music/theme.ogg");
+        assert_eq!(sounds[1].format, crate::sab::CODEC_OGG);
+        assert_eq!(sounds[1].export_bytes().0, "ogg");
+
+        let sab_sounds = crate::sab::read_iwd_audio(&iwd_path).unwrap();
+        assert_eq!(sab_sounds.len(), 2);
+        assert_eq!(sab_sounds[1].ext(), "ogg");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn can_read_zone_accepts_iw3_iw4_iw5_and_codol_only() {
+        let peek = |family, version, big_endian| Peek { family, signed: false, big_endian, version };
+        assert!(can_read_zone(&peek(Family::Iw, 5, false)));
+        assert!(can_read_zone(&peek(Family::Iw, fastfile::VERSION_T4, false)));
+        assert!(can_read_zone(&peek(Family::Iw, 276, false)));
+        assert!(can_read_zone(&peek(Family::Iw, fastfile::VERSION_T5, false)));
+        assert!(can_read_zone(&peek(Family::Iw, 1, false)));
+        assert!(can_read_zone(&peek(Family::Iw, fastfile::VERSION_C1, false)));
+        assert!(can_read_zone(&peek(Family::Iw, fastfile::VERSION_QA, false)));
+        assert!(can_read_zone(&peek(Family::Iw, fastfile::VERSION_319, false)));
+        assert!(can_read_zone(&peek(Family::Iw, crate::zone::iw6::VERSION_IW6, false)));
+        assert!(can_read_zone(&peek(Family::Iw, crate::zone::iw7::VERSION_IW7, false)));
+
+        assert!(!can_read_zone(&peek(Family::Iw, 276, true)));
+        assert!(!can_read_zone(&peek(Family::Iw, 316, false)));
+        assert!(!can_read_zone(&peek(Family::Treyarch, fastfile::VERSION_BO2, false)));
+        assert!(!can_read_zone(&peek(Family::S1, 66, false)));
     }
 }
 
 // -------------------------------------------------------------------------------------------------- streamed banks
 
+fn parse_wav(bytes: &[u8]) -> Option<(u16, u16, u32, u16, u16, Vec<u8>)> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u16, u16)> = None;
+    let mut data: Option<Vec<u8>> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.checked_add(size)?.min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        if id == b"fmt " && body.len() >= 16 {
+            let format = u16::from_le_bytes([body[0], body[1]]);
+            let channels = u16::from_le_bytes([body[2], body[3]]);
+            let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let block_align = u16::from_le_bytes([body[12], body[13]]);
+            let bits = u16::from_le_bytes([body[14], body[15]]);
+            fmt = Some((format, channels, rate, bits, block_align));
+        } else if id == b"data" {
+            data = Some(body.to_vec());
+        }
+        if fmt.is_some() && data.is_some() {
+            break;
+        }
+        pos = body_start + size + (size & 1);
+    }
+    let (format, channels, rate, bits, block_align) = fmt?;
+    let data = data?;
+    Some((format, channels, rate, bits, block_align, data))
+}
+
+fn sound_from_file_bytes(name: String, zone: String, bytes: Vec<u8>) -> Sound {
+    let ext = name.rsplit('.').next().map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("wav")
+        && let Some((format, channels, rate, bits, block_align, data)) = parse_wav(&bytes)
+    {
+        return Sound { name, zone, format, channels, rate, bits, block_align, data };
+    }
+    let format = match ext.as_deref() {
+        Some("wav") => FORMAT_PCM,
+        Some("mp3") => FORMAT_MP3,
+        Some("ogg") => crate::sab::CODEC_OGG,
+        Some("flac") => crate::sab::CODEC_FLAC,
+        Some("opus") => crate::sab::CODEC_OPUS,
+        Some("xma") => crate::sab::CODEC_XMA,
+        _ => 0,
+    };
+    Sound { name, zone, format, channels: 0, rate: 0, bits: 0, block_align: 0, data: bytes }
+}
+
+fn sound_from_sab(s: crate::sab::SabSound) -> Sound {
+    // Opus/FLAC/XMA/OGG payloads export as raw blobs; PCM/ADPCM as WAV.
+    let (format, bits, block_align) = match s.codec {
+        crate::sab::CODEC_PCM => (FORMAT_PCM, 16u16, 0u16),
+        crate::sab::CODEC_MS_ADPCM => (FORMAT_MS_ADPCM, 4, 0),
+        crate::sab::CODEC_IMA_ADPCM => (FORMAT_IMA_ADPCM, 4, 0),
+        other => (other, 0, 0),
+    };
+    Sound { name: s.name, zone: s.bank, format, channels: s.channels, rate: s.rate, bits, block_align, data: s.data }
+}
+
+/// Whether a `.iwd` zip archive contains at least one audio entry (reads only the zip directory).
+pub fn iwd_has_audio(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(zip) = zip::ZipArchive::new(f) else {
+        return false;
+    };
+    zip.file_names().any(|n| n.is_ok_and(|s| crate::sab::is_audio_name(s.as_ref())))
+}
+
+/// Reads audio files (`*.wav|mp3|ogg|flac|opus|xma`) inside a `.iwd` zip archive.
+pub fn read_iwd(path: &Path) -> Result<Vec<Sound>> {
+    use std::io::Read as _;
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).with_context(|| path.display().to_string())?)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let zone = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i)?;
+        if f.is_dir() {
+            continue;
+        }
+        let raw_name = f.name()?.replace('\\', "/");
+        if !crate::sab::is_audio_name(&raw_name) {
+            continue;
+        }
+        let mut data = Vec::with_capacity(f.size() as usize);
+        f.read_to_end(&mut data)?;
+        let lower = raw_name.to_ascii_lowercase();
+        let name = if lower.starts_with("sound/") {
+            raw_name[6..].to_string()
+        } else {
+            raw_name
+        };
+        out.push(sound_from_file_bytes(name, zone.clone(), data));
+    }
+    Ok(out)
+}
+
+/// Reads a `.sabs` sound bank, resolving entry names via `hash_pkg` under `root` when present.
+pub fn read_sab(path: &Path, root: Option<&Path>) -> Result<Vec<Sound>> {
+    let bank = crate::sab::Sab::open(path)?;
+    let names = root.and_then(|r| crate::hashpkg::HashPkg::open(r).ok()).unwrap_or_default();
+    let t6_names = root.map(cached_t6_sound_names).unwrap_or_default();
+    Ok(bank.sounds_with_names(&names, &t6_names).into_iter().map(sound_from_sab).collect())
+}
+
+fn cached_t6_sound_names(root: &Path) -> std::collections::HashMap<u32, String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(PathBuf, HashMap<u32, String>)>> = Mutex::new(None);
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Ok(g) = CACHE.lock() {
+        if let Some((cached_root, map)) = g.as_ref() {
+            if cached_root == &canon {
+                return map.clone();
+            }
+        }
+    }
+    let map = crate::zone::t6_models::collect_sound_bank_names(root);
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((canon, map.clone()));
+    }
+    map
+}
+
+/// Reads loose sound files from an installation's `.ifs` archives (`main\sound\...`, `hires\sound\...`).
+pub fn read_ifs(root: &Path) -> Result<Vec<Sound>> {
+    let Some(store) = crate::ifs::IfsStore::shared(root) else {
+        return Ok(Vec::new());
+    };
+    if !store.has_sounds() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (archive, entry) in store.sound_entries() {
+        let Ok(data) = store.read(archive, &entry) else {
+            continue;
+        };
+        let norm = entry.replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        let name = if let Some(rest) = lower.strip_prefix("main/sound/").map(|_| &norm[11..]) {
+            rest.to_string()
+        } else if let Some(rest) = lower.strip_prefix("hires/sound/").map(|_| &norm[12..]) {
+            rest.to_string()
+        } else {
+            norm
+        };
+        let zone = store.archive_name(archive);
+        out.push(sound_from_file_bytes(name, zone, data));
+    }
+    Ok(out)
+}
+
+/// Discovers `.iwd` archives under a game folder (`root`, `main`, `hires`, `raw`, `zone`, `zone/all`).
+pub fn discover_iwds(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs = vec![root.to_path_buf()];
+    for sub in ["main", "hires", "raw", "zone", "zone/all"] {
+        dirs.push(root.join(sub));
+    }
+    for d in dirs {
+        if !d.is_dir() {
+            continue;
+        }
+        let mut iwds: Vec<PathBuf> = std::fs::read_dir(&d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iwd") || x.eq_ignore_ascii_case("pk3"))
+            })
+            .collect();
+        iwds.sort();
+        for p in iwds {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if seen.insert(canon) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 /// Streamed sounds of a game folder: `.sabs` banks (resolved via `hash_pkg`
-/// when present) plus sound blobs inside `.iwd` archives. Zone `LoadedSound`s
-/// stay in [`read_zone`]; this covers what that function explicitly refuses:
-/// streamed `.iwd` sounds and Black Ops II sound banks.
+/// when present), sound blobs inside `.iwd` archives, and loose `.ifs` sounds.
+/// Zone `LoadedSound`s stay in [`read_zone`]; this covers what that function
+/// explicitly refuses: streamed `.iwd`/`.ifs` sounds and Black Ops II+ sound banks.
 ///
 /// Entries whose bank info is missing are skipped, matching Saluki's
 /// `Sound asset is streamed but no SndBank info available`.
@@ -516,14 +960,7 @@ pub fn read_streamed(root: &Path) -> Vec<Sound> {
     let mut out = Vec::new();
     let names = crate::hashpkg::HashPkg::open(root).ok();
     for sab in crate::sab::discover(root) {
-        let bytes = match std::fs::read(&sab) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("skipping {}: {e:#}", sab.display());
-                continue;
-            }
-        };
-        let bank = match crate::sab::Sab::from_bytes(&sab, bytes) {
+        let bank = match crate::sab::Sab::open(&sab) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("skipping {}: {e:#}", sab.display());
@@ -532,42 +969,16 @@ pub fn read_streamed(root: &Path) -> Vec<Sound> {
         };
         let empty = crate::hashpkg::HashPkg::default();
         let pkg = names.as_ref().unwrap_or(&empty);
-        for s in bank.sounds(pkg) {
-            // Opus/FLAC/XMA payloads export as raw blobs; PCM/ADPCM as WAV.
-            let (format, bits, block_align) = match s.codec {
-                crate::sab::CODEC_PCM => (FORMAT_PCM, 16u16, 0u16),
-                crate::sab::CODEC_MS_ADPCM => (FORMAT_MS_ADPCM, 4, 0),
-                crate::sab::CODEC_IMA_ADPCM => (FORMAT_IMA_ADPCM, 4, 0),
-                crate::sab::CODEC_OPUS => (0x6F6Fu16, 0, 0),
-                crate::sab::CODEC_FLAC => (0xF1ACu16, 0, 0),
-                crate::sab::CODEC_XMA => (0x165u16, 0, 0),
-                c => (c, 0, 0),
-            };
-            out.push(Sound { name: s.name, zone: s.bank, format, channels: s.channels, rate: s.rate, bits, block_align, data: s.data });
+        out.extend(bank.sounds(pkg).into_iter().map(sound_from_sab));
+    }
+    for p in discover_iwds(root) {
+        match read_iwd(&p) {
+            Ok(list) => out.extend(list),
+            Err(e) => eprintln!("skipping {}: {e:#}", p.display()),
         }
     }
-    // `.iwd` archives: keep the audio blobs as MP3/Opus/FLAC/raw entries.
-    let mut iwds: Vec<PathBuf> = std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iwd")))
-        .collect();
-    iwds.sort();
-    for p in iwds {
-        let list = match crate::sab::read_iwd_audio(&p) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("skipping {}: {e:#}", p.display());
-                continue;
-            }
-        };
-        for s in list {
-            let (format, ext_stripped) = if s.name.to_ascii_lowercase().ends_with(".mp3") { (FORMAT_MP3, true) } else { (0x6F6Fu16, false) };
-            let name = if ext_stripped { s.name.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(s.name) } else { s.name };
-            out.push(Sound { name, zone: s.bank, format, channels: s.channels, rate: s.rate, bits: 0, block_align: 0, data: s.data });
-        }
+    if let Ok(list) = read_ifs(root) {
+        out.extend(list);
     }
     out
 }

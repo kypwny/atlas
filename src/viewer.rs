@@ -33,12 +33,38 @@ struct GpuVertex {
     params: [f32; 4],
 }
 
+/// Map sun, sky dome, and atmospheric distance fog settings.
+#[derive(Clone, Copy, Debug)]
+pub struct Atmosphere {
+    /// Unit vector pointing toward the sun in world space.
+    pub sun_dir: [f32; 3],
+    /// Linear sun diffuse RGB tint (peak ~1.0).
+    pub sun_color: [f32; 3],
+    /// Linear sky zenith RGB color.
+    pub sky_color: [f32; 3],
+    /// Linear horizon & distance fog RGB color.
+    pub fog_color: [f32; 3],
+    /// Distance where atmospheric fog begins.
+    pub fog_start: f32,
+    /// Characteristic atmospheric fog decay distance.
+    pub fog_dist: f32,
+    /// Maximum fog blend factor (0..1).
+    pub fog_opacity: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
     light: [f32; 4],
     eye: [f32; 4],
+    /// Map sun linear RGB (`xyz`) and atmospheric fog decay distance (`w`, 0 = headlight / non-map mode).
+    sun_color: [f32; 4],
+    /// Linear sky zenith RGB (`xyz`) and fog start distance (`w`).
+    sky_color: [f32; 4],
+    /// Linear horizon/fog RGB (`xyz`) and maximum fog opacity (`w`).
+    fog_color: [f32; 4],
     mode: u32,
     /// bit 0: use the normal map, bit 1: use the specular map
     features: u32,
@@ -185,7 +211,7 @@ impl Camera {
     }
 
     pub fn zoom(&mut self, scroll: f32) {
-        self.dist = (self.dist * (-scroll * 0.0025).exp()).clamp(self.radius * 0.05, self.radius * 60.0);
+        self.dist = (self.dist * (-scroll * 0.0025).exp()).clamp(self.radius * 0.004, self.radius * 60.0);
     }
 
     fn axes(&self) -> (Vec3, Vec3, Vec3) {
@@ -201,6 +227,28 @@ impl Camera {
         let (_, right, up) = self.axes();
         let k = 2.0 * self.dist * (FOV_Y * 0.5).tan() / viewport_h.max(1.0);
         self.target += (-right * dx + up * dy) * k;
+    }
+
+    /// The eye position in world space.
+    pub fn eye(&self) -> Vec3 {
+        let (dir, _, _) = self.axes();
+        self.target + dir * self.dist
+    }
+
+    /// Rotates the camera in place around its current eye position (first-person mouse look).
+    pub fn look(&mut self, dx: f32, dy: f32, sensitivity: f32) {
+        let eye = self.eye();
+        self.yaw -= dx * sensitivity;
+        self.pitch = (self.pitch + dy * sensitivity).clamp(-1.54, 1.54);
+        let (dir, _, _) = self.axes();
+        self.target = eye - dir * self.dist;
+    }
+
+    /// Translates the camera along its look direction (`forward_amt`), strafe vector (`right_amt`), and world Z (`up_amt`).
+    pub fn fly(&mut self, forward_amt: f32, right_amt: f32, up_amt: f32) {
+        let (dir, right, _) = self.axes();
+        let forward = -dir;
+        self.target += forward * forward_amt + right * right_amt + Vec3::Z * up_amt;
     }
 
     /// The eye position and the camera's right and up vectors in the world (for camera-facing sprites).
@@ -224,9 +272,10 @@ impl Camera {
         let (dir, right, up) = self.axes();
         let eye = self.target + dir * self.dist;
         let view = glam::camera::rh::view::look_at_mat4(eye, self.target, up);
-        let near = (self.dist * 0.01).max(self.radius * 0.002);
+        let near = (self.dist * 0.005).min(4.0).max(self.radius * 0.0005).min(self.dist * 0.2).max(0.05);
+        let far = (self.dist + self.radius * 16.0).max(self.dist * 8.0);
         // DirectX-style clip space (depth 0..1, Y up): the convention Direct3D 9 uses.
-        let proj = glam::camera::rh::proj::directx::perspective(FOV_Y, aspect, near, (self.dist + self.radius) * 4.0);
+        let proj = glam::camera::rh::proj::directx::perspective(FOV_Y, aspect, near, far);
         // Key light from above-left of the viewer, so shapes read the same from any angle.
         let light = (dir + right * -0.5 + up * 0.8).normalize();
         (proj * view, eye, light)
@@ -234,6 +283,9 @@ impl Camera {
 }
 
 struct SurfaceDraw {
+    vbuf: usize,
+    /// First vertex of the surface within its vertex buffer.
+    base: u32,
     textures: [Option<String>; 3],
     state: Option<MaterialState>,
     first_index: u32,
@@ -287,7 +339,9 @@ struct FxDraws {
 }
 
 struct Scene {
-    vertices: wgpu::Buffer,
+    vertices: Vec<wgpu::Buffer>,
+    /// CPU copy of each vertex buffer, so a pose can rewrite positions without rebuilding the scene.
+    cpu: Vec<Vec<GpuVertex>>,
     indices: wgpu::Buffer,
     edges: wgpu::Buffer,
     draws: Vec<SurfaceDraw>,
@@ -320,8 +374,11 @@ pub struct Viewer {
     lines: wgpu::RenderPipeline,
     /// Light markers: filled shapes and lines, each drawn once without the depth test (faint) and once with it.
     light_pipes: [wgpu::RenderPipeline; 4],
+    sky_pipe: wgpu::RenderPipeline,
     lights: Vec<LightMarker>,
     light_view: LightView,
+    /// Optional map sun, sky dome, and atmospheric distance fog.
+    atmosphere: Option<Atmosphere>,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     target: Option<Target>,
@@ -337,8 +394,12 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADER: &str = r#"
 struct U {
     view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
     light: vec4<f32>,
     eye: vec4<f32>,
+    sun_color: vec4<f32>,
+    sky_color: vec4<f32>,
+    fog_color: vec4<f32>,
     mode: u32,
     features: u32,
     pad1: u32,
@@ -413,15 +474,20 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
             if (i.flags.x == 1u && c.a <= 0.0) { discard; }
             if (i.flags.x == 2u && c.a >= 0.5019608) { discard; }
             if (i.flags.x == 3u && c.a < 0.5019608) { discard; }
-            // The game's lit pixel shader (lp_sun_*_r0c0n0s0), read from its bytecode: the normal map stores
-            // slopes (x in alpha, y in green, scaled by 4.08 / 4.06452 and offset), the shaded normal is
-            // normalize(N + x*T + y*B) with B = cross(N, T) * sign and no rebuilt z.
+            // Normal map: support both BC5/DXN (BO2: X in R, Y in G, B=0, A=1) and DXT5nm (IW4/CoDOL: X in A, Y in G).
             var nn = n;
-            if ((u.features & 1u) != 0u) {
+            if ((u.features & 1u) != 0u && length(i.tangent.xyz) > 0.01) {
                 let nm = textureSample(ntex, samp, i.uv);
-                let slope = vec2<f32>(nm.a * 4.08 - 2.08, nm.g * 4.06452 - 2.06452);
-                let bn = cross(normalize(i.normal), i.tangent.xyz) * i.tangent.w;
-                nn = normalize(n + slope.x * i.tangent.xyz + slope.y * bn);
+                let t_vec = normalize(i.tangent.xyz);
+                let bn = cross(normalize(i.normal), t_vec) * i.tangent.w;
+                if (nm.b < 0.02 && nm.a > 0.99) {
+                    let xy = nm.rg * 2.0 - vec2<f32>(1.0);
+                    let nz = sqrt(max(1.0 - dot(xy, xy), 0.0));
+                    nn = normalize(xy.x * t_vec + xy.y * bn + nz * n);
+                } else {
+                    let slope = vec2<f32>(nm.a * 4.08 - 2.08, nm.g * 4.06452 - 2.06452);
+                    nn = normalize(n + slope.x * t_vec + slope.y * bn);
+                }
             }
             // Colour and specular maps are stored with gamma 2.0; the shader squares them (linear light).
             let base = c.rgb * i.color.rgb;
@@ -429,24 +495,51 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
             let l_dir = normalize(u.light.xyz);
             let v_dir = normalize(i.world - u.eye.xyz);
             let ndl = clamp(dot(nn, l_dir), 0.0, 1.0);
-            var lit = albedo * (0.30 + 0.85 * ndl);
+            var lit: vec3<f32>;
+            if (u.sun_color.w > 0.0) {
+                // Map mode: sky/ground hemisphere ambient + real map sun + gentle bounce fill.
+                let ground_amb = vec3<f32>(0.14, 0.13, 0.12);
+                let sky_amb = mix(vec3<f32>(0.24, 0.28, 0.34), u.sky_color.rgb * 0.55 + vec3<f32>(0.12), 0.7);
+                let hemi = mix(ground_amb, sky_amb, nn.z * 0.5 + 0.5);
+                let bounce = clamp(dot(nn, -l_dir), 0.0, 1.0) * 0.10;
+                lit = albedo * (hemi + u.sun_color.rgb * (0.98 * ndl) + vec3<f32>(bounce));
+            } else {
+                lit = albedo * (0.30 + 0.85 * ndl);
+            }
             if ((u.features & 2u) != 0u) {
-                // Specular map: colour in rgb, gloss in alpha; cosine power 2^(9.37752 * gloss). The sun lobe is
-                // the game's exp((R.L - 0.99925) * (power + 7)); Fresnel uses the material's envMapParms.
+                // Specular map: colour in rgb, gloss in alpha; cosine power 2^(9.37752 * gloss).
                 let sp = textureSample(stex, samp, i.uv);
                 let spec_color = sp.rgb * sp.rgb;
                 let power = exp2(9.37752 * sp.a);
                 let refl = v_dir - 2.0 * dot(nn, v_dir) * nn;
                 let lobe = clamp(exp((dot(refl, l_dir) - 0.99925) * (power + 7.0)), 0.0, 1.0);
-                let fresnel = mix(i.params.x, i.params.y, pow(clamp(dot(v_dir, nn) + 1.0, 0.0, 1.0), i.params.z));
-                // A soft sky/ground gradient stands in for the game's reflection probes.
-                let sky = mix(0.08, 0.55, clamp(refl.z * 0.5 + 0.5, 0.0, 1.0));
-                lit = lit + spec_color * fresnel * (lobe * 1.2 + sky * (1.0 - 0.5 * sp.a) * 0.6);
+                let has_env = (i.params.x + i.params.y) > 0.0001;
+                let p_min = select(0.04, i.params.x, has_env);
+                let p_max = select(0.35, i.params.y, has_env);
+                let p_exp = select(3.0, max(i.params.z, 0.5), has_env);
+                let fresnel = mix(p_min, p_max, pow(clamp(dot(v_dir, nn) + 1.0, 0.0, 1.0), p_exp));
+                let sky_k = mix(0.08, 0.55, clamp(refl.z * 0.5 + 0.5, 0.0, 1.0));
+                let sky_tint = select(vec3<f32>(sky_k), mix(u.fog_color.rgb, u.sky_color.rgb, clamp(refl.z, 0.0, 1.0)) * (0.5 + sky_k), u.sun_color.w > 0.0);
+                let sun_tint = select(vec3<f32>(1.0), u.sun_color.rgb, u.sun_color.w > 0.0);
+                // Water/reflective surfaces without a dedicated spec map still pick up sky Fresnel reflections.
+                let eff_spec = select(spec_color, max(spec_color, vec3<f32>(0.35)), has_env && i.params.y > 0.6);
+                lit = lit + eff_spec * fresnel * (sun_tint * lobe * 1.2 + sky_tint * (1.0 - 0.5 * sp.a) * 0.55);
+            }
+            if (u.sun_color.w > 0.0) {
+                let dist = length(i.world - u.eye.xyz);
+                let d = max(dist - u.sky_color.w, 0.0);
+                let fog = (1.0 - exp(-d / u.sun_color.w)) * u.fog_color.w;
+                // Additive surfaces (dst == One) must attenuate toward black in fog, never toward fog_color.
+                let fog_target = select(u.fog_color.rgb, vec3<f32>(0.0), i.flags.w != 0u);
+                lit = mix(lit, fog_target, fog);
+                // Soft filmic shoulder keeps bright sunlit architecture from clipping to chalky white.
+                lit = lit / (vec3<f32>(1.0) + lit * 0.22);
             }
             rgb = sqrt(max(lit, vec3<f32>(0.0, 0.0, 0.0)));
+            let eff_alpha = select(c.a, c.a * i.color.a, i.flags.z != 0u);
             // Lit transparent materials expect premultiplied colour (blend one / inverse source alpha).
-            if (i.flags.y == 1u) { rgb = rgb * c.a; }
-            alpha = c.a;
+            if (i.flags.y == 1u) { rgb = rgb * eff_alpha; }
+            alpha = eff_alpha;
         }
         default: {}
     }
@@ -496,6 +589,40 @@ fn fs_light(i: LOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_light_ghost(i: LOut) -> @location(0) vec4<f32> {
     return vec4<f32>(i.color.rgb, i.color.a * 0.55);
+}
+
+struct SkyOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOut {
+    var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var o: SkyOut;
+    let p = pos[vi];
+    o.clip = vec4<f32>(p, 0.99999, 1.0);
+    o.ndc = p;
+    return o;
+}
+
+@fragment
+fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
+    let far_clip = u.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
+    let denom = select(far_clip.w, 1e-6, abs(far_clip.w) < 1e-6);
+    let far_world = far_clip.xyz / denom;
+    let rd = normalize(far_world - u.eye.xyz);
+    let up = clamp(rd.z, 0.0, 1.0);
+    let horizon = u.fog_color.rgb;
+    let zenith = u.sky_color.rgb;
+    var sky = mix(horizon, zenith, pow(up, 0.55));
+    if (rd.z < 0.0) {
+        sky = mix(horizon, horizon * 0.45, clamp(-rd.z * 3.0, 0.0, 1.0));
+    }
+    let sdot = max(dot(rd, normalize(u.light.xyz)), 0.0);
+    sky = sky + u.sun_color.rgb * (pow(sdot, 14.0) * 0.25 + pow(sdot, 220.0) * 1.1);
+    sky = sky / (vec3<f32>(1.0) + sky * 0.22);
+    return vec4<f32>(sqrt(max(sky, vec3<f32>(0.0))), 1.0);
 }
 "#;
 
@@ -629,6 +756,31 @@ fn build_light_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, layo
             entry_point: Some(if ghost { "fs_light_ghost" } else { "fs_light" }),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: Some(wgpu::BlendState { color: blend, alpha: blend }), write_mask: wgpu::ColorWrites::COLOR })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn build_sky_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sky_pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_sky"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::COLOR })],
         }),
         multiview_mask: None,
         cache: None,
@@ -868,6 +1020,7 @@ impl Viewer {
         let light_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("light_pipeline_layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let light_pipes = [(wgpu::PrimitiveTopology::TriangleList, true), (wgpu::PrimitiveTopology::LineList, true), (wgpu::PrimitiveTopology::TriangleList, false), (wgpu::PrimitiveTopology::LineList, false)]
             .map(|(topology, ghost)| build_light_pipeline(&device, &module, &light_layout, topology, ghost));
+        let sky_pipe = build_sky_pipeline(&device, &module, &light_layout);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model_uniform_buffer"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -886,7 +1039,7 @@ impl Viewer {
         let samplers = make_samplers(&device);
         let mut textures = HashMap::new();
         textures.insert(SOFT_SPOT.to_string(), create_gpu_texture(&device, &queue, &soft_spot()));
-        Self { device, queue, renderer, layout, tex_layout, textures, groups: HashMap::new(), samplers, white, flat_normal, black, features: 3, module, pipeline_layout, pipelines: HashMap::new(), lines, light_pipes, lights: Vec::new(), light_view: LightView::default(), uniforms, bind_group, target: None, scene: None, fx_pipelines: HashMap::new(), fx: None, fx_models: None }
+        Self { device, queue, renderer, layout, tex_layout, textures, groups: HashMap::new(), samplers, white, flat_normal, black, features: 3, module, pipeline_layout, pipelines: HashMap::new(), lines, light_pipes, sky_pipe, lights: Vec::new(), light_view: LightView::default(), atmosphere: None, uniforms, bind_group, target: None, scene: None, fx_pipelines: HashMap::new(), fx: None, fx_models: None }
     }
 
     /// Uploads a model, replacing the previous one. Returns one entry per surface.
@@ -896,30 +1049,46 @@ impl Viewer {
             self.scene = None;
             return;
         };
+        let buf = |label: &str, data: &[u8], usage| self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage });
+        // Keep each vertex buffer well under wgpu's default 256 MiB max_buffer_size (large BO2 zombies maps exceed 6M vertices).
+        const MAX_CHUNK_VERTS: usize = 2_000_000;
+        let mut vertex_bufs: Vec<wgpu::Buffer> = Vec::new();
+        let mut cpu: Vec<Vec<GpuVertex>> = Vec::new();
         let mut vertices: Vec<GpuVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut edges: Vec<u32> = Vec::new();
         let mut draws = Vec::new();
+        let total_tris: usize = model.surfaces.iter().map(|s| s.indices.len() / 3).sum();
+        let build_edges = total_tris <= 250_000;
         for (si, s) in model.surfaces.iter().enumerate() {
+            if !vertices.is_empty() && vertices.len() + s.vertices.len() > MAX_CHUNK_VERTS {
+                vertex_bufs.push(buf("model_vertices", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST));
+                cpu.push(std::mem::take(&mut vertices));
+            }
+            let vbuf = vertex_bufs.len();
             let base = vertices.len() as u32;
             let tint = PALETTE[si % PALETTE.len()];
             let state = states.get(si).copied().flatten();
-            let flags = state.map_or([0u8; 4], |st| [st.alpha_test, st.premultiplied() as u8, 0, 0]);
+            let flags = state.map_or([0u8; 4], |st| [st.alpha_test, st.premultiplied() as u8, st.blended() as u8, (st.blended() && st.dst == 2) as u8]);
             let params = env.get(si).copied().flatten().unwrap_or([0.0; 4]);
             vertices.extend(s.vertices.iter().map(|v| GpuVertex { pos: v.pos, normal: v.normal, uv: v.uv, color: v.color, tint: [tint[0], tint[1], tint[2], 255], flags, tangent: [v.tangent[0], v.tangent[1], v.tangent[2], v.binormal_sign], params }));
             let first_index = indices.len() as u32;
             indices.extend(s.indices.iter().map(|i| i + base));
             let first_edge = edges.len() as u32;
-            let mut seen = HashSet::new();
-            for t in s.indices.chunks_exact(3) {
-                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                    if a != b && seen.insert((a.min(b), a.max(b))) {
-                        edges.push(a + base);
-                        edges.push(b + base);
+            if build_edges {
+                let mut seen = HashSet::new();
+                for t in s.indices.chunks_exact(3) {
+                    for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                        if a != b && seen.insert((a.min(b), a.max(b))) {
+                            edges.push(a + base);
+                            edges.push(b + base);
+                        }
                     }
                 }
             }
             draws.push(SurfaceDraw {
+                vbuf,
+                base,
                 textures: {
                     let t = surface_textures.get(si).cloned().unwrap_or_default();
                     [t.color, t.normal, t.spec].map(|n| n.map(|n| n.to_ascii_lowercase()))
@@ -931,10 +1100,13 @@ impl Viewer {
                 edge_count: edges.len() as u32 - first_edge,
             });
         }
-        let buf = |label: &str, data: &[u8], usage| self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage });
         // Empty buffers are not allowed in some backends; pad with one zeroed element.
-        if vertices.is_empty() {
+        if vertices.is_empty() && vertex_bufs.is_empty() {
             vertices.push(GpuVertex::zeroed());
+        }
+        if !vertices.is_empty() {
+            vertex_bufs.push(buf("model_vertices", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST));
+            cpu.push(std::mem::take(&mut vertices));
         }
         if indices.is_empty() {
             indices.push(0);
@@ -943,7 +1115,8 @@ impl Viewer {
             edges.push(0);
         }
         self.scene = Some(Scene {
-            vertices: buf("model_vertices", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX),
+            vertices: vertex_bufs,
+            cpu,
             indices: buf("model_indices", bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX),
             edges: buf("model_edges", bytemuck::cast_slice(&edges), wgpu::BufferUsages::INDEX),
             draws,
@@ -951,6 +1124,32 @@ impl Viewer {
     }
 
     /// Replaces the models effects place (drawn lit, with their materials, after the scene and before the effect quads).
+    /// Moves the vertices of the current scene to the positions and normals of `model` (the same model, posed): the
+    /// surfaces and everything else stay as `set_model` made them. Cheap enough to call every frame.
+    pub fn update_pose(&mut self, model: &Model) {
+        let Some(scene) = &mut self.scene else { return };
+        if scene.draws.len() != model.surfaces.len() {
+            return;
+        }
+        let mut dirty = vec![false; scene.cpu.len()];
+        for (d, s) in scene.draws.iter().zip(&model.surfaces) {
+            let Some(chunk) = scene.cpu.get_mut(d.vbuf) else { continue };
+            let base = d.base as usize;
+            if base + s.vertices.len() > chunk.len() {
+                continue;
+            }
+            for (g, v) in chunk[base..].iter_mut().zip(&s.vertices) {
+                g.pos = v.pos;
+                g.normal = v.normal;
+            }
+            dirty[d.vbuf] = true;
+        }
+        for (i, chunk) in scene.cpu.iter().enumerate() {
+            if dirty[i] {
+                self.queue.write_buffer(&scene.vertices[i], 0, bytemuck::cast_slice(chunk));
+            }
+        }
+    }
     pub fn set_fx_models(&mut self, models: &[FxModel]) {
         use wgpu::util::DeviceExt;
         let mut vertices: Vec<GpuVertex> = Vec::new();
@@ -1057,6 +1256,24 @@ impl Viewer {
         self.light_view = view;
     }
 
+    /// Sets map atmosphere (sun direction/color, sky dome gradient, and distance fog); `None` restores camera headlight.
+    pub fn set_atmosphere(&mut self, atmosphere: Option<Atmosphere>) {
+        self.atmosphere = atmosphere;
+    }
+
+    /// Sets the map sun direction, normalized color, and atmospheric fog distance (`None` restores camera headlight).
+    pub fn set_sun(&mut self, sun: Option<([f32; 3], [f32; 3], f32)>) {
+        self.atmosphere = sun.map(|(sun_dir, sun_color, fog_dist)| Atmosphere {
+            sun_dir,
+            sun_color,
+            sky_color: [0.16, 0.30, 0.56],
+            fog_color: [0.32, 0.42, 0.54],
+            fog_start: (fog_dist * 0.15).max(400.0),
+            fog_dist: fog_dist.max(1000.0),
+            fog_opacity: 0.45,
+        });
+    }
+
     pub fn upload_texture(&mut self, name: &str, img: &TexImage) {
         let tex = create_gpu_texture(&self.device, &self.queue, img);
         self.textures.insert(name.to_ascii_lowercase(), tex);
@@ -1136,8 +1353,33 @@ impl Viewer {
     pub fn render(&mut self, size: (u32, u32), camera: &Camera, shading: Shading, cull: Cull, wireframe: bool, visible: &[bool]) -> Option<TextureId> {
         let size = (size.0.clamp(16, 8192), size.1.clamp(16, 8192));
         self.ensure_target(size);
-        let (view_proj, eye, light) = camera.matrices(size.0 as f32 / size.1 as f32);
-        let uniforms = Uniforms { view_proj: view_proj.to_cols_array_2d(), light: light.extend(0.0).to_array(), eye: eye.extend(1.0).to_array(), mode: shading.code(), features: self.features, _pad: [0; 2] };
+        let (view_proj, eye, cam_light) = camera.matrices(size.0 as f32 / size.1 as f32);
+        let inv_view_proj = view_proj.inverse();
+        let (light_vec, sun_color, sky_color, fog_color) = match self.atmosphere {
+            Some(a) => {
+                let d = Vec3::from(a.sun_dir);
+                let l = if d.length_squared() > 1e-6 { d.normalize() } else { cam_light };
+                (
+                    l,
+                    [a.sun_color[0], a.sun_color[1], a.sun_color[2], a.fog_dist.max(100.0)],
+                    [a.sky_color[0], a.sky_color[1], a.sky_color[2], a.fog_start.max(0.0)],
+                    [a.fog_color[0], a.fog_color[1], a.fog_color[2], a.fog_opacity.clamp(0.0, 0.85)],
+                )
+            }
+            None => (cam_light, [1.0, 1.0, 1.0, 0.0], [0.0; 4], [0.0; 4]),
+        };
+        let uniforms = Uniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            light: light_vec.extend(0.0).to_array(),
+            eye: eye.extend(1.0).to_array(),
+            sun_color,
+            sky_color,
+            fog_color,
+            mode: shading.code(),
+            features: self.features,
+            _pad: [0; 2],
+        };
         self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         // Plan the draws: with textured shading every surface uses its material's blend, alpha test, cull and depth
         // state and surfaces are drawn in sort-key order (opaque first); other modes draw plain opaque geometry.
@@ -1168,7 +1410,8 @@ impl Viewer {
                 plan.push((i, key));
             }
             if shading == Shading::Textured {
-                plan.sort_by_key(|(i, _)| scene.draws[*i].state.map_or(0, |st| st.sort_key));
+                // Opaque and alpha-cutout surfaces first, then blended surfaces in sort-key order.
+                plan.sort_by_key(|(i, key)| (key.blend.is_some(), scene.draws[*i].state.map_or(0, |st| st.sort_key)));
             }
         }
         let none_key: [Option<String>; 3] = [None, None, None];
@@ -1229,12 +1472,21 @@ impl Viewer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if self.atmosphere.is_some() && shading == Shading::Textured {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.sky_pipe);
+                pass.draw(0..3, 0..1);
+            }
             if let Some(scene) = &self.scene {
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, scene.vertices.slice(..));
                 pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
+                let mut bound_vbuf: Option<usize> = None;
                 for (i, key) in &plan {
                     let d = &scene.draws[*i];
+                    if bound_vbuf != Some(d.vbuf) {
+                        pass.set_vertex_buffer(0, scene.vertices[d.vbuf].slice(..));
+                        bound_vbuf = Some(d.vbuf);
+                    }
                     pass.set_pipeline(&self.pipelines[key]);
                     pass.set_bind_group(1, &self.groups[&d.textures], &[]);
                     pass.draw_indexed(d.first_index..d.first_index + d.index_count, 0, 0..1);
@@ -1245,6 +1497,10 @@ impl Viewer {
                     pass.set_index_buffer(scene.edges.slice(..), wgpu::IndexFormat::Uint32);
                     for (i, d) in scene.draws.iter().enumerate() {
                         if visible.get(i).copied().unwrap_or(true) && d.edge_count > 0 {
+                            if bound_vbuf != Some(d.vbuf) {
+                                pass.set_vertex_buffer(0, scene.vertices[d.vbuf].slice(..));
+                                bound_vbuf = Some(d.vbuf);
+                            }
                             pass.draw_indexed(d.first_edge..d.first_edge + d.edge_count, 0, 0..1);
                         }
                     }
@@ -1400,5 +1656,40 @@ pub fn camera_input(ui: &egui::Ui, resp: &egui::Response, height: f32, cam: &mut
         if scroll != 0.0 {
             cam.zoom(scroll);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_look_keeps_eye_fixed_and_rotates_view() {
+        let mut cam = Camera { yaw: 0.0, pitch: 0.0, dist: 100.0, target: Vec3::ZERO, radius: 500.0 };
+        let eye_before = cam.eye();
+        let (_, right_before, _) = cam.axes();
+        // Moving mouse right (dx > 0) turns forward direction toward +right.
+        cam.look(100.0, 0.0, 0.005);
+        assert!((cam.eye() - eye_before).length() < 1e-4, "eye moved during mouse look");
+        let fwd_after = -cam.axes().0;
+        assert!(fwd_after.dot(right_before) > 0.1, "dx > 0 should turn toward +right");
+        // Moving mouse up (dy < 0) tilts forward direction upward (+Z).
+        let z_before = fwd_after.z;
+        cam.look(0.0, -100.0, 0.005);
+        assert!((cam.eye() - eye_before).length() < 1e-4);
+        let fwd_up = -cam.axes().0;
+        assert!(fwd_up.z > z_before, "dy < 0 should pitch look direction upward");
+    }
+
+    #[test]
+    fn camera_fly_translates_along_forward_right_and_world_up() {
+        let mut cam = Camera { yaw: 0.0, pitch: 0.0, dist: 100.0, target: Vec3::ZERO, radius: 500.0 };
+        let (dir, right, _) = cam.axes();
+        let fwd = -dir;
+        let eye0 = cam.eye();
+        cam.fly(20.0, 10.0, 5.0);
+        let delta = cam.eye() - eye0;
+        let expected = fwd * 20.0 + right * 10.0 + Vec3::Z * 5.0;
+        assert!((delta - expected).length() < 1e-4);
     }
 }

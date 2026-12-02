@@ -20,7 +20,7 @@
 //! the same in 5 maps checked: a flag, a small float, a larger float, three zero words, a distance and a fraction; the record count is
 //! set to 0 and the records are zero), because the converter cannot know them.
 
-use super::convert_zone::{cstr_at, Hdr, Out, Rule, Src, INLINE};
+use super::convert_zone::{Hdr, INLINE, Out, Rule, Src, cstr_at};
 
 pub fn rule_for(name: &str) -> Option<Rule> {
     Some(match name {
@@ -96,10 +96,30 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
         }
     }
     // pointers: "data follows" where the stock word is set (asset references are patched below)
-    for (stock, qa) in [(0u32, 0usize), (4, 4), (24, 24), (56, 56), (60, 60), (64, 64), (68, 68), (72, 72), (76, 76)] {
+    for (stock, qa) in [
+        (0u32, 0usize),
+        (4, 4),
+        (24, 24),
+        (56, 56),
+        (60, 60),
+        (64, 64),
+        (68, 68),
+        (72, 72),
+        (76, 76),
+    ] {
         q.u32(qa, if nz(stock) { INLINE } else { 0 });
     }
-    for (stock, qa) in [(84u32, 84usize), (88, 88), (92, 92), (100, 112), (104, 116), (108, 120), (124, 136), (136, 148), (148, 160)] {
+    for (stock, qa) in [
+        (84u32, 84usize),
+        (88, 88),
+        (92, 92),
+        (100, 112),
+        (104, 116),
+        (108, 120),
+        (124, 136),
+        (136, 148),
+        (148, 160),
+    ] {
         q.u32(qa, if nz(stock) { INLINE } else { 0 });
     }
     for off in [112u32, 116] {
@@ -107,20 +127,27 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
     }
     q.u32(140, 0);
     q.u32(152, 0);
-    for (stock, qa) in [(180u32, 192usize), (188, 200), (196, 208), (204, 216), (212, 224), (248, 260)] {
+    for (stock, qa) in [
+        (180u32, 192usize),
+        (188, 200),
+        (196, 208),
+        (204, 216),
+        (212, 224),
+        (248, 260),
+    ] {
         q.u32(qa, if nz(stock) { INLINE } else { 0 });
     }
     for k in 0..8u32 {
-        q.u32(1396 + 4 * k as usize, if nz(416 + 4 * k) { INLINE } else { 0 });
+        q.u32(
+            1396 + 4 * k as usize,
+            if nz(416 + 4 * k) { INLINE } else { 0 },
+        );
     }
     for (stock, qa) in [(448u32, 1428usize), (452, 1432)] {
         q.u32(qa, if nz(stock) { INLINE } else { 0 });
     }
     // dpvs (+456, 108 bytes): the runtime arrays +508..+532, the data arrays +532..+552, two more runtime ones
     for off in (508..560u32).step_by(4) {
-        if off >= 508 + 24 + 4 && off < 532 {
-            continue;
-        }
         q.u32(off as usize + 980, if nz(off) { INLINE } else { 0 });
     }
     for off in [580u32, 584, 588, 592, 596, 600, 604, 608] {
@@ -174,7 +201,11 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
         o.put(&need(s, 60, nodes, 2, "dpvs nodes")?);
     }
     // cell trees: counts, the tree pointers, the nodes of each tree with their static-model index lists
-    let counts = if nz(68) { need(s, 68, cells, 4, "tree counts")? } else { Vec::new() };
+    let counts = if nz(68) {
+        need(s, 68, cells, 4, "tree counts")?
+    } else {
+        Vec::new()
+    };
     o.put(&counts);
     if nz(72) {
         let ptrs = need(s, 72, cells, 4, "cell trees")?;
@@ -188,21 +219,30 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
             }
             let c = u32::from_le_bytes(counts[4 * i..4 * i + 4].try_into().unwrap()) as usize;
             let t = s.at(p);
-            let a = s.v.bytes(p, 44 * c).ok_or("tree nodes outside the loaded memory")?.to_vec();
+            let a =
+                s.v.bytes(p, 44 * c)
+                    .ok_or("tree nodes outside the loaded memory")?
+                    .to_vec();
             let mut out = a.clone();
             inline_words(&mut out, 44, &[36]);
             let nodes_at = o.put(&out);
             // a node's static-model list that lies inside the root's (leaves alias the root's array, which the engine
             // renumbers after its model sort; see convert_iw3_world) stays an alias: an offset into the root's data
             let root = t.sub(0);
-            let (rp, rn) = if root.has(36) { (root.u32(36), root.u16(34) as u32) } else { (0, 0) };
+            let (rp, rn) = if root.has(36) {
+                (root.u32(36), root.u16(34) as u32)
+            } else {
+                (0, 0)
+            };
             let mut root_at = None;
             for j in 0..c {
                 let nd = t.sub(44 * j as u32);
                 if nd.has(36) {
                     let m = nd.u16(34) as usize;
                     let p = nd.u32(36);
-                    if let Some(ra) = root_at.filter(|_| j > 0 && p >= rp && p + 2 * m as u32 <= rp + 2 * rn) {
+                    if let Some(ra) =
+                        root_at.filter(|_| j > 0 && p >= rp && p + 2 * m as u32 <= rp + 2 * rn)
+                    {
                         o.inner(nodes_at + 44 * j + 36, ra + (p - rp) as usize);
                         continue;
                     }
@@ -275,7 +315,10 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
         let st = o.put(&vec![0u8; a.len()]);
         for i in 0..lightmaps {
             for j in 0..2 {
-                o.reference(st + 8 * i + 4 * j, s.at(base + 8 * i as u32 + 4 * j as u32).asset(0));
+                o.reference(
+                    st + 8 * i + 4 * j,
+                    s.at(base + 8 * i as u32 + 4 * j as u32).asset(0),
+                );
             }
         }
     }
@@ -297,7 +340,10 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
         if axis > 2 {
             return Err("light grid axis".into());
         }
-        let (lo, hi) = (s.u16(160 + 2 * axis as u32) as usize, s.u16(166 + 2 * axis as u32) as usize);
+        let (lo, hi) = (
+            s.u16(160 + 2 * axis as u32) as usize,
+            s.u16(166 + 2 * axis as u32) as usize,
+        );
         if hi < lo {
             return Err("light grid bounds".into());
         }
@@ -364,7 +410,13 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
                 for j in 0..hc {
                     let hl = s.at(hbase + 80 * j as u32);
                     if hl.has(76) {
-                        o.put(&need(&hl, 76, hl.u32(72) as usize, 20, "light region axes")?);
+                        o.put(&need(
+                            &hl,
+                            76,
+                            hl.u32(72) as usize,
+                            20,
+                            "light region axes",
+                        )?);
                     }
                 }
             }
@@ -393,7 +445,13 @@ fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
         let a = need(s, 548, models, 76, "static model draw instances")?;
         if std::env::var_os("ATLAS_CHECK_TREES").is_some() {
             for v in [0usize, 1, 2] {
-                let f: Vec<f32> = (0..3).map(|k| f32::from_le_bytes(a[76 * v + 4 * k..76 * v + 4 * k + 4].try_into().unwrap())).collect();
+                let f: Vec<f32> = (0..3)
+                    .map(|k| {
+                        f32::from_le_bytes(
+                            a[76 * v + 4 * k..76 * v + 4 * k + 4].try_into().unwrap(),
+                        )
+                    })
+                    .collect();
                 eprintln!("iw4 -> codol smodel {v}: origin {f:?}");
             }
         }

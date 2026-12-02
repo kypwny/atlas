@@ -19,12 +19,6 @@ fn open_built(p: &Path) -> T6Image {
     T6Image::from_zone(&z).unwrap()
 }
 
-fn files_of(dir: &Path, suffix: &str) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir.join("assets")).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(suffix)).collect();
-    v.sort();
-    v
-}
-
 #[test]
 fn a_zone_unpacks_and_builds_back_and_edited_files_change_the_zone() {
     let Some(zone_path) = zone() else { return };

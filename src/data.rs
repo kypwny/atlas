@@ -1,10 +1,12 @@
 //! Game data as tables. The zones carry more than geometry: string tables (weapon stats, perks, class setups ...),
 //! localised strings (display names), raw files (scripts, configs, menus). This module collects them from every zone of a
-//! game folder, CoDOL or stock Modern Warfare 2, and writes them as CSV / JSON / files, the way a data compiler for a game
-//! database would need them (the job EthanC's Hyde does for modern Call of Duty from Jekyll dumps).
+//! game folder (CoDOL, CoD4, MW2, MW3, Black Ops II, and NX1) and writes them as CSV / JSON / files, the way a data
+//! compiler for a game database would need them (the job EthanC's Hyde does for modern Call of Duty from Jekyll dumps).
 
-use crate::zone::export::{find_key, zone_files};
+use crate::zone::export::{find_key, survey_files};
+use crate::zone::nx1_walk;
 use crate::zone::replay::{DataRec, Replay};
+use crate::zone::schema_walk::{self, Game as SchemaGame};
 use crate::zone::{Zone, fastfile, stock};
 use anyhow::{Context, Result, bail};
 use flate2::read::ZlibDecoder;
@@ -119,6 +121,38 @@ pub struct Weapon {
     pub zone: String,
 }
 
+/// A weapon definition whose scalar stats were read directly through a zone schema (IW3, IW5, T6, NX1).
+#[derive(Debug, Clone)]
+pub struct SchemaWeapon {
+    pub game: &'static str,
+    pub name: String,
+    pub display: String,
+    pub zone: String,
+    pub stats: Vec<(&'static str, String)>,
+}
+
+/// Scalar weapon stat fields extracted generically through `schema_walk` / `nx1_walk`.
+const SCHEMA_WEAPON_FIELDS: &[(&str, &str, bool)] = &[
+    // (column_name, field_name_in_struct, is_float)
+    ("weaponClass", "weapClass", false),
+    ("weapType", "weapType", false),
+    ("inventoryType", "inventoryType", false),
+    ("fireType", "fireType", false),
+    ("iClipSize", "iClipSize", false),
+    ("iFireTime", "iFireTime", false),
+    ("iReloadTime", "iReloadTime", false),
+    ("iReloadEmptyTime", "iReloadEmptyTime", false),
+    ("iAdsTransInTime", "iAdsTransInTime", false),
+    ("fAdsZoomFov", "fAdsZoomFov", true),
+    ("playerDamage", "playerDamage", false),
+    ("damage", "damage", false),
+    ("minDamage", "minDamage", false),
+    ("iStartAmmo", "iStartAmmo", false),
+    ("iMaxAmmo", "iMaxAmmo", false),
+    ("moveSpeedScale", "moveSpeedScale", true),
+    ("iRaiseTime", "iRaiseTime", false),
+];
+
 /// Everything found in a game folder, each name kept once (the first zone that has it).
 #[derive(Debug, Default)]
 pub struct GameData {
@@ -130,6 +164,8 @@ pub struct GameData {
     pub headers: BTreeMap<(String, String), Vec<u8>>,
     /// internal name -> weapon; see `DataRec::Weapon` for the record layouts.
     pub weapons: BTreeMap<String, Weapon>,
+    /// internal name -> weapon stats read via zone schema (IW3, IW5, T6, NX1).
+    pub schema_weapons: BTreeMap<String, SchemaWeapon>,
     pub zones_read: usize,
     pub zones_failed: usize,
 }
@@ -236,10 +272,158 @@ pub fn zone_data(zone: &Zone) -> Vec<DataRec> {
 /// Size of the 3.19 weapon record.
 pub const WEAPON_319: usize = 4124;
 
-/// Collects the data of every zone under a game folder (CoDOL zones through the archive key, stock IW4 zones as they are).
+fn read_schema_weapon_stats(
+    read_u32: &dyn Fn(&str, u32, &str) -> Option<u32>,
+    read_f32: &dyn Fn(&str, u32, &str) -> Option<f32>,
+    comp_struct: &str,
+    comp_hdr: u32,
+    def_struct: &str,
+    def_hdr: u32,
+) -> Vec<(&'static str, String)> {
+    let mut stats = Vec::new();
+    for &(col, field, is_float) in SCHEMA_WEAPON_FIELDS {
+        let alt_field = if field == "weapClass" { Some("weaponClass") } else { None };
+        let val = if is_float {
+            read_f32(comp_struct, comp_hdr, field)
+                .or_else(|| read_f32(def_struct, def_hdr, field))
+                .or_else(|| alt_field.and_then(|f| read_f32(def_struct, def_hdr, f)))
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{v}"))
+        } else {
+            read_u32(comp_struct, comp_hdr, field)
+                .or_else(|| read_u32(def_struct, def_hdr, field))
+                .or_else(|| alt_field.and_then(|f| read_u32(def_struct, def_hdr, f)))
+                .map(|v| (v as i32).to_string())
+        };
+        if let Some(s) = val {
+            stats.push((col, s));
+        }
+    }
+    stats
+}
+
+fn t6_data_to_recs(d: schema_walk::T6Data) -> Vec<DataRec> {
+    let mut recs = Vec::with_capacity(d.localize.len() + d.rawfiles.len() + d.stringtables.len());
+    for (key, text) in d.localize {
+        recs.push(DataRec::Localize { key: Some(key), text: Some(text) });
+    }
+    for (name, bytes) in d.rawfiles {
+        let length = bytes.len();
+        recs.push(DataRec::RawFile { name: Some(name), compressed: false, length, bytes });
+    }
+    for t in d.stringtables {
+        recs.push(DataRec::StringTable {
+            name: Some(t.name),
+            columns: t.columns,
+            rows: t.rows,
+            cells: t.cells.into_iter().map(Some).collect(),
+        });
+    }
+    recs
+}
+
+fn read_schema_zone_data(game: SchemaGame, path: &Path, zone_name: &str) -> Result<(Vec<DataRec>, Vec<SchemaWeapon>)> {
+    let img = schema_walk::ZoneImage::open_shared(game, path)?;
+    let mut iw4_weapons: Vec<DataRec> = Vec::new();
+    let mut schema_weapons: Vec<SchemaWeapon> = Vec::new();
+    let tag = game.name();
+
+    let mut hook = |v: &schema_walk::View, ty: &str, hdr: u32, _id: u32| {
+        match (game, ty) {
+            (SchemaGame::Iw4, "WeaponCompleteDef") => {
+                let name = v.member("WeaponCompleteDef", "szInternalName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p));
+                let display = v.member("WeaponCompleteDef", "szDisplayName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p));
+                let comp_sz = v.struct_size("WeaponCompleteDef").unwrap_or(116) as usize;
+                let def_sz = v.struct_size("WeaponDef").unwrap_or(1668) as usize;
+                let def_ptr = v.member("WeaponCompleteDef", "weapDef").and_then(|o| v.ptr(hdr + o)).unwrap_or(0);
+                if let (Some(cb), Some(db)) = (v.bytes(hdr, comp_sz), (def_ptr != 0).then(|| v.bytes(def_ptr, def_sz)).flatten()) {
+                    let mut record = Vec::with_capacity(comp_sz + def_sz);
+                    record.extend_from_slice(cb);
+                    record.extend_from_slice(db);
+                    iw4_weapons.push(DataRec::Weapon { name, display, record });
+                }
+            }
+            (SchemaGame::Iw3 | SchemaGame::T4, "WeaponDef") => {
+                let Some(name) = v.member("WeaponDef", "szInternalName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).filter(|s| !s.is_empty()) else { return };
+                let display = v.member("WeaponDef", "szDisplayName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).unwrap_or_default();
+                let ru = |st: &str, base: u32, f: &str| v.member(st, f).and_then(|o| v.u32(base + o));
+                let rf = |st: &str, base: u32, f: &str| v.member(st, f).and_then(|o| v.f32(base + o));
+                let stats = read_schema_weapon_stats(&ru, &rf, "WeaponDef", hdr, "WeaponDef", hdr);
+                schema_weapons.push(SchemaWeapon { game: tag, name, display, zone: zone_name.to_string(), stats });
+            }
+            (SchemaGame::Iw5, "WeaponCompleteDef") => {
+                let Some(name) = v.member("WeaponCompleteDef", "szInternalName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).filter(|s| !s.is_empty()) else { return };
+                let display = v.member("WeaponCompleteDef", "szDisplayName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).unwrap_or_default();
+                let def_hdr = v.member("WeaponCompleteDef", "weapDef").and_then(|o| v.ptr(hdr + o)).unwrap_or(0);
+                let ru = |st: &str, base: u32, f: &str| (base != 0).then(|| v.member(st, f).and_then(|o| v.u32(base + o))).flatten();
+                let rf = |st: &str, base: u32, f: &str| (base != 0).then(|| v.member(st, f).and_then(|o| v.f32(base + o))).flatten();
+                let stats = read_schema_weapon_stats(&ru, &rf, "WeaponCompleteDef", hdr, "WeaponDef", def_hdr);
+                schema_weapons.push(SchemaWeapon { game: tag, name, display, zone: zone_name.to_string(), stats });
+            }
+            (SchemaGame::T5 | SchemaGame::T6, "WeaponVariantDef") => {
+                let Some(name) = v.member("WeaponVariantDef", "szInternalName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).filter(|s| !s.is_empty()) else { return };
+                let display = v.member("WeaponVariantDef", "szDisplayName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).unwrap_or_default();
+                let def_hdr = v.member("WeaponVariantDef", "weapDef").and_then(|o| v.ptr(hdr + o)).unwrap_or(0);
+                let ru = |st: &str, base: u32, f: &str| (base != 0).then(|| v.member(st, f).and_then(|o| v.u32(base + o))).flatten();
+                let rf = |st: &str, base: u32, f: &str| (base != 0).then(|| v.member(st, f).and_then(|o| v.f32(base + o))).flatten();
+                let stats = read_schema_weapon_stats(&ru, &rf, "WeaponVariantDef", hdr, "WeaponDef", def_hdr);
+                schema_weapons.push(SchemaWeapon { game: tag, name, display, zone: zone_name.to_string(), stats });
+            }
+            _ => {}
+        }
+    };
+
+    let report = schema_walk::walk_with(game, &img, Some(&mut hook));
+    let mut recs = t6_data_to_recs(report.data);
+    recs.extend(iw4_weapons);
+    Ok((recs, schema_weapons))
+}
+
+fn read_nx1_zone_data(path: &Path, zone_name: &str) -> Result<(Vec<DataRec>, Vec<SchemaWeapon>)> {
+    let raw = std::fs::read(path).with_context(|| path.display().to_string())?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let img = nx1_walk::ZoneImage::open(nx1_walk::Game::Nx1, &stem, &raw)?;
+    let mut schema_weapons: Vec<SchemaWeapon> = Vec::new();
+    let mut hook = |v: &nx1_walk::View, ty: &str, hdr: u32, _id: u32| {
+        if ty == "WeaponCompleteDef" {
+            let Some(name) = v.member("WeaponCompleteDef", "szInternalName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).filter(|s| !s.is_empty()) else { return };
+            let display = v.member("WeaponCompleteDef", "szDisplayName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).unwrap_or_default();
+            let def_hdr = v.member("WeaponCompleteDef", "weapDef").and_then(|o| v.ptr(hdr + o)).unwrap_or(0);
+            let ru = |st: &str, base: u32, f: &str| (base != 0).then(|| v.member(st, f).and_then(|o| v.u32(base + o))).flatten();
+            let rf = |st: &str, base: u32, f: &str| (base != 0).then(|| v.member(st, f).and_then(|o| v.f32(base + o))).flatten();
+            let stats = read_schema_weapon_stats(&ru, &rf, "WeaponCompleteDef", hdr, "WeaponDef", def_hdr);
+            schema_weapons.push(SchemaWeapon { game: "nx1", name, display, zone: zone_name.to_string(), stats });
+        }
+    };
+    let report = nx1_walk::walk_with(nx1_walk::Game::Nx1, &img, Some(&mut hook));
+    let mut recs = Vec::with_capacity(report.data.localize.len() + report.data.rawfiles.len() + report.data.stringtables.len());
+    for (key, text) in report.data.localize {
+        recs.push(DataRec::Localize { key: Some(key), text: Some(text) });
+    }
+    for (name, bytes) in report.data.rawfiles {
+        let length = bytes.len();
+        recs.push(DataRec::RawFile { name: Some(name), compressed: false, length, bytes });
+    }
+    for t in report.data.stringtables {
+        recs.push(DataRec::StringTable {
+            name: Some(t.name),
+            columns: t.columns,
+            rows: t.rows,
+            cells: t.cells.into_iter().map(Some).collect(),
+        });
+    }
+    Ok((recs, schema_weapons))
+}
+
+fn is_nx1_file(path: &Path) -> bool {
+    let mut m = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut m)).is_ok_and(|_| &m == b"NXff")
+}
+
+/// Collects the data of every zone under a game folder (CoDOL, CoD4, MW2, MW3, Black Ops II, and NX1).
 pub fn collect(root: &Path, progress: Option<&(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>) -> Result<GameData> {
     use std::sync::atomic::Ordering;
-    let zones = zone_files(root);
+    let zones = if root.is_file() { vec![root.to_path_buf()] } else { survey_files(root) };
     if zones.is_empty() {
         bail!("no fastfiles found under {}", root.display());
     }
@@ -250,20 +434,43 @@ pub fn collect(root: &Path, progress: Option<&(std::sync::atomic::AtomicUsize, s
     let mut data = GameData::default();
     for path in &zones {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let read = (|| -> Result<Vec<DataRec>> {
+        let read = (|| -> Result<(Vec<DataRec>, Vec<SchemaWeapon>)> {
+            if is_nx1_file(path) {
+                return read_nx1_zone_data(path, &name);
+            }
             let peek = fastfile::peek(path)?;
-            if peek.version == stock::VERSION_IW4_PC && !peek.big_endian {
-                let (_, image) = stock::open(&std::fs::read(path)?)?;
-                // the stock layouts are CoDOL 334's plus the IW4 ones; a zone that stops early still gives what came before
-                return Ok(stock::probe_data(&image).unwrap_or_default());
+            if !peek.big_endian {
+                match (peek.family, peek.version) {
+                    (fastfile::Family::Iw, 5) => return read_schema_zone_data(SchemaGame::Iw3, path, &name),
+                    (fastfile::Family::Iw, fastfile::VERSION_T4) => return read_schema_zone_data(SchemaGame::T4, path, &name),
+                    (fastfile::Family::Iw, stock::VERSION_IW4_PC) => {
+                        return read_schema_zone_data(SchemaGame::Iw4, path, &name).or_else(|_| {
+                            let (_, image) = stock::open(&std::fs::read(path)?)?;
+                            Ok((stock::probe_data(&image).unwrap_or_default(), Vec::new()))
+                        });
+                    }
+                    (fastfile::Family::Iw, fastfile::VERSION_T5) => return read_schema_zone_data(SchemaGame::T5, path, &name),
+                    (fastfile::Family::Iw, 1) => return read_schema_zone_data(SchemaGame::Iw5, path, &name),
+                    (fastfile::Family::Iw, crate::zone::iw6::VERSION_IW6) => return crate::zone::iw6_assets::read_iw6_zone_data(path, &name),
+                    (fastfile::Family::Iw, crate::zone::iw7::VERSION_IW7) => return crate::zone::iw7_assets::read_iw7_zone_data(path, &name),
+                    (fastfile::Family::Treyarch, fastfile::VERSION_BO2) => return read_schema_zone_data(SchemaGame::T6, path, &name),
+                    (fastfile::Family::Iw, stock::VERSION_ALPHA2) => {
+                        let (_, image) = stock::open(&std::fs::read(path)?)?;
+                        return Ok((stock::probe_data(&image).unwrap_or_default(), Vec::new()));
+                    }
+                    _ => {}
+                }
             }
             let key = key.as_ref().context("no archive key")?;
-            Ok(zone_data(&Zone::open(path, key)?))
+            Ok((zone_data(&*Zone::open_shared(path, key)?), Vec::new()))
         })();
         match read {
-            Ok(recs) => {
+            Ok((recs, sws)) => {
                 data.zones_read += 1;
                 add(&mut data, &name, recs);
+                for w in sws {
+                    data.schema_weapons.entry(w.name.clone()).or_insert(w);
+                }
             }
             Err(_) => data.zones_failed += 1,
         }
@@ -305,7 +512,36 @@ fn json_string(s: &str) -> String {
 impl GameData {
     /// The weapon tables (full and summary) for each record layout found.
     pub fn weapon_grids(&self) -> Vec<(&'static str, Table, Table)> {
-        weapon_grids(&self.weapons, &self.localize.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        let mut out = weapon_grids(&self.weapons, &self.localize);
+        if !self.schema_weapons.is_empty() {
+            let mut by_game: BTreeMap<&'static str, Vec<&SchemaWeapon>> = BTreeMap::new();
+            for w in self.schema_weapons.values() {
+                by_game.entry(w.game).or_default().push(w);
+            }
+            for (tag, group) in by_game {
+                let mut cols: Vec<&'static str> = Vec::new();
+                for &(col, _, _) in SCHEMA_WEAPON_FIELDS {
+                    if group.iter().any(|w| w.stats.iter().any(|(k, _)| *k == col)) {
+                        cols.push(col);
+                    }
+                }
+                let width = 4 + cols.len();
+                let mut cells: Vec<String> = ["name", "display_key", "display_text", "zone"].iter().map(|s| s.to_string()).collect();
+                cells.extend(cols.iter().map(|c| (*c).to_string()));
+                for w in &group {
+                    let text = self.localize.get(&w.display).map(|(t, _)| t.clone()).unwrap_or_default();
+                    cells.extend([w.name.clone(), w.display.clone(), text, w.zone.clone()]);
+                    for &c in &cols {
+                        let val = w.stats.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
+                        cells.push(val);
+                    }
+                }
+                let full = Table { name: format!("weapons ({tag})"), zone: String::new(), columns: width, rows: 1 + group.len(), cells: cells.clone() };
+                let summary = Table { name: format!("weapons summary ({tag})"), zone: String::new(), columns: width, rows: 1 + group.len(), cells };
+                out.push((tag, full, summary));
+            }
+        }
+        out
     }
 
     /// Writes `stringtables/<name>` (CSV), `rawfiles/<name>`, `localize.csv`, `localize.json` and `index.json` under `out`.
@@ -333,11 +569,58 @@ impl GameData {
         json.push('}');
         std::fs::create_dir_all(out)?;
         let grids = self.weapon_grids();
+        let mut weapons_json = Vec::new();
         for (tag, full, short) in &grids {
             // one layout per game folder in practice; a folder with several gets a suffix
             let suffix = if grids.len() > 1 { format!("_{}", tag.replace('.', "")) } else { String::new() };
             std::fs::write(out.join(format!("weapons{suffix}.csv")), full.to_csv())?;
             std::fs::write(out.join(format!("weapons_summary{suffix}.csv")), short.to_csv())?;
+            if full.rows > 1 && full.columns > 0 {
+                let headers: Vec<&str> = (0..full.columns).map(|c| full.cell(0, c)).collect();
+                for r in 1..full.rows {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("layout".into(), serde_json::Value::String((*tag).to_string()));
+                    for (c, h) in headers.iter().enumerate() {
+                        let v = full.cell(r, c);
+                        if !v.is_empty() {
+                            obj.insert((*h).to_string(), serde_json::Value::String(v.to_string()));
+                        }
+                    }
+                    weapons_json.push(serde_json::Value::Object(obj));
+                }
+            }
+        }
+        if !weapons_json.is_empty() {
+            std::fs::write(out.join("weapons.json"), serde_json::to_vec_pretty(&weapons_json)?)?;
+        }
+        // Camo & AnimPkg structured JSON extracted from string tables matching camo/animpkg schemas
+        let table_to_json = |t: &Table| -> Vec<serde_json::Value> {
+            if t.rows == 0 || t.columns == 0 {
+                return Vec::new();
+            }
+            let mut rows = Vec::new();
+            for r in 0..t.rows {
+                let cells: Vec<serde_json::Value> = (0..t.columns).map(|c| serde_json::Value::String(t.cell(r, c).to_string())).collect();
+                rows.push(serde_json::json!({ "table": t.name, "zone": t.zone, "row": r, "cells": cells }));
+            }
+            rows
+        };
+        let mut camos_json = Vec::new();
+        let mut animpkgs_json = Vec::new();
+        for t in self.tables.values() {
+            let lower = t.name.to_ascii_lowercase();
+            if lower.contains("camo") {
+                camos_json.extend(table_to_json(t));
+            }
+            if lower.contains("animpkg") || lower.contains("anim_pkg") || lower.contains("gesture") {
+                animpkgs_json.extend(table_to_json(t));
+            }
+        }
+        if !camos_json.is_empty() {
+            std::fs::write(out.join("camos.json"), serde_json::to_vec_pretty(&camos_json)?)?;
+        }
+        if !animpkgs_json.is_empty() {
+            std::fs::write(out.join("animpkgs.json"), serde_json::to_vec_pretty(&animpkgs_json)?)?;
         }
         std::fs::write(out.join("localize.csv"), csv)?;
         std::fs::write(out.join("localize.json"), json)?;
@@ -369,5 +652,40 @@ mod tests {
         assert_eq!(safe_path("../../x\\y.csv"), PathBuf::from("x/y.csv"));
         assert_eq!(safe_path("C:\\a\\b"), PathBuf::from("a/b"));
         assert_eq!(safe_path(""), PathBuf::from("unnamed"));
+    }
+
+    #[test]
+    fn real_iw3_and_iw4_zones_collect_tables_rawfiles_and_weapons() {
+        let iw3_common = Path::new(r"d:\Games\cod4_game_files\zone\english\common_mp.ff");
+        if iw3_common.is_file() {
+            let d = collect(iw3_common, None).unwrap();
+            assert_eq!(d.zones_read, 1);
+            assert!(!d.rawfiles.is_empty(), "IW3 rawfiles");
+            assert!(!d.schema_weapons.is_empty(), "IW3 weapons");
+            let grids = d.weapon_grids();
+            assert!(grids.iter().any(|(tag, full, _)| *tag == "iw3" && full.rows > 1));
+        }
+        let iw3_loc = Path::new(r"d:\Games\cod4_game_files\zone\english\localized_common_mp.ff");
+        if iw3_loc.is_file() {
+            let d = collect(iw3_loc, None).unwrap();
+            assert_eq!(d.zones_read, 1);
+            assert!(!d.localize.is_empty(), "IW3 localize");
+        }
+        let iw3_ui = Path::new(r"d:\Games\cod4_game_files\zone\english\patch_mp.ff");
+        if iw3_ui.is_file() {
+            let d = collect(iw3_ui, None).unwrap();
+            assert_eq!(d.zones_read, 1);
+            assert!(!d.tables.is_empty(), "IW3 stringtables in patch_mp.ff (raw={}, loc={})", d.rawfiles.len(), d.localize.len());
+        }
+        let iw4 = Path::new(r"d:\Games\mw2_game_files\zone\english\common_mp.ff");
+        if iw4.is_file() {
+            let d = collect(iw4, None).unwrap();
+            assert_eq!(d.zones_read, 1);
+            assert!(!d.tables.is_empty(), "IW4 stringtables");
+            assert!(!d.rawfiles.is_empty(), "IW4 rawfiles");
+            assert!(!d.weapons.is_empty(), "IW4 1784-byte weapon records");
+            let grids = d.weapon_grids();
+            assert!(grids.iter().any(|(tag, full, _)| *tag == "iw4" && full.rows > 1));
+        }
     }
 }

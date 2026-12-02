@@ -24,8 +24,12 @@ const MAX_DEPTH: usize = 400;
 pub enum Game {
     /// Call of Duty 4.
     Iw3,
+    /// World at War.
+    T4,
     /// Modern Warfare 2 (stock).
     Iw4,
+    /// Black Ops 1.
+    T5,
     /// Modern Warfare 3.
     Iw5,
     /// Black Ops II.
@@ -36,7 +40,9 @@ impl Game {
     pub fn parse(s: &str) -> Option<Game> {
         match s.to_ascii_lowercase().as_str() {
             "iw3" | "cod4" => Some(Game::Iw3),
+            "t4" | "waw" => Some(Game::T4),
             "iw4" | "mw2" => Some(Game::Iw4),
+            "t5" | "bo1" => Some(Game::T5),
             "iw5" | "mw3" => Some(Game::Iw5),
             "t6" | "bo2" => Some(Game::T6),
             _ => None,
@@ -46,7 +52,9 @@ impl Game {
     pub fn name(self) -> &'static str {
         match self {
             Game::Iw3 => "iw3",
+            Game::T4 => "t4",
             Game::Iw4 => "iw4",
+            Game::T5 => "t5",
             Game::Iw5 => "iw5",
             Game::T6 => "t6",
         }
@@ -80,7 +88,9 @@ impl ZoneImage {
                 return Ok(ZoneImage { name: z.name.clone(), block_sizes: z.block_sizes.to_vec(), image: z.image });
             }
             Game::Iw3 => open_iw(raw, 5, 12)?,
+            Game::T4 => open_iw(raw, 387, 12)?,
             Game::Iw4 => open_iw(raw, 276, 0x15)?,
+            Game::T5 => open_iw(raw, 473, 12)?,
             Game::Iw5 => open_iw(raw, 1, 0x15)?,
         };
         if image.len() < 8 + 4 * n {
@@ -88,6 +98,62 @@ impl ZoneImage {
         }
         let block_sizes = (0..n).map(|i| u32::from_le_bytes(image[8 + 4 * i..12 + 4 * i].try_into().unwrap())).collect();
         Ok(ZoneImage { name: name.to_string(), image, block_sizes })
+    }
+
+    /// Opens a fastfile from disk and shares its inflated image across callers via the LRU zone cache.
+    pub fn open_shared(game: Game, path: &std::path::Path) -> Result<std::sync::Arc<ZoneImage>> {
+        super::open_schema_shared(game, path)
+    }
+}
+
+/// Streams the data blocks of a signed Infinity Ward fastfile (`0x2000`-byte chunks after block 0,
+/// skipping 1 SHA-256 hash-table block every 257 chunks) directly into `ZlibDecoder` without copying
+/// the compressed payload into an intermediate `Vec<u8>`.
+struct SignedIwReader<'a> {
+    body: &'a [u8],
+    chunk_idx: usize,
+    in_section: usize,
+    off_in_chunk: usize,
+}
+
+impl<'a> SignedIwReader<'a> {
+    fn new(body: &'a [u8]) -> Self {
+        Self { body, chunk_idx: 1, in_section: 0, off_in_chunk: 0 }
+    }
+}
+
+impl std::io::Read for SignedIwReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        const CHUNK: usize = 0x2000;
+        loop {
+            let start = self.chunk_idx.saturating_mul(CHUNK);
+            if start >= self.body.len() {
+                return Ok(0);
+            }
+            if self.in_section == 0 {
+                // Hash-table chunk: skip it; the next 256 chunks carry deflate data.
+                self.chunk_idx += 1;
+                self.in_section = 1;
+                self.off_in_chunk = 0;
+                continue;
+            }
+            let end = (start + CHUNK).min(self.body.len());
+            let chunk = &self.body[start..end];
+            if self.off_in_chunk >= chunk.len() {
+                self.chunk_idx += 1;
+                self.off_in_chunk = 0;
+                self.in_section += 1;
+                if self.in_section == 257 {
+                    self.in_section = 0;
+                }
+                continue;
+            }
+            let avail = &chunk[self.off_in_chunk..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.off_in_chunk += n;
+            return Ok(n);
+        }
     }
 }
 
@@ -108,29 +174,19 @@ fn open_iw(raw: &[u8], version: u32, header: usize) -> Result<Vec<u8>> {
         anyhow::bail!("fastfile version {v} (expected {version})");
     }
     let body = &raw[header..];
-    let compressed: Vec<u8> = if signed {
+    let mut image = Vec::with_capacity(body.len().saturating_mul(3));
+    if signed {
         if &body[..8] != b"IWffs100" {
             anyhow::bail!("signed fastfile without its authentication block");
         }
-        let mut out = Vec::with_capacity(body.len());
-        let mut index = 0usize;
-        for chunk in body.chunks(0x2000).skip(1) {
-            if index == 0 {
-                index = 1;
-            } else {
-                out.extend_from_slice(chunk);
-                index += 1;
-                if index == 257 {
-                    index = 0;
-                }
-            }
-        }
-        out
+        flate2::read::ZlibDecoder::new(SignedIwReader::new(body))
+            .read_to_end(&mut image)
+            .context("inflating the zone")?;
     } else {
-        body.to_vec()
-    };
-    let mut image = Vec::with_capacity(compressed.len() * 4);
-    flate2::read::ZlibDecoder::new(&compressed[..]).read_to_end(&mut image).context("inflating the zone")?;
+        flate2::read::ZlibDecoder::new(body)
+            .read_to_end(&mut image)
+            .context("inflating the zone")?;
+    }
     Ok(image)
 }
 
@@ -274,13 +330,7 @@ fn opt_expr(v: &Value) -> Result<Option<Expr>> {
 }
 
 impl Schema {
-    fn load(game: Game) -> Result<Schema> {
-        let text = match game {
-            Game::T6 => include_str!("schema/t6.json"),
-            Game::Iw3 => include_str!("schema/iw3.json"),
-            Game::Iw4 => include_str!("schema/iw4.json"),
-            Game::Iw5 => include_str!("schema/iw5.json"),
-        };
+    fn load_text(text: &str, has_depends: bool) -> Result<Schema> {
         let root: Value = serde_json::from_str(text)?;
         let mut structs = Vec::new();
         for s in root["structs"].as_array().unwrap() {
@@ -344,24 +394,74 @@ impl Schema {
             insert: root["insert"].as_u64().unwrap() as usize,
             default_normal: first_default(3),
             default_temp: first_default(0),
-            has_depends: game == Game::T6,
+            has_depends,
             ptr: root["ptr"].as_u64().unwrap_or(4) as usize,
         })
+    }
+
+    fn load(game: Game) -> Result<Schema> {
+        let text = match game {
+            Game::T6 => include_str!("schema/t6.json"),
+            Game::Iw3 => include_str!("schema/iw3.json"),
+            Game::T4 => include_str!("schema/t4.json"),
+            Game::Iw4 => include_str!("schema/iw4.json"),
+            Game::T5 => include_str!("schema/t5.json"),
+            Game::Iw5 => include_str!("schema/iw5.json"),
+        };
+        Self::load_text(text, game == Game::T6)
     }
 
     pub fn get(game: Game) -> &'static Schema {
         static T6: OnceLock<Schema> = OnceLock::new();
         static IW3: OnceLock<Schema> = OnceLock::new();
+        static T4: OnceLock<Schema> = OnceLock::new();
         static IW4: OnceLock<Schema> = OnceLock::new();
+        static T5: OnceLock<Schema> = OnceLock::new();
         static IW5: OnceLock<Schema> = OnceLock::new();
         let cell = match game {
             Game::T6 => &T6,
             Game::Iw3 => &IW3,
+            Game::T4 => &T4,
             Game::Iw4 => &IW4,
+            Game::T5 => &T5,
             Game::Iw5 => &IW5,
         };
         cell.get_or_init(|| Schema::load(game).expect("zone schema"))
     }
+
+    /// 32-bit (x86) Modern Warfare 3 schema (Steam retail `iw5mp.exe` / `iw5sp.exe`).
+    pub fn get_iw5_x86() -> &'static Schema {
+        static IW5_X86: OnceLock<Schema> = OnceLock::new();
+        IW5_X86.get_or_init(|| Schema::load_text(include_str!("schema/iw5_x86.json"), false).expect("iw5_x86 schema"))
+    }
+
+    /// Picks the right schema for `zone` (auto-detects 32-bit retail vs 64-bit MW3 from the `XAssetList` pointers at `+0x2c`).
+    pub fn for_zone(game: Game, zone: &ZoneImage) -> &'static Schema {
+        if game == Game::Iw5 && is_iw5_x86(&zone.image) {
+            return Self::get_iw5_x86();
+        }
+        Self::get(game)
+    }
+}
+
+/// True when an inflated MW3 (`IW5`) zone image uses 32-bit `XAssetList` pointers at `+0x2c`
+/// (`[string_count: u32, strings_ptr: u32, asset_count: u32, assets_ptr: u32]`) rather than
+/// 64-bit pointers (`[string_count: u32, pad: u32, strings_ptr: u64, asset_count: u32, pad: u32, assets_ptr: u64]`).
+fn is_iw5_x86(img: &[u8]) -> bool {
+    if img.len() < 0x4c {
+        return false;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(img[o..o + 8].try_into().unwrap());
+    let s64 = u64_at(0x34);
+    let a64 = u64_at(0x44);
+    let looks_x64 = (s64 == 0 || s64 == u64::MAX) && (a64 == 0 || a64 == u64::MAX) && (s64 == u64::MAX || a64 == u64::MAX);
+    if looks_x64 {
+        return false;
+    }
+    let s32 = u32_at(0x30);
+    let a32 = u32_at(0x38);
+    (s32 == 0 || s32 == u32::MAX) && (a32 == 0 || a32 == u32::MAX)
 }
 
 // ---------------------------------------------------------------------------------------------------------------- results
@@ -520,7 +620,7 @@ struct Walker<'a> {
     following: u64,
     mem: Vec<Vec<u8>>,
     off: Vec<usize>,
-    game: Game,
+    _game: Game,
     stack: Vec<usize>,
     temp_stack: Vec<usize>,
     temp_peak: usize,
@@ -574,6 +674,10 @@ impl View<'_, '_> {
     pub fn ptr(&self, addr: u32) -> Option<u32> {
         self.0.rdp(addr).ok().map(|v| v as u32)
     }
+    /// Pointer size in bytes (4 for x86 games, 8 for 64-bit MW3).
+    pub fn ptr_size(&self) -> u32 {
+        self.0.psz as u32
+    }
     /// `n` bytes at `addr` (`None` when they are outside the loaded memory or in a runtime block).
     pub fn bytes(&self, addr: u32, n: usize) -> Option<&[u8]> {
         let (b, o) = self.0.decode(addr, n).ok()?;
@@ -623,7 +727,7 @@ fn is_array_eval(e: &Expr) -> bool {
 
 impl<'a> Walker<'a> {
     fn new(game: Game, zone: &'a ZoneImage) -> Walker<'a> {
-        let s = Schema::get(game);
+        let s = Schema::for_zone(game, zone);
         let n = s.blocks.len();
         let mut sizes = vec![0usize; n];
         let mut mem = Vec::new();
@@ -633,7 +737,7 @@ impl<'a> Walker<'a> {
         }
         Walker {
             s,
-            game,
+            _game: game,
             shift: s.shift,
             psz: s.ptr,
             sshift: s.shift,
@@ -1953,7 +2057,7 @@ pub fn walk_recorded(game: Game, zone: &ZoneImage) -> (WalkReport, Layout) {
 }
 
 fn walk_impl<'a>(game: Game, zone: &'a ZoneImage, hook: Option<&'a mut AssetHook<'a>>, record: bool) -> (WalkReport, Option<Layout>) {
-    let schema = Schema::get(game);
+    let schema = Schema::for_zone(game, zone);
     let mut report = WalkReport {
         zone: zone.name.clone(),
         assets_total: 0,
@@ -2036,10 +2140,10 @@ pub fn command(game: Option<Game>, args: &[String]) -> Result<()> {
         Some(g) => g,
         None => {
             if args.is_empty() {
-                anyhow::bail!("usage: atlas --zonewalk iw3|iw4|iw5|t6 FILE|FOLDER [-v] [--dump DIR]");
+                anyhow::bail!("usage: atlas --zonewalk iw3|t4|iw4|t5|iw5|t6 FILE|FOLDER [-v] [--dump DIR]");
             }
             let g = args.remove(0);
-            Game::parse(&g).with_context(|| format!("unknown game {g:?} (iw3, iw4, iw5 or t6)"))?
+            Game::parse(&g).with_context(|| format!("unknown game {g:?} (iw3, t4, iw4, t5, iw5 or t6)"))?
         }
     };
     let args = &args[..];
@@ -2171,6 +2275,88 @@ mod tests {
         // every asset type in the zones maps to a structure
         for t in [1u32, 4, 5, 6, 7, 8, 9, 11, 12, 17, 23, 24, 25, 41, 42, 45] {
             assert!(Schema::get(Game::T6).assets.contains_key(&t), "asset type {t}");
+        }
+        // T4 (World at War) and T5 (Black Ops 1) schema sanity checks
+        assert_eq!(Schema::get(Game::T4).blocks.len(), 7);
+        assert_eq!(struct_layout(Game::T4, "XModel").map(|l| l.0), Some(228));
+        assert_eq!(struct_layout(Game::T4, "XAnimParts").map(|l| l.0), Some(88));
+        assert_eq!(struct_layout(Game::T4, "GfxWorld").map(|l| l.0), Some(800));
+        assert_eq!(struct_layout(Game::T4, "WeaponDef").map(|l| l.0), Some(2476));
+        for t in [4u32, 5, 6, 8, 9, 10, 17, 23, 24, 26, 32, 33] {
+            assert!(Schema::get(Game::T4).assets.contains_key(&t), "T4 asset type {t}");
+        }
+        assert_eq!(Schema::get(Game::T5).blocks.len(), 7);
+        assert_eq!(struct_layout(Game::T5, "XModel").map(|l| l.0), Some(252));
+        assert_eq!(struct_layout(Game::T5, "XAnimParts").map(|l| l.0), Some(104));
+        assert_eq!(struct_layout(Game::T5, "GfxWorld").map(|l| l.0), Some(1084));
+        assert_eq!(struct_layout(Game::T5, "WeaponVariantDef").map(|l| l.0), Some(228));
+        assert_eq!(struct_layout(Game::T5, "WeaponDef").map(|l| l.0), Some(2056));
+        for t in [4u32, 5, 6, 8, 9, 10, 17, 23, 24, 28, 36, 37] {
+            assert!(Schema::get(Game::T5).assets.contains_key(&t), "T5 asset type {t}");
+        }
+    }
+
+    #[test]
+    fn walks_synthetic_t4_and_t5_zones_with_localize_and_rawfile() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        for (game, version, loc_ty, raw_ty) in [(Game::T4, 387u32, 23u32, 32u32), (Game::T5, 473u32, 23u32, 36u32)] {
+            // Build an XFile (size, externalSize, 7 block sizes) + XAssetList (stringCount=0, strings=0, assetCount=2, assets=-1)
+            // + 2 XAssets (LocalizeEntry + RawFile) + their payloads.
+            let mut body = Vec::new();
+            // XAssetList: 16 bytes
+            body.extend_from_slice(&0u32.to_le_bytes()); // stringCount
+            body.extend_from_slice(&0u32.to_le_bytes()); // strings
+            body.extend_from_slice(&2u32.to_le_bytes()); // assetCount
+            body.extend_from_slice(&u32::MAX.to_le_bytes()); // assets (-1)
+            // 2 XAsset entries (type, ptr=-1)
+            body.extend_from_slice(&loc_ty.to_le_bytes());
+            body.extend_from_slice(&u32::MAX.to_le_bytes());
+            body.extend_from_slice(&raw_ty.to_le_bytes());
+            body.extend_from_slice(&u32::MAX.to_le_bytes());
+            // Asset 0: LocalizeEntry { value: -1, name: -1 } + value\0 + name\0
+            body.extend_from_slice(&u32::MAX.to_le_bytes());
+            body.extend_from_slice(&u32::MAX.to_le_bytes());
+            body.extend_from_slice(b"Hello World\0");
+            body.extend_from_slice(b"MENU_HELLO\0");
+            // Asset 1: RawFile { name: -1, len: 5, buffer: -1 } + name\0 + 6 bytes ("hello\0")
+            body.extend_from_slice(&u32::MAX.to_le_bytes());
+            body.extend_from_slice(&5u32.to_le_bytes());
+            body.extend_from_slice(&u32::MAX.to_le_bytes());
+            body.extend_from_slice(b"test.cfg\0");
+            body.extend_from_slice(b"hello\0");
+
+            let mut img = Vec::new();
+            img.extend_from_slice(&(body.len() as u32).to_le_bytes()); // size
+            img.extend_from_slice(&0u32.to_le_bytes()); // externalSize
+            for i in 0..7 {
+                // Only block 4 (XFILE_BLOCK_VIRTUAL) holds allocations here; temp holds the XAssetList/array.
+                let sz: u32 = match i {
+                    0 => 64,
+                    4 => 256,
+                    _ => 0,
+                };
+                img.extend_from_slice(&sz.to_le_bytes());
+            }
+            img.extend_from_slice(&body);
+
+            let mut raw = b"IWffu100".to_vec();
+            raw.extend_from_slice(&version.to_le_bytes());
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&img).unwrap();
+            raw.extend_from_slice(&enc.finish().unwrap());
+
+            let zi = ZoneImage::open(game, "synthetic_test", &raw).unwrap();
+            let rep = walk(game, &zi);
+            assert!(rep.failure.is_none(), "{game:?} walk failed: {:?}", rep.failure);
+            assert_eq!(rep.assets_walked, 2);
+            assert_eq!(rep.consumed, zi.image.len());
+            assert_eq!(rep.data.localize, vec![("MENU_HELLO".to_string(), "Hello World".to_string())]);
+            assert_eq!(rep.data.rawfiles.len(), 1);
+            assert_eq!(rep.data.rawfiles[0].0, "test.cfg");
+            assert_eq!(rep.data.rawfiles[0].1, b"hello");
         }
     }
 }

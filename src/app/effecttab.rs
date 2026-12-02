@@ -134,9 +134,9 @@ impl App {
         if self.effects.for_root.as_ref() == Some(&root) {
             return;
         }
-        let mut zones: Vec<(String, PathBuf)> = zexport::zone_files(&root)
+        let mut zones: Vec<(String, PathBuf)> = zexport::survey_files(&root)
             .into_iter()
-            .filter(|p| fastfile::peek(p).is_ok_and(|k| matches!(k.version, fastfile::VERSION_C1 | fastfile::VERSION_QA | fastfile::VERSION_319)))
+            .filter(|p| fastfile::peek(p).is_ok_and(|k| crate::fx::def::can_read_zone(&k)))
             .map(|p| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p))
             .collect();
         zones.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
@@ -153,19 +153,26 @@ impl App {
         self.effects.zone = Some(zone);
         self.effects.message = Some(format!("Reading the effects of {name} …"));
         log::log(format!("effects: reading {name}"));
-        let common: Option<PathBuf> = self.effects.zones.iter().find(|z| z.0.eq_ignore_ascii_case("common_mp.ff")).map(|z| z.1.clone()).filter(|p| *p != path);
+        let common: Option<PathBuf> = self
+            .effects
+            .zones
+            .iter()
+            .find(|z| z.0.eq_ignore_ascii_case("common_mp.ff"))
+            .or_else(|| self.effects.zones.iter().find(|z| z.0.eq_ignore_ascii_case("common.ff")))
+            .map(|z| z.1.clone())
+            .filter(|p| *p != path);
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let r = (|| -> anyhow::Result<(Library, String)> {
-                let key = zexport::find_key(&root)?;
+                let key = zexport::find_key(&root).ok();
                 let mut lib = Library::default();
-                let n = lib.read_zone(&path, &key)?;
+                let n = lib.read_zone_any(&path, key.as_ref())?;
                 let mut note = format!("{n} effects in {name}");
                 if let Some(c) = common {
-                    match lib.read_zone(&c, &key) {
-                        Ok(m) => note += &format!(", {m} more from common_mp for the effects they start"),
-                        Err(e) => log::log(format!("effects: common_mp: {e:#}")),
+                    match lib.read_zone_any(&c, key.as_ref()) {
+                        Ok(m) => note += &format!(", {m} more from common for the effects they start"),
+                        Err(e) => log::log(format!("effects: common: {e:#}")),
                     }
                 }
                 Ok((lib, note))
@@ -315,8 +322,8 @@ impl App {
             egui::CentralPanel::default().show(ui, |ui| ui.label("Open a Call of Duty Online game folder to browse its effects."));
             return;
         }
-        egui::Panel::left("fx_list").resizable(true).default_size(340.0).show(ui, |ui| self.effect_list(ui));
-        egui::Panel::bottom("fx_elems").resizable(true).default_size(180.0).show(ui, |ui| self.effect_elements(ui));
+        egui::Panel::left("fx_list").resizable(true).default_size(340.0).show(ui, |ui| super::fixed_panel_ui(ui, |ui| self.effect_list(ui)));
+        egui::Panel::bottom("fx_elems").resizable(true).default_size(180.0).show(ui, |ui| super::fixed_panel_ui(ui, |ui| self.effect_elements(ui)));
         egui::CentralPanel::default().show(ui, |ui| self.effect_view(ui));
     }
 
@@ -348,6 +355,7 @@ impl App {
         ui.weak(format!("{} of {} effects", shown.len(), fx.names.len()));
         let row = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show_rows(ui, row, shown.len(), |ui, range| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for name in &shown[range] {
                 let on = fx.selected.as_deref() == Some(name.as_str());
                 if ui.selectable_label(on, name.as_str()).clicked() {
@@ -370,7 +378,7 @@ impl App {
             return;
         };
         let Some(e) = lib.get(name) else { return };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong(&e.name);
             ui.weak(format!("{} looping, {} one-shot, {} emission elements", e.looping, e.one_shot, e.emission));
             if let Some(p) = &fx.player {

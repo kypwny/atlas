@@ -79,7 +79,7 @@ impl App {
         self.data.rx = None;
         match result {
             Ok(d) => {
-                log::log(format!("data: {} zones read, {} tables, {} strings, {} raw files, {} weapons", d.zones_read, d.tables.len(), d.localize.len(), d.rawfiles.len(), d.weapons.len()));
+                log::log(format!("data: {} zones read, {} tables, {} strings, {} raw files, {} weapons", d.zones_read, d.tables.len(), d.localize.len(), d.rawfiles.len(), d.weapons.len() + d.schema_weapons.len()));
                 self.data.weapons = d.weapon_grids();
                 self.data.data = Some(Arc::new(d));
             }
@@ -118,7 +118,8 @@ impl App {
             }
             ui.separator();
             if ui.add_enabled(self.data.data.is_some() && !busy, egui::Button::new("Export all…").small()).on_hover_text("Writes string tables as CSV, localised text as CSV and JSON, raw files and the weapon tables to a folder").clicked() {
-                if let (Some(out), Some(d)) = (rfd::FileDialog::new().set_title("Export the data tables to").pick_folder(), self.data.data.clone()) {
+                if let (Some(base), Some(d)) = (rfd::FileDialog::new().set_title("Export the data tables to (a \"data\" folder is created inside)").pick_folder(), self.data.data.clone()) {
+                    let out = crate::export::named_dir(&base, "data");
                     let r = d.write(&out);
                     let m = match r {
                         Ok(()) => format!("written to {}", out.display()),

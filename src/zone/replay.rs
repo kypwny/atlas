@@ -290,6 +290,49 @@ pub enum DataRec {
     RawFile { name: Option<String>, compressed: bool, length: usize, bytes: Vec<u8> },
 }
 
+/// Resolved asset references of a weapon definition recorded during replay.
+#[derive(Clone, Debug, Default)]
+pub struct WeaponRec {
+    pub name: String,
+    pub display_name: String,
+    pub viewmodels: Vec<String>,
+    pub worldmodels: Vec<String>,
+    pub hand_model: Option<String>,
+    pub extra_models: Vec<(String, String)>,
+    pub anims: Vec<(usize, String)>,
+    pub sound_aliases: Vec<(String, String)>,
+    pub effects: Vec<(String, String)>,
+    pub materials: Vec<(String, String)>,
+}
+
+/// A sound alias entry recorded during replay.
+#[derive(Clone, Debug, Default)]
+pub struct SoundAliasRec {
+    pub alias_name: String,
+    pub sound_file: String,
+    pub is_streamed: bool,
+    pub vol_min: f32,
+    pub vol_max: f32,
+    pub pitch_min: f32,
+    pub pitch_max: f32,
+    pub dist_min: f32,
+    pub dist_max: f32,
+    pub looping: bool,
+    pub secondary_alias: Option<String>,
+}
+
+/// A loaded sound blob (`LoadedSound`) recorded during replay.
+#[derive(Clone, Debug, Default)]
+pub struct LoadedSoundRec {
+    pub name: String,
+    pub format: u16,
+    pub channels: u16,
+    pub rate: u32,
+    pub bits: u16,
+    pub block_align: u16,
+    pub data: Vec<u8>,
+}
+
 #[derive(Default)]
 pub struct Recorder {
     /// The map's geometry, when the zone has a world.
@@ -336,6 +379,16 @@ pub struct Recorder {
     pub anims: Vec<AnimRec>,
     /// Effects, in zone order (inline ones included).
     pub effects: Vec<FxRec>,
+    /// Image offset of an effect's header -> its name.
+    pub effect_names: HashMap<usize, Option<String>>,
+    /// Image offset of a loaded sound's header -> its name.
+    pub loaded_sound_names: HashMap<usize, Option<String>>,
+    /// Loaded sounds recorded from the zone.
+    pub loaded_sounds: Vec<LoadedSoundRec>,
+    /// Sound aliases recorded from the zone.
+    pub sound_aliases: Vec<SoundAliasRec>,
+    /// Resolved weapon dependency records.
+    pub weapons: Vec<WeaponRec>,
     /// (alias type, block-3 address) -> start of the inline asset in the zone image.
     pub aliases: HashMap<(u32, u32), usize>,
     g_image_start: i64,
@@ -1477,6 +1530,7 @@ impl<'a> Replay<'a> {
             }
         }
         if self.apply {
+            self.rec.effect_names.insert(h, fx.name.clone());
             self.rec.effects.push(fx);
         }
         self.pop()
@@ -1488,17 +1542,38 @@ impl<'a> Replay<'a> {
         let (size, data) = if self.stock { (44usize, 40usize) } else { (48, 44) };
         self.reserve(0, size, 4, true)?;
         self.push(3)?;
+        let name_at = self.pos;
         if self.ptr(h) == INLINE {
             self.string()?;
         }
+        let name = if self.apply { self.str_of(self.rd32(h), name_at) } else { None };
+        if self.apply {
+            self.rec.loaded_sound_names.insert(h, name.clone());
+        }
         self.push(0)?;
         let r = self.rd32(h + data);
+        let mut sound_data = Vec::new();
         if r >= INSERT {
             if r == INSERT {
                 self.reserve(3, 4, 4, false)?;
             }
             let n = self.rd32(h + 12);
-            self.bytes(n, 1, 1)?;
+            let d_at = self.bytes(n, 1, 1)?;
+            if self.apply && n > 0 {
+                sound_data = self.src[d_at..d_at + n as usize].to_vec();
+            }
+        }
+        if self.apply {
+            if let Some(name) = name.filter(|s| !s.is_empty()) {
+                if !sound_data.is_empty() {
+                    let format = self.rd32(h + 4) as u16;
+                    let rate = self.rd32(h + 8);
+                    let channels = self.rd32(h + 16) as u16;
+                    let bits = self.rd32(h + 20) as u16;
+                    let block_align = self.rd32(h + 24) as u16;
+                    self.rec.loaded_sounds.push(LoadedSoundRec { name, format, channels, rate, bits, block_align, data: sound_data });
+                }
+            }
         }
         self.pop()?;
         self.pop()
@@ -1518,9 +1593,11 @@ impl<'a> Replay<'a> {
         let h = self.pos;
         self.reserve(0, 12, 4, true)?;
         self.push(3)?;
+        let list_name_at = self.pos;
         if self.ptr(h) == INLINE {
             self.string()?;
         }
+        let list_name = if self.apply { self.str_of(self.rd32(h), list_name_at) } else { None };
         let count = self.rd32(h + 8);
         if count > i32::MAX as u32 {
             return Err(self.fail("sound alias count"));
@@ -1532,22 +1609,53 @@ impl<'a> Replay<'a> {
             let aliases = self.bytes(count, stride, 4)?;
             for i in 0..count as usize {
                 let a = aliases + i * stride;
-                for j in (0..=16).step_by(4) {
+                let mut strs: [Option<String>; 5] = Default::default();
+                for (si, j) in (0..=16).step_by(4).enumerate() {
+                    let s_at = self.pos;
                     if self.ptr(a + j) == INLINE {
                         self.string()?;
                     }
+                    if self.apply {
+                        strs[si] = self.str_of(self.rd32(a + j), s_at);
+                    }
                 }
+                let mut sound_file = String::new();
+                let mut is_streamed = false;
                 if self.ptr(a + 20) == INLINE {
                     let record = self.block_three_reference();
                     let file = self.bytes(1, 12, 4)?;
                     if self.src[file] == 1 {
                         let r = self.rd32(file + 4);
+                        let ls_start = self.pos;
                         self.field_asset_reference(r, record + 4, Kind::LoadedSound)?;
+                        if self.apply {
+                            let resolved = if r >= INSERT {
+                                self.rec.loaded_sound_names.get(&ls_start).and_then(|o| o.clone())
+                            } else if r != 0 {
+                                self.rec.aliases.get(&(13, r)).and_then(|s| self.rec.loaded_sound_names.get(s)).and_then(|o| o.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(n) = resolved {
+                                sound_file = n;
+                            }
+                        }
                     } else {
-                        for j in [4usize, 8] {
+                        is_streamed = true;
+                        let (mut dir, mut fname) = (String::new(), String::new());
+                        for (idx, j) in [4usize, 8].into_iter().enumerate() {
+                            let s_at = self.pos;
                             if self.ptr(file + j) == INLINE {
                                 self.string()?;
                             }
+                            if self.apply {
+                                if let Some(val) = self.str_of(self.rd32(file + j), s_at) {
+                                    if idx == 0 { dir = val; } else { fname = val; }
+                                }
+                            }
+                        }
+                        if self.apply {
+                            sound_file = if dir.is_empty() { fname } else { format!("{}/{}", dir.trim_end_matches(['/', '\\']), fname) };
                         }
                     }
                 }
@@ -1557,6 +1665,26 @@ impl<'a> Replay<'a> {
                     let speakers = self.bytes(1, 408, 4)?;
                     if self.ptr(speakers + 4) == INLINE {
                         self.string()?;
+                    }
+                }
+                if self.apply {
+                    if let Some(alias_name) = strs[0].clone().or_else(|| list_name.clone()).filter(|s| !s.is_empty()) {
+                        let f32_at = |o: usize| f32::from_bits(self.rd32(a + o));
+                        let (vol_o, flags_o) = if self.stock { (28, 56) } else { (32, 60) };
+                        let flags = self.rd32(a + flags_o);
+                        self.rec.sound_aliases.push(SoundAliasRec {
+                            alias_name,
+                            sound_file,
+                            is_streamed,
+                            vol_min: f32_at(vol_o),
+                            vol_max: f32_at(vol_o + 4),
+                            pitch_min: f32_at(vol_o + 8),
+                            pitch_max: f32_at(vol_o + 12),
+                            dist_min: f32_at(vol_o + 16),
+                            dist_max: f32_at(vol_o + 20),
+                            looping: flags & 1 != 0,
+                            secondary_alias: strs[2].clone().filter(|s| !s.is_empty()),
+                        });
                     }
                 }
             }
@@ -1579,12 +1707,38 @@ impl<'a> Replay<'a> {
     }
 
     fn sound_name(&mut self, reference: u32) -> Res {
+        self.sound_name_str(reference).map(|_| ())
+    }
+
+    fn sound_name_str(&mut self, reference: u32) -> std::result::Result<Option<String>, Fail> {
         self.note_pointer(reference);
         if reference != INLINE {
-            return Ok(());
+            return Ok(None);
         }
         let name = self.bytes(1, 4, 4)?;
-        if self.ptr(name) != INLINE { Ok(()) } else { self.string() }
+        let ptr = self.ptr(name);
+        let at = self.pos;
+        if ptr == INLINE {
+            self.string()?;
+        }
+        Ok(if self.apply { self.str_of(ptr, at) } else { None })
+    }
+
+    fn resolved_name(&self, reference: u32, inline_start: usize, kind: Kind) -> Option<String> {
+        if !self.apply || reference == 0 {
+            return None;
+        }
+        let start = if reference >= INSERT {
+            inline_start
+        } else {
+            *self.rec.aliases.get(&(kind.alias_type()?, reference))?
+        };
+        match kind {
+            Kind::Model => self.rec.model_names.get(&start).and_then(|o| o.clone()),
+            Kind::Material => self.rec.material_by_start.get(&start).and_then(|&i| self.rec.materials[i].name.clone()),
+            Kind::Effect => self.rec.effect_names.get(&start).and_then(|o| o.clone()),
+            _ => None,
+        }
     }
 
     fn weapon(&mut self) -> Res {
@@ -1666,6 +1820,7 @@ impl<'a> Replay<'a> {
         self.reserve(0, 0xe28, 4, true)?;
         self.push(3)?;
         let (mut record_name, mut display) = (None, None);
+        let mut wrec = WeaponRec::default();
         for &(base, n, kind) in FIELDS {
             for j in 0..n {
                 let offset = base + 4 * j;
@@ -1676,25 +1831,68 @@ impl<'a> Replay<'a> {
                         if r == INLINE {
                             self.string()?;
                         }
-                        if self.apply && offset == 0 {
-                            record_name = self.str_of(r, at);
-                        }
-                        if self.apply && offset == 4 {
-                            display = self.str_of(r, at);
+                        if self.apply {
+                            let s = self.str_of(r, at);
+                            if offset == 0 {
+                                record_name = s.clone();
+                                if let Some(n) = s {
+                                    wrec.name = n;
+                                }
+                            } else if offset == 4 {
+                                display = s.clone();
+                                if let Some(d) = s {
+                                    wrec.display_name = d;
+                                }
+                            } else if matches!(base, 0x078 | 0x158 | 0x238) {
+                                if let Some(an) = s.filter(|x| !x.is_empty()) {
+                                    wrec.anims.push((j, an));
+                                }
+                            }
                         }
                     }
-                    Model => self.asset_reference(r, Kind::Model)?,
-                    Effect => self.asset_reference(r, Kind::Effect)?,
-                    Material => self.asset_reference(r, Kind::Material)?,
+                    Model => {
+                        let start = self.pos;
+                        self.asset_reference(r, Kind::Model)?;
+                        if let Some(mn) = self.resolved_name(r, start, Kind::Model).filter(|s| !s.is_empty()) {
+                            let clean = mn.trim_start_matches(',').to_string();
+                            if base == 0x010 && j == 0 && !wrec.viewmodels.contains(&clean) {
+                                wrec.viewmodels.push(clean);
+                            } else if base == 0x010 && j == 1 {
+                                wrec.hand_model = Some(clean);
+                            } else if !wrec.worldmodels.contains(&clean) {
+                                wrec.worldmodels.push(clean);
+                            }
+                        }
+                    }
+                    Effect => {
+                        let start = self.pos;
+                        self.asset_reference(r, Kind::Effect)?;
+                        if let Some(fx) = self.resolved_name(r, start, Kind::Effect).filter(|s| !s.is_empty()) {
+                            wrec.effects.push((format!("fx_{offset:#x}"), fx));
+                        }
+                    }
+                    Material => {
+                        let start = self.pos;
+                        self.asset_reference(r, Kind::Material)?;
+                        if let Some(mn) = self.resolved_name(r, start, Kind::Material).filter(|s| !s.is_empty()) {
+                            wrec.materials.push((format!("mat_{offset:#x}"), mn));
+                        }
+                    }
                     Physics => self.asset_reference(r, Kind::PhysMap)?,
                     Preset => self.asset_reference(r, Kind::Preset)?,
                     Tracer => self.asset_reference(r, Kind::Tracer)?,
-                    Sound => self.sound_name(r)?,
+                    Sound => {
+                        if let Some(sn) = self.sound_name_str(r)?.filter(|s| !s.is_empty()) {
+                            wrec.sound_aliases.push((format!("snd_{offset:#x}"), sn));
+                        }
+                    }
                     SoundArray => {
                         if r == INLINE {
                             let names = self.bytes(31, 4, 4)?;
                             for k in 0..31 {
-                                self.sound_name(self.rd32(names + 4 * k))?;
+                                if let Some(sn) = self.sound_name_str(self.rd32(names + 4 * k))?.filter(|s| !s.is_empty()) {
+                                    wrec.sound_aliases.push((format!("snd_{offset:#x}_{k}"), sn));
+                                }
                             }
                         }
                     }
@@ -1709,6 +1907,9 @@ impl<'a> Replay<'a> {
             }
         }
         if self.apply {
+            if !wrec.name.is_empty() {
+                self.rec.weapons.push(wrec);
+            }
             let record = self.src[h..h + 0xe28].to_vec();
             self.rec.data.push(DataRec::Weapon { name: record_name, display, record });
         }
@@ -1799,29 +2000,78 @@ impl<'a> Replay<'a> {
         let h = self.pos;
         self.reserve(0, SIZE, 4, true)?;
         self.push(3)?;
+        let mut wrec = WeaponRec::default();
         for &(base, n, kind) in FIELDS {
             for j in 0..n {
                 let offset = base + 4 * j;
                 let r = self.ptr(h + offset);
                 match kind {
                     Str => {
+                        let at = self.pos;
                         if r == INLINE {
                             self.string()?;
                         }
+                        if self.apply {
+                            let s = self.str_of(r, at);
+                            if offset == 0 {
+                                if let Some(n) = s {
+                                    wrec.name = n;
+                                }
+                            } else if offset == 4 {
+                                if let Some(d) = s {
+                                    wrec.display_name = d;
+                                }
+                            } else if matches!(base, 124 | 372 | 620) {
+                                if let Some(an) = s.filter(|x| !x.is_empty()) {
+                                    wrec.anims.push((j, an));
+                                }
+                            }
+                        }
                     }
-                    Model => self.asset_reference(r, Kind::Model)?,
-                    Effect => self.asset_reference(r, Kind::Effect)?,
-                    Material => self.asset_reference(r, Kind::Material)?,
+                    Model => {
+                        let start = self.pos;
+                        self.asset_reference(r, Kind::Model)?;
+                        if let Some(mn) = self.resolved_name(r, start, Kind::Model).filter(|s| !s.is_empty()) {
+                            let clean = mn.trim_start_matches(',').to_string();
+                            if base == 16 && j == 0 && !wrec.viewmodels.contains(&clean) {
+                                wrec.viewmodels.push(clean);
+                            } else if base == 16 && j == 1 {
+                                wrec.hand_model = Some(clean);
+                            } else if !wrec.worldmodels.contains(&clean) {
+                                wrec.worldmodels.push(clean);
+                            }
+                        }
+                    }
+                    Effect => {
+                        let start = self.pos;
+                        self.asset_reference(r, Kind::Effect)?;
+                        if let Some(fx) = self.resolved_name(r, start, Kind::Effect).filter(|s| !s.is_empty()) {
+                            wrec.effects.push((format!("fx_{offset}"), fx));
+                        }
+                    }
+                    Material => {
+                        let start = self.pos;
+                        self.asset_reference(r, Kind::Material)?;
+                        if let Some(mn) = self.resolved_name(r, start, Kind::Material).filter(|s| !s.is_empty()) {
+                            wrec.materials.push((format!("mat_{offset}"), mn));
+                        }
+                    }
                     Physics => self.asset_reference(r, Kind::PhysMap)?,
                     Preset => self.asset_reference(r, Kind::Preset)?,
                     Tracer => self.asset_reference(r, Kind::Tracer)?,
-                    Sound => self.sound_name(r)?,
+                    Sound => {
+                        if let Some(sn) = self.sound_name_str(r)?.filter(|s| !s.is_empty()) {
+                            wrec.sound_aliases.push((format!("snd_{offset}"), sn));
+                        }
+                    }
                     SoundList => self.asset_reference(r, Kind::SoundAlias)?,
                     SoundArray => {
                         if r == INLINE {
                             let names = self.bytes(31, 4, 4)?;
                             for k in 0..31 {
-                                self.sound_name(self.rd32(names + 4 * k))?;
+                                if let Some(sn) = self.sound_name_str(self.rd32(names + 4 * k))?.filter(|s| !s.is_empty()) {
+                                    wrec.sound_aliases.push((format!("snd_{offset}_{k}"), sn));
+                                }
                             }
                         }
                     }
@@ -1833,6 +2083,9 @@ impl<'a> Replay<'a> {
                     }
                 }
             }
+        }
+        if self.apply && !wrec.name.is_empty() {
+            self.rec.weapons.push(wrec);
         }
         self.pop()
     }

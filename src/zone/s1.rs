@@ -1,18 +1,21 @@
-//! S1-family fastfiles: Advanced Warfare, Modern Warfare Remastered (and its mods h1-mod/hmw-mod) and
-//! Infinite Warfare. The unsigned container and the zone image's script-string table.
+//! S1-family fastfiles: Advanced Warfare, Modern Warfare Remastered (and its mods h1-mod/hmw-mod),
+//! Modern Warfare 2 Campaign Remastered (`h2`), and WWII (`s2`). Supports both unsigned (`S1ffu100`)
+//! and signed (`S1ff0100`) containers, plus the zone image's script-string table and asset records.
 //!
-//! Container (`S1ffu100`, version 66):
-//! - Header: u32 version 66, u8 allowUpdate, u8 compressor (1 = zlib one-shot, 4 = LZ4 blocks), u8 pointer
-//!   size (8), u8 long size (4), u32 fileTime, u32 `scount` at `+0x18`, then `scount` 24-byte stream
+//! Container (`S1ffu100` / `S1ff0100`, version 66 / 68..=120 / 1838):
+//! - Header: u32 version, u8 allowUpdate, u8 compressor (1 = zlib one-shot, 4 = LZ4 blocks), u8 pointer
+//!   size (8), u8 long size (4), u64 fileTime, u32 `scount` at `+0x18`, then `scount` 24-byte stream
 //!   records `{u64 start, u64 end, u16 fileIndex, u16 isLocalized, u16 pad[3]}` from `+0x1c`.
-//! - Payload at `0x1c + scount * 24`: u64 file size (equals the file length on every zone seen).
-//!   zlib (compressor 1): one `78 da` stream, as in `hmw-mod/zone/deu_hmw_common.ff` (0xf38b bytes from
-//!   0x3500) and every `_load` zone. LZ4 (compressor 4): u64 compressed, u64 raw, u64 uncompressed,
-//!   u32 `blockSize | codec << 24`, then per block u32 compressed, u32 raw and LZ4-block data, 4-byte
-//!   aligned (`ac130.ff`: 5,872 blocks to 0x16efcfac, ending exactly at the file end).
-//! - `S1ff0100` (signed) is refused: body is the `S1ffs100` authentication block plus hash tables and
-//!   high-entropy stream blocks (no zlib/LZ4/deflate payload anywhere), and this reader holds no keys.
-//!   Infinite Warfare's `IWff0100` v1619 is recognised only so a folder survey can name it.
+//! - Payload at `0x1c + scount * 24`: `{u64 fileSize, u64 rawSize}`.
+//!   - Signed `S1ff0100` files are **not encrypted**: immediately after the 16-byte size preamble (or
+//!     directly at `table_end` if `S1ffs100` starts there), they contain an `0x8000`-byte `S1ffs100`
+//!     authentication block, followed by stream data with a `0x4000`-byte SHA-256 hash block interleaved
+//!     after every `0x800000` (8 MiB) of stream bytes (matching `DB_ReadXFileUncompressed` in AW/MWR/MW2R).
+//!   - Inside the resulting contiguous stream:
+//!     - zlib (compressor 1): one `78 da` stream.
+//!     - LZ4 (compressor 4): `{u64 uncompressed, u32 blockSize | codec << 24}`, then per block
+//!       `{u32 compressed, u32 raw}` and LZ4-block data, 4-byte aligned.
+//!   Infinite Warfare's `IWff0100` v1619 is handled by [`super::iw7`].
 //!
 //! Zone image (little endian, 64-bit):
 //! - u64 size word at `+0x00` (it counts the 72-byte image header plus the stream:
@@ -38,12 +41,19 @@
 //! newer `IWffa100` engine and documents the same `{kind, pointer}`-record idea there.
 
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::Path;
 
 pub const MAGIC_UNSIGNED: &[u8; 8] = b"S1ffu100";
 pub const MAGIC_SIGNED: &[u8; 8] = b"S1ff0100";
+pub const MAGIC_AUTH: &[u8; 8] = b"S1ffs100";
 pub const VERSION_S1: u32 = 66;
+/// Initial `S1ffs100` authentication block size in signed `S1ff0100` fastfiles.
+const AUTH_BLOCK_SIZE: usize = 0x8000;
+/// `DB_AuthLoad` inserts one 16 KiB hash block after every 8 MiB of stream bytes.
+const HASH_STRIDE: usize = 0x80_0000;
+const HASH_BYTES: usize = 0x4000;
 
 /// A 64-bit string-pointer slot that holds its text inline, in order (the 32-bit engines use `u32::MAX`).
 pub const STRING_INLINE: u64 = 0xfdfdfdff_ffffffff;
@@ -87,14 +97,15 @@ pub struct StreamRecord {
     pub is_localized: u16,
 }
 
-/// The fixed part of an unsigned S1-family header.
+/// The fixed part of an S1-family header (unsigned `S1ffu100` or signed `S1ff0100`).
 #[derive(Debug, Clone)]
 pub struct Header {
+    pub signed: bool,
     pub version: u32,
     pub allow_update: u8,
     pub compressor: u8,
     pub streams: Vec<StreamRecord>,
-    /// Declared file size (the file length for every zone on disk).
+    /// Declared file size (the file length for every unsigned zone on disk).
     pub file_size: u64,
 }
 
@@ -135,20 +146,19 @@ pub fn asset_list(image: &[u8]) -> Result<AssetList> {
     Ok(list)
 }
 
-/// Parses the header; returns it and the offset of its payload.
+/// Parses the header; returns it and the offset immediately after the stream-record table.
 pub fn read_header(raw: &[u8]) -> Result<(Header, usize)> {
     if raw.len() < 0x1c {
         bail!("too short for a fastfile ({} bytes)", raw.len());
     }
-    if &raw[..8] == MAGIC_SIGNED {
-        return refuse("S1ff0100: signed (a 256-byte RSA signature in an S1ffs100 block); the payload codec of signed zones is not implemented");
-    }
-    if &raw[..8] != MAGIC_UNSIGNED {
-        bail!("not an unsigned S1-family fastfile ({:?})", String::from_utf8_lossy(&raw[..8.min(raw.len())]));
-    }
+    let signed = match &raw[..8] {
+        m if m == MAGIC_UNSIGNED => false,
+        m if m == MAGIC_SIGNED => true,
+        other => bail!("not an S1-family fastfile ({:?})", String::from_utf8_lossy(other)),
+    };
     let version = u32_at(raw, 8);
-    if version != VERSION_S1 {
-        bail!("S1-family fastfile version {version} (66 expected)");
+    if version != VERSION_S1 && version != 1838 && !(68..=120).contains(&version) {
+        bail!("S1/S2-family fastfile version {version} (66, 68..=120, or 1838 expected)");
     }
     let (allow_update, compressor) = (raw[0x0c], raw[0x0d]);
     let scount = u32_at(raw, 0x18) as usize;
@@ -169,8 +179,12 @@ pub fn read_header(raw: &[u8]) -> Result<(Header, usize)> {
     if table_end + 8 > raw.len() {
         bail!("file ends inside the payload preamble");
     }
-    let file_size = u64_at(raw, table_end);
-    Ok((Header { version, allow_update, compressor, streams, file_size }, table_end))
+    let file_size = if signed && raw.get(table_end..table_end + 8) == Some(MAGIC_AUTH.as_slice()) {
+        raw.len() as u64
+    } else {
+        u64_at(raw, table_end)
+    };
+    Ok((Header { signed, version, allow_update, compressor, streams, file_size }, table_end))
 }
 
 /// An opened unsigned S1-family zone.
@@ -226,26 +240,164 @@ impl Zone {
             .then(|| std::str::from_utf8(bytes).ok())
             .flatten()
     }
+
+    /// Reads the `{u32 kind, u32 pad, u64 ptr}` asset directory that follows the inline script strings.
+    pub fn asset_records(&self) -> Result<Vec<(u32, u64)>> {
+        let list = asset_list(&self.image)?;
+        let count = list.string_count as usize;
+        let ptrs_end = ASSET_LIST_END + count * 8;
+        if ptrs_end > self.image.len() {
+            bail!("{count} string pointers run past the image");
+        }
+        let mut at = ptrs_end;
+        for i in 0..count {
+            if u64_at(&self.image, ASSET_LIST_END + 8 * i) == STRING_INLINE {
+                let Some(n) = self.image.get(at..).and_then(|rest| rest.iter().position(|&c| c == 0)) else {
+                    bail!("unterminated script string {i} at {at:#x}");
+                };
+                at += n + 1;
+            }
+        }
+        let align_at = (at + 7) & !7;
+        let acount = list.asset_count as usize;
+        let mut out = Vec::with_capacity(acount.min(1 << 20));
+        for i in 0..acount {
+            let o = align_at + i * 16;
+            if o + 16 > self.image.len() {
+                break;
+            }
+            out.push((u32_at(&self.image, o), u64_at(&self.image, o + 8)));
+        }
+        Ok(out)
+    }
 }
 
-/// Inflates an unsigned S1-family fastfile to its zone image.
+/// Zero-copy view over an S1 stream that optionally skips `0x4000`-byte `DB_AuthLoad` hash blocks
+/// interleaved after every `0x800000` (8 MiB) of stream bytes.
+struct StridedStream<'a> {
+    tail: &'a [u8],
+    stride: usize,
+    gap: usize,
+    logical_len: usize,
+}
+
+impl<'a> StridedStream<'a> {
+    fn plain(tail: &'a [u8]) -> Self {
+        Self { tail, stride: usize::MAX / 2, gap: 0, logical_len: tail.len() }
+    }
+
+    fn signed(tail: &'a [u8]) -> Self {
+        Self::with_stride(tail, HASH_STRIDE, HASH_BYTES)
+    }
+
+    fn with_stride(tail: &'a [u8], stride: usize, gap: usize) -> Self {
+        let period = stride + gap;
+        let full = tail.len() / period;
+        let rem = tail.len() % period;
+        let logical_len = full * stride + rem.min(stride);
+        Self { tail, stride, gap, logical_len }
+    }
+
+    fn slice(&self, logical_pos: usize, len: usize) -> Option<Cow<'a, [u8]>> {
+        if len > self.logical_len.checked_sub(logical_pos)? {
+            return None;
+        }
+        if len == 0 {
+            return Some(Cow::Borrowed(&[]));
+        }
+        if self.gap == 0 {
+            return Some(Cow::Borrowed(&self.tail[logical_pos..logical_pos + len]));
+        }
+        let period = self.stride + self.gap;
+        let chunk = logical_pos / self.stride;
+        let in_chunk = logical_pos % self.stride;
+        if in_chunk + len <= self.stride {
+            let phys = chunk * period + in_chunk;
+            return Some(Cow::Borrowed(&self.tail[phys..phys + len]));
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut cur = logical_pos;
+        let mut left = len;
+        while left > 0 {
+            let c = cur / self.stride;
+            let off = cur % self.stride;
+            let take = left.min(self.stride - off);
+            let p = c * period + off;
+            out.extend_from_slice(&self.tail[p..p + take]);
+            cur += take;
+            left -= take;
+        }
+        Some(Cow::Owned(out))
+    }
+}
+
+struct StridedReader<'a> {
+    stream: StridedStream<'a>,
+    pos: usize,
+}
+
+impl Read for StridedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = self.stream.logical_len.saturating_sub(self.pos);
+        if avail == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = avail.min(buf.len());
+        let slice = self.stream.slice(self.pos, n).expect("in-bounds strided read");
+        buf[..n].copy_from_slice(&slice);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn is_zlib_header(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0] == 0x78 && matches!(b[1], 0x01 | 0x5e | 0x9c | 0xda)
+}
+
+/// Inflates an unsigned (`S1ffu100`) or signed (`S1ff0100`) S1-family fastfile to its zone image.
 pub fn open_bytes(raw: &[u8]) -> Result<Zone> {
-    let (header, mut pos) = read_header(raw)?;
-    if header.file_size != raw.len() as u64 {
+    let (header, table_end) = read_header(raw)?;
+    if !header.signed && header.file_size != raw.len() as u64 {
         bail!("declared file size {:#x} != file length {:#x}", header.file_size, raw.len());
     }
     if header.compressor != COMP_ZLIB && header.compressor != COMP_LZ4 {
         return refuse(format!("S1-family compressor {} (zlib 1 or LZ4 4 are read here)", header.compressor));
     }
-    let image = if header.compressor == COMP_ZLIB {
-        // `{u64 compressed, u64 raw}` then one zlib stream
-        if pos + 16 > raw.len() {
-            bail!("file ends inside the zlib preamble");
+
+    // Locate the start of the compressed stream (skipping `{u64 file_size, u64 raw_size}` and,
+    // for signed `S1ff0100` files, the `0x8000`-byte `S1ffs100` authentication block).
+    let (stream, auth_before_sizes) = if header.signed {
+        let auth_at_table_end = raw.get(table_end..table_end + 8) == Some(MAGIC_AUTH.as_slice());
+        let base = if auth_at_table_end {
+            table_end.checked_add(AUTH_BLOCK_SIZE).context("signed auth block overflow")?
+        } else {
+            // Standard AW/MWR/MW2R layout: `{u64 file_size, u64 raw_size}` at `table_end..table_end+16`,
+            // then `0x8000`-byte `S1ffs100` auth block before the strided compressed stream.
+            table_end.checked_add(16 + AUTH_BLOCK_SIZE).context("signed auth block overflow")?
+        };
+        if base > raw.len() {
+            bail!("file ends inside the S1ff0100 authentication block ({} bytes, need at least {base:#x})", raw.len());
         }
-        pos += 16;
+        (StridedStream::signed(&raw[base..]), auth_at_table_end)
+    } else {
+        if table_end + 16 > raw.len() {
+            bail!("file ends inside the payload preamble");
+        }
+        (StridedStream::plain(&raw[table_end + 16..]), false)
+    };
+
+    let image = if header.compressor == COMP_ZLIB {
+        let mut start = 0usize;
+        if auth_before_sizes {
+            if let Some(head2) = stream.slice(0, 2) {
+                if !is_zlib_header(&head2) && stream.slice(16, 2).is_some_and(|h| is_zlib_header(&h)) {
+                    start = 16;
+                }
+            }
+        }
         // the stream's own preamble repeats the file length, not the inflated size, so take the size from
         // the image's first word (it counts the 72-byte header) instead of guessing a ratio
-        let mut dec = flate2::read::ZlibDecoder::new(&raw[pos..]);
+        let mut dec = flate2::read::ZlibDecoder::new(StridedReader { stream, pos: start });
         let mut head = [0u8; 8];
         dec.read_exact(&mut head).context("inflating the zone (no size word)")?;
         let total = u64_at(&head, 0).checked_add(72).filter(|n| *n <= 8 << 30).with_context(|| format!("zone image declares {:#x} bytes", u64_at(&head, 0)))? as usize;
@@ -254,29 +406,52 @@ pub fn open_bytes(raw: &[u8]) -> Result<Zone> {
         dec.read_to_end(&mut out).context("inflating the zone")?;
         out
     } else {
-        if pos + 28 > raw.len() {
-            bail!("file ends inside the LZ4 preamble");
-        }
-        let total = u64_at(raw, pos + 16) as usize;
-        let word = u32_at(raw, pos + 24);
+        let mut pre_off = 0usize;
+        let pre = match stream.slice(0, 12) {
+            Some(p) => {
+                let word = u32_at(&p, 8);
+                if auth_before_sizes && ((word >> 24) as u8 != COMP_LZ4 || (word & 0xff_ffff) == 0) {
+                    if let Some(p2) = stream.slice(16, 12) {
+                        pre_off = 16;
+                        p2
+                    } else {
+                        p
+                    }
+                } else {
+                    p
+                }
+            }
+            None => bail!("file ends inside the LZ4 preamble"),
+        };
+        let total = u64_at(&pre, 0) as usize;
+        let word = u32_at(&pre, 8);
         let (block_size, codec) = ((word & 0xff_ffff) as usize, (word >> 24) as u8);
         if codec != COMP_LZ4 || block_size == 0 {
             bail!("unexpected LZ4 preamble {word:#x}");
         }
-        pos += 28;
-        let mut image: Vec<u8> = Vec::new();
-        image.try_reserve(total + 256).map_err(|_| anyhow::anyhow!("cannot allocate {total} bytes"))?;
-        while image.len() < total {
-            let Some(h) = raw.get(pos..pos + 8) else { bail!("file ends inside the block header of block {} (image {}/{total})", image.len(), image.len()) };
-            let (comp, raw_len) = (u32_at(h, 0) as usize, u32_at(h, 4) as usize);
+        let mut pos = pre_off + 12;
+        let mut jobs: Vec<crate::oodle::Lz4Job<'_>> = Vec::new();
+        let mut planned = 0usize;
+        while planned < total {
+            let Some(h) = stream.slice(pos, 8) else { bail!("file ends inside the block header of block {} (image {planned}/{total})", jobs.len()) };
+            let (comp, raw_len) = (u32_at(&h, 0) as usize, u32_at(&h, 4) as usize);
             pos += 8;
-            if raw_len == 0 || raw_len > 0x100_000 || comp == 0 || pos + comp > raw.len() {
+            if raw_len == 0 || raw_len > 0x100_000 || comp == 0 {
                 bail!("bad block header at {pos:#x} (compressed {comp:#x}, raw {raw_len:#x})");
             }
-            crate::oodle::lz4_block_append(&raw[pos..pos + comp], raw_len, &mut image).with_context(|| format!("block at {pos:#x}"))?;
+            let Some(src) = stream.slice(pos, comp) else {
+                bail!("bad block header at {pos:#x} (compressed {comp:#x}, raw {raw_len:#x})");
+            };
+            jobs.push(crate::oodle::Lz4Job {
+                index: jobs.len(),
+                stream_off: pos,
+                src,
+                raw_len,
+            });
+            planned += raw_len;
             pos = (pos + comp + 3) & !3;
         }
-        image
+        crate::oodle::decode_lz4_blocks(&jobs, &|j| format!("block at {:#x}", j.stream_off))?
     };
     if image.len() < 0x48 {
         bail!("zone image too small ({} bytes)", image.len());
@@ -293,6 +468,12 @@ pub fn open(path: &Path) -> Result<Zone> {
     open_bytes(&raw).with_context(|| path.display().to_string())
 }
 
+/// Returns the cached S1 derived index (`image_len`, `script_strings`, `asset_records`) for `path`,
+/// inflating only when the file is uncached or modified on disk.
+pub fn index_cached(path: &Path) -> Result<crate::zone_cache::ZoneIndexEntry> {
+    crate::zone_cache::s1_index(path)
+}
+
 /// `atlas --s1info FILE...`: the container of unsigned S1-family fastfiles and their string tables.
 pub fn command(args: &[String]) -> Result<()> {
     if args.is_empty() {
@@ -303,8 +484,9 @@ pub fn command(args: &[String]) -> Result<()> {
         match open_bytes(&raw) {
             Ok(z) => {
                 let named = z.header.streams.iter().filter(|s| s.file_index != 0 || s.is_localized != 0).count();
+                let tag = if z.header.signed { "S1ff0100" } else { "S1ffu100" };
                 println!(
-                    "{path}: S1ffu100 version {}, {} bytes, image {} (size word {:#x} + {}, compressor {})",
+                    "{path}: {tag} version {}, {} bytes, image {} (size word {:#x} + {}, compressor {})",
                     z.header.version,
                     z.header.file_size,
                     z.image.len(),
@@ -343,12 +525,141 @@ pub fn command_dump(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn lz4_literal_block(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + data.len() / 255 + 4);
+        if data.len() < 15 {
+            out.push((data.len() as u8) << 4);
+        } else {
+            out.push(0xF0);
+            let mut rem = data.len() - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn sample_zone_image(payload_str: &str) -> Vec<u8> {
+        let mut image = vec![0u8; ASSET_LIST_END + 8];
+        image[ASSET_LIST_AT..ASSET_LIST_AT + 4].copy_from_slice(&1i32.to_le_bytes());
+        image[ASSET_LIST_AT + 8..ASSET_LIST_AT + 16].copy_from_slice(&STRING_INLINE.to_le_bytes());
+        image[ASSET_LIST_END..ASSET_LIST_END + 8].copy_from_slice(&STRING_INLINE.to_le_bytes());
+        image.extend_from_slice(payload_str.as_bytes());
+        image.push(0);
+        let declared = (image.len() - 72) as u64;
+        image[0..8].copy_from_slice(&declared.to_le_bytes());
+        image
+    }
+
+    fn build_signed_s1_header(compressor: u8, file_size: u64, auth_after_sizes: bool) -> Vec<u8> {
+        let mut raw = MAGIC_SIGNED.to_vec();
+        raw.extend_from_slice(&VERSION_S1.to_le_bytes());
+        raw.extend_from_slice(&[0u8, compressor, 8, 4, 0, 0, 0, 0]);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes()); // scount = 0
+        if auth_after_sizes {
+            raw.extend_from_slice(&file_size.to_le_bytes());
+            raw.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut auth = vec![0u8; AUTH_BLOCK_SIZE];
+        auth[..8].copy_from_slice(MAGIC_AUTH);
+        raw.extend_from_slice(&auth);
+        raw
+    }
+
+    fn interleave_hashes(stream: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(stream.len() + (stream.len() / HASH_STRIDE) * HASH_BYTES);
+        let mut off = 0usize;
+        while off < stream.len() {
+            let take = (stream.len() - off).min(HASH_STRIDE);
+            out.extend_from_slice(&stream[off..off + take]);
+            off += take;
+            if take == HASH_STRIDE && off < stream.len() {
+                // Non-zero sentinel bytes so any failure to skip the hash block corrupts decompression.
+                out.extend(std::iter::repeat_n(0xA5u8, HASH_BYTES));
+            }
+        }
+        out
+    }
+
     #[test]
-    fn refuses_signed_zones() {
-        let mut raw = b"S1ff0100".to_vec();
-        raw.extend_from_slice(&[0u8; 64]);
+    fn truncated_signed_zone_errors_cleanly() {
+        let mut raw = MAGIC_SIGNED.to_vec();
+        raw.extend_from_slice(&VERSION_S1.to_le_bytes());
+        raw.extend_from_slice(&[0u8, COMP_LZ4, 8, 4, 0, 0, 0, 0]);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 32]);
         let e = open_bytes(&raw).err().unwrap();
-        assert!(e.downcast_ref::<Refused>().is_some(), "{e:#}");
+        assert!(e.to_string().contains("authentication block"), "{e:#}");
+    }
+
+    #[test]
+    fn opens_signed_s1_zlib_and_lz4_with_interleaved_hash_blocks() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        // 1. Signed zlib zone (S1ffs100 after the 16-byte size preamble).
+        let img = sample_zone_image("tag_signed_zlib");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&img).unwrap();
+        let zbytes = enc.finish().unwrap();
+        let mut raw_z = build_signed_s1_header(COMP_ZLIB, 0, true);
+        raw_z.extend_from_slice(&zbytes);
+        let z = open_bytes(&raw_z).unwrap();
+        assert!(z.header.signed);
+        assert_eq!(z.image, img);
+        assert_eq!(z.script_strings().unwrap(), vec![Some("tag_signed_zlib".to_string())]);
+
+        // 2. Signed LZ4 zone crossing the 8 MiB (0x800000) hash-block boundary so an 0x4000 hash block
+        //    splits an LZ4 block right down the middle.
+        let mut big_img = sample_zone_image("tag_signed_lz4_big");
+        let target_len = HASH_STRIDE + 0x20_000;
+        big_img.resize(target_len, 0x3Cu8);
+        let declared = (big_img.len() - 72) as u64;
+        big_img[0..8].copy_from_slice(&declared.to_le_bytes());
+
+        let mut logical = Vec::new();
+        logical.extend_from_slice(&(big_img.len() as u64).to_le_bytes());
+        let word: u32 = 0x10_000 | ((COMP_LZ4 as u32) << 24);
+        logical.extend_from_slice(&word.to_le_bytes());
+        for chunk in big_img.chunks(0x10_000) {
+            let block = lz4_literal_block(chunk);
+            logical.extend_from_slice(&(block.len() as u32).to_le_bytes());
+            logical.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            logical.extend_from_slice(&block);
+            while logical.len() % 4 != 0 {
+                logical.push(0);
+            }
+        }
+        let strided = interleave_hashes(&logical);
+        assert!(strided.len() > logical.len() + HASH_BYTES - 1, "must contain an interleaved 0x4000 hash block");
+        let mut raw_l = build_signed_s1_header(COMP_LZ4, 0, true);
+        raw_l.extend_from_slice(&strided);
+        let z2 = open_bytes(&raw_l).unwrap();
+        assert!(z2.header.signed);
+        assert_eq!(z2.image.len(), big_img.len());
+        assert_eq!(z2.image, big_img);
+        assert_eq!(z2.script_strings().unwrap(), vec![Some("tag_signed_lz4_big".to_string())]);
+
+        // 3. Signed LZ4 zone where S1ffs100 sits directly at table_end.
+        let img3 = sample_zone_image("tag_signed_alt_auth");
+        let mut logical3 = Vec::new();
+        logical3.extend_from_slice(&(img3.len() as u64).to_le_bytes());
+        logical3.extend_from_slice(&word.to_le_bytes());
+        let blk3 = lz4_literal_block(&img3);
+        logical3.extend_from_slice(&(blk3.len() as u32).to_le_bytes());
+        logical3.extend_from_slice(&(img3.len() as u32).to_le_bytes());
+        logical3.extend_from_slice(&blk3);
+        let mut raw_alt = build_signed_s1_header(COMP_LZ4, 0, false);
+        raw_alt.extend_from_slice(&logical3);
+        let z3 = open_bytes(&raw_alt).unwrap();
+        assert!(z3.header.signed);
+        assert_eq!(z3.image, img3);
     }
 
     #[test]
@@ -360,7 +671,7 @@ mod tests {
 
     fn zone_with_image(image: Vec<u8>) -> Zone {
         Zone {
-            header: Header { version: VERSION_S1, allow_update: 0, compressor: COMP_ZLIB, streams: Vec::new(), file_size: 0 },
+            header: Header { signed: false, version: VERSION_S1, allow_update: 0, compressor: COMP_ZLIB, streams: Vec::new(), file_size: 0 },
             image,
             block_sizes: [0; 7],
         }
@@ -463,8 +774,8 @@ fn zone_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every unsigned `S1ffu100` zone under `CODOL_TEST_MWR` opens with the size word and block table the
-/// header promises; every signed `S1ff0100` zone is refused (never read as garbage).
+/// Every `S1ffu100` and `S1ff0100` zone under `CODOL_TEST_MWR` opens with the size word, block table,
+/// `XAssetList`, and inline script strings intact.
 #[test]
 fn real_mwr_zones_open_or_are_refused() {
     let Some(root) = env_dir("CODOL_TEST_MWR") else {
@@ -480,17 +791,21 @@ fn real_mwr_zones_open_or_are_refused() {
         let raw = std::fs::read(f).unwrap();
         match open_bytes(&raw) {
             Ok(z) => {
-                unsigned += 1;
-                assert_eq!(z.header.file_size as usize, raw.len(), "{}", f.display());
+                if z.header.signed {
+                    signed += 1;
+                } else {
+                    unsigned += 1;
+                    assert_eq!(z.header.file_size as usize, raw.len(), "{}", f.display());
+                }
                 // the size word counts the 72-byte image header plus the stream
                 let declared = u64_at(&z.image, 0);
                 assert_eq!(declared + 72, z.image.len() as u64, "{}: size {declared:#x} vs image {:#x}", f.display(), z.image.len());
-                // XAssetList and its inline string table must be readable on every unsigned zone
+                // XAssetList and its inline string table must be readable on every zone
                 let list = z.asset_list().unwrap_or_else(|e| panic!("{}: {e:#}", f.display()));
                 let strings = z.script_strings().unwrap_or_else(|e| panic!("{}: {e:#}", f.display()));
                 assert_eq!(strings.len(), list.string_count as usize, "{}", f.display());
             }
-            Err(e) if e.downcast_ref::<Refused>().is_some() => signed += 1,
+            Err(e) if e.downcast_ref::<Refused>().is_some() => other += 1,
             Err(_) => {
                 // `hmw-mod/zone/hmw_launcher.ff` is 64 bytes of ASCII '0': a placeholder, not a zone.
                 // Anything else that is neither a zone nor refused must fail this test.

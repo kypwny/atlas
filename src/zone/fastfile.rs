@@ -30,6 +30,12 @@ const DER_SHA256: [u8; 32] = [
 pub const VERSION_C1: u32 = 334;
 pub const VERSION_QA: u32 = 423;
 pub const VERSION_319: u32 = 461;
+/// World at War (`IWffu100`).
+pub const VERSION_T4: u32 = 387;
+/// Black Ops 1 PC retail (`IWffu100`).
+pub const VERSION_T5: u32 = 473;
+/// Black Ops 1 alternate/console build (`TAff0100`).
+pub const VERSION_T5_ALT: u32 = 453;
 /// Black Ops II (`TAff0100`).
 pub const VERSION_BO2: u32 = 147;
 /// Advanced Warfare (`S1ffu100`).
@@ -62,6 +68,7 @@ pub struct VersionInfo {
 pub fn version_info(family: Family, version: u32) -> VersionInfo {
     let (build, replay) = match (family, version) {
         (Family::Iw, 5) => ("Call of Duty 4", false),
+        (Family::Iw, 1) => ("Modern Warfare 3", false),
         (Family::Iw, 25) => ("Call of Duty HQ (modern engine)", false),
         (Family::Iw, 276) => ("Modern Warfare 2", false),
         (Family::Iw, 316) => ("Call of Duty Online Alpha 2 (0.0.2.2)", false),
@@ -69,11 +76,16 @@ pub fn version_info(family: Family, version: u32) -> VersionInfo {
         (Family::Iw, VERSION_QA) => ("Call of Duty Online QA 3.3.3.3", true),
         (Family::Iw, VERSION_319) => ("Call of Duty Online 3.19", true),
         (Family::Iw, 253) => ("Modern Warfare 2 development build (Xbox 360)", false),
+        (Family::Iw, VERSION_T4) => ("World at War", false),
+        (Family::Iw, VERSION_T5 | VERSION_T5_ALT) => ("Black Ops", false),
+        (Family::Iw, 565) => ("Ghosts", false),
         (Family::Iw, VERSION_IW7) => ("Infinite Warfare", false),
         (Family::Iw, _) => ("Infinity Ward engine, unknown build", false),
         (Family::Treyarch, VERSION_BO2) => ("Black Ops II", false),
+        (Family::Treyarch, 593) => ("Black Ops III", false),
         (Family::S1, 66) => ("Modern Warfare Remastered", false),
         (Family::S1, VERSION_AW) => ("Advanced Warfare", false),
+        (Family::S1, 68..=120) => ("WWII / S2 engine", false),
         (Family::S1, _) => ("Sledgehammer/Infinity Ward S1 engine, unknown build", false),
         (Family::Treyarch, _) => ("Treyarch, unknown game", false),
     };
@@ -151,16 +163,177 @@ fn find_der(data: &[u8]) -> Option<&[u8]> {
 }
 
 /// AES-CTR, counter incremented as a little-endian 128-bit integer (not the usual big-endian).
-fn ctr(cipher: &Aes192, iv: &[u8], data: &[u8]) -> Vec<u8> {
+fn ctr_into(cipher: &Aes192, iv: &[u8], data: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(data.len(), out.len());
     let mut counter = u128::from_le_bytes(iv[..16].try_into().unwrap());
-    let mut out = Vec::with_capacity(data.len());
-    for chunk in data.chunks(16) {
+    for (src, dst) in data.chunks(16).zip(out.chunks_mut(16)) {
         let mut block = Block::<Aes192>::from(counter.to_le_bytes());
         cipher.encrypt_block(&mut block);
-        out.extend(chunk.iter().zip(block.iter()).map(|(a, b)| a ^ b));
+        for (d, (&s, &k)) in dst.iter_mut().zip(src.iter().zip(block.iter())) {
+            *d = s ^ k;
+        }
         counter = counter.wrapping_add(1);
     }
+}
+
+fn ctr(cipher: &Aes192, iv: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    ctr_into(cipher, iv, data, &mut out);
     out
+}
+
+/// Streaming AES-CTR reader over a slice, keeping only an 8 KiB scratch buffer in memory.
+struct CtrStreamReader<'a> {
+    cipher: &'a Aes192,
+    counter: u128,
+    data: &'a [u8],
+    pos: usize,
+    buf: [u8; BLOCK],
+    buf_pos: usize,
+    buf_len: usize,
+}
+
+impl<'a> CtrStreamReader<'a> {
+    fn new(cipher: &'a Aes192, iv: &[u8], data: &'a [u8]) -> Self {
+        Self {
+            cipher,
+            counter: u128::from_le_bytes(iv[..16].try_into().unwrap()),
+            data,
+            pos: 0,
+            buf: [0u8; BLOCK],
+            buf_pos: 0,
+            buf_len: 0,
+        }
+    }
+}
+
+impl std::io::Read for CtrStreamReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buf_pos >= self.buf_len {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let take = (self.data.len() - self.pos).min(BLOCK);
+            let iv = self.counter.to_le_bytes();
+            ctr_into(self.cipher, &iv, &self.data[self.pos..self.pos + take], &mut self.buf[..take]);
+            self.counter = self.counter.wrapping_add((take.div_ceil(16)) as u128);
+            self.pos += take;
+            self.buf_pos = 0;
+            self.buf_len = take;
+        }
+        let avail = &self.buf[self.buf_pos..self.buf_len];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.buf_pos += n;
+        Ok(n)
+    }
+}
+
+/// Streaming reader for signed CoDOL fastfiles (`IWff0100`): decrypts and SHA-256-verifies one `0x2000`
+/// block at a time instead of allocating a full-file intermediate buffer.
+struct SignedCodolReader<'a> {
+    cipher: &'a Aes192,
+    header: &'a [u8],
+    body: &'a [u8],
+    total_blocks: usize,
+    next_block: usize,
+    section: usize,
+    index: usize,
+    table: Box<[u8; BLOCK]>,
+    plain: Box<[u8; BLOCK]>,
+    plain_pos: usize,
+    plain_len: usize,
+}
+
+impl<'a> SignedCodolReader<'a> {
+    fn new(cipher: &'a Aes192, header: &'a [u8], body: &'a [u8]) -> Self {
+        Self {
+            cipher,
+            header,
+            body,
+            total_blocks: body.len() / BLOCK,
+            next_block: 1,
+            section: 0,
+            index: 0,
+            table: Box::new([0u8; BLOCK]),
+            plain: Box::new([0u8; BLOCK]),
+            plain_pos: 0,
+            plain_len: 0,
+        }
+    }
+
+    fn step_block(&mut self) -> Result<bool> {
+        while self.next_block < self.total_blocks {
+            let i = self.next_block;
+            self.next_block += 1;
+            let block = &self.body[i * BLOCK..(i + 1) * BLOCK];
+            if self.index == 0 {
+                let entry_off = 0x150 + self.section * 32;
+                let Some(entry) = self.header.get(entry_off..entry_off + 32) else {
+                    bail!("hash table {} outside header", self.section);
+                };
+                ctr_into(self.cipher, &entry[..16], block, &mut *self.table);
+                if Sha256::digest(&*self.table).as_slice() != entry {
+                    bail!("hash table {} mismatch", self.section);
+                }
+                self.index = 1;
+            } else {
+                let entry = &self.table[(self.index - 1) * 32..self.index * 32];
+                ctr_into(self.cipher, &entry[..16], block, &mut *self.plain);
+                if Sha256::digest(&*self.plain).as_slice() != entry {
+                    bail!("block {i} hash mismatch");
+                }
+                self.plain_pos = 0;
+                self.plain_len = BLOCK;
+                self.index += 1;
+                if self.index == 257 {
+                    self.section += 1;
+                    self.index = 0;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn verify_remaining(&mut self) -> Result<()> {
+        while self.step_block()? {}
+        Ok(())
+    }
+}
+
+impl std::io::Read for SignedCodolReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.plain_pos >= self.plain_len {
+            match self.step_block() {
+                Ok(true) => {}
+                Ok(false) => return Ok(0),
+                Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+            }
+        }
+        let avail = &self.plain[self.plain_pos..self.plain_len];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.plain_pos += n;
+        Ok(n)
+    }
+}
+
+/// Inflates a CoDOL zlib stream, reading the 4-byte image-size prefix first so the output `Vec<u8>`
+/// reserves its exact final capacity in one allocation.
+fn inflate_codol_stream(mut dec: ZlibDecoder<impl std::io::Read>, fallback_cap: usize) -> Result<Vec<u8>> {
+    let mut head = [0u8; 4];
+    dec.read_exact(&mut head).context("inflating the zone")?;
+    let declared = u32::from_le_bytes(head) as usize;
+    let cap = declared
+        .checked_add(0x28)
+        .filter(|&n| n >= 0x38 && n <= (1 << 30))
+        .unwrap_or(fallback_cap);
+    let mut image = Vec::new();
+    image.try_reserve_exact(cap).map_err(|_| anyhow::anyhow!("cannot allocate {cap} bytes"))?;
+    image.extend_from_slice(&head);
+    dec.read_to_end(&mut image).context("inflating the zone")?;
+    Ok(image)
 }
 
 /// What was needed to open a fastfile and is needed again to write one back: the key material and the header parts the
@@ -217,17 +390,19 @@ pub fn open_bytes(raw: &[u8], key: &ArchiveKey) -> Result<Opened> {
     let body = &raw[HEADER..];
     let mut signed_header = None;
 
-    let compressed = if unsigned {
-        // either the whole body is one CTR stream, or (the client's unsigned path) only the first read chunk is
-        let whole = ctr(&cipher, iv, body);
-        let mut probe = ZlibDecoder::new(&whole[..]);
-        if probe.read_to_end(&mut Vec::new()).is_ok() {
-            whole
-        } else {
-            let n = UNSIGNED_ENCRYPTED.min(body.len());
-            let mut v = ctr(&cipher, iv, &body[..n]);
-            v.extend_from_slice(&body[n..]);
-            v
+    let image = if unsigned {
+        // Client unsigned fastfiles decrypt only the first 0x40000-byte read chunk; try that streaming
+        // path first (decrypts at most ~255 KiB, zero copy of `body[n..]`, single inflate), falling back
+        // to whole-body streaming CTR when the entire body is one CTR stream.
+        let n = UNSIGNED_ENCRYPTED.min(body.len());
+        let prefix = ctr(&cipher, iv, &body[..n]);
+        let chained = std::io::Read::chain(prefix.as_slice(), &body[n..]);
+        match inflate_codol_stream(ZlibDecoder::new(chained), body.len().saturating_mul(3)) {
+            Ok(img) => img,
+            Err(_) => inflate_codol_stream(
+                ZlibDecoder::new(CtrStreamReader::new(&cipher, iv, body)),
+                body.len().saturating_mul(3),
+            )?,
         }
     } else {
         if body.len() % BLOCK != 0 || body.len() < 3 * BLOCK {
@@ -237,36 +412,12 @@ pub fn open_bytes(raw: &[u8], key: &ArchiveKey) -> Result<Opened> {
         if &header[..8] != b"IWffs100" || Sha256::digest(&header[0x12c..0x1fd0]).as_slice() != &header[0xc..0x2c] {
             bail!("signed header check failed");
         }
-        signed_header = Some(header.clone());
-        let mut out = Vec::with_capacity(body.len());
-        let (mut section, mut table, mut index) = (0usize, Vec::new(), 0usize);
-        for i in 1..body.len() / BLOCK {
-            let block = &body[i * BLOCK..(i + 1) * BLOCK];
-            if index == 0 {
-                let entry = &header[0x150 + section * 32..0x150 + section * 32 + 32];
-                table = ctr(&cipher, &entry[..16], block);
-                if Sha256::digest(&table).as_slice() != entry {
-                    bail!("hash table {section} mismatch");
-                }
-                index = 1;
-            } else {
-                let entry = &table[(index - 1) * 32..index * 32];
-                let plain = ctr(&cipher, &entry[..16], block);
-                if Sha256::digest(&plain).as_slice() != entry {
-                    bail!("block {i} hash mismatch");
-                }
-                out.extend_from_slice(&plain);
-                index += 1;
-                if index == 257 {
-                    section += 1;
-                    index = 0;
-                }
-            }
-        }
-        out
+        let mut reader = SignedCodolReader::new(&cipher, &header, body);
+        let img = inflate_codol_stream(ZlibDecoder::new(&mut reader), body.len().saturating_mul(3))?;
+        reader.verify_remaining()?;
+        signed_header = Some(header);
+        img
     };
-    let mut image = Vec::with_capacity(compressed.len() * 4);
-    ZlibDecoder::new(&compressed[..]).read_to_end(&mut image).context("inflating the zone")?;
     let container = Container { signed: !unsigned, header_tail: raw[12..0x15].try_into().unwrap(), key_blob: blob.to_vec(), key_iv: key_iv.as_slice().try_into().unwrap(), signed_header };
     Ok(Opened { version, image, container })
 }
@@ -372,5 +523,65 @@ mod peek_tests {
         assert_eq!((x.version, x.big_endian), (253, true));
         assert!(peek(&temp("c.ff", b"MZ\x90\0\x03\0\0\0\x04\0\0\0")).is_err());
         assert!(peek(&temp("d.ff", b"IWff")).is_err());
+    }
+
+    #[test]
+    fn streaming_signed_and_ctr_readers_inflate_and_verify_trailing_blocks() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut image = vec![0u8; 0x100];
+        let declared = (image.len() - 0x28) as u32;
+        image[..4].copy_from_slice(&declared.to_le_bytes());
+        for (i, b) in image[4..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13);
+        }
+
+        let mut z = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&image).unwrap();
+        let compressed = z.finish().unwrap();
+
+        let cipher = Aes192::new_from_slice(&[0x33u8; 24]).unwrap();
+        let iv = [0x77u8; 16];
+
+        // 1. Streaming whole-body CTR reader round-trips cleanly.
+        let enc_whole = ctr(&cipher, &iv, &compressed);
+        let got_ctr = inflate_codol_stream(ZlibDecoder::new(CtrStreamReader::new(&cipher, &iv, &enc_whole)), 64).unwrap();
+        assert_eq!(got_ctr, image);
+
+        // 2. Signed block reader round-trips across multiple blocks and catches trailing-block tampering.
+        let mut padded = compressed.clone();
+        padded.resize(2 * BLOCK, 0); // block 1 carries zlib stream + EOF; block 2 is trailing padding
+        let mut table = [0u8; BLOCK];
+        let mut enc_blocks = Vec::new();
+        for (k, plain_blk) in padded.chunks(BLOCK).enumerate() {
+            let hash = Sha256::digest(plain_blk);
+            table[k * 32..(k + 1) * 32].copy_from_slice(&hash);
+            enc_blocks.extend_from_slice(&ctr(&cipher, &hash[..16], plain_blk));
+        }
+        let table_hash = Sha256::digest(&table);
+        let enc_table = ctr(&cipher, &table_hash[..16], &table);
+
+        let mut header = vec![0u8; BLOCK];
+        header[..8].copy_from_slice(b"IWffs100");
+        header[0x150..0x170].copy_from_slice(&table_hash);
+        let hdr_digest = Sha256::digest(&header[0x12c..0x1fd0]);
+        header[0xc..0x2c].copy_from_slice(&hdr_digest);
+
+        let mut body = ctr(&cipher, &iv, &header);
+        body.extend_from_slice(&enc_table);
+        body.extend_from_slice(&enc_blocks);
+
+        let mut reader = SignedCodolReader::new(&cipher, &header, &body);
+        let got_signed = inflate_codol_stream(ZlibDecoder::new(&mut reader), 64).unwrap();
+        reader.verify_remaining().unwrap();
+        assert_eq!(got_signed, image);
+
+        // Flipping a bit inside the trailing padding block (after zlib EOF) must fail `verify_remaining`.
+        let last = body.len() - 1;
+        body[last] ^= 0x01;
+        let mut bad_reader = SignedCodolReader::new(&cipher, &header, &body);
+        let _ = inflate_codol_stream(ZlibDecoder::new(&mut bad_reader), 64).unwrap();
+        assert!(bad_reader.verify_remaining().is_err());
     }
 }

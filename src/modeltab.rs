@@ -1,12 +1,15 @@
 //! The "Models" tab: list of streamed models on the left, the 3D view in the
 //! middle, surface details on the right.
 
+use crate::imgexport::{ImageFormat, NormalFix, TexturePackMode};
 use crate::model::Model;
 use crate::modelindex::{MaterialState, ModelIndex, SurfaceTextures};
 use crate::modelsource::{self, ModelCatalog};
 use crate::modeltex::{self, TexImage};
 use crate::source::Catalog;
+use crate::zone::iw_assets::ExtractedModel;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::viewer::{self, Camera, Cull, Shading, Viewer};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense};
 use eframe::egui_wgpu::RenderState;
@@ -15,6 +18,26 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 type Loaded = (u64, Result<Model, String>);
+
+/// A preview model's geometry, skeleton, skin weights and materials.
+pub struct PreviewLoad {
+    pub model: Model,
+    pub skel: crate::modelindex::Skeleton,
+    pub weights: Vec<Vec<Vec<(u32, f32)>>>,
+    pub tex: Vec<SurfaceTextures>,
+    pub states: Vec<Option<MaterialState>>,
+    pub env: Vec<Option<[f32; 4]>>,
+}
+
+/// A model the animation preview can show: its skeleton's bone names (lower case) say which animations drive it.
+pub struct PreviewModel {
+    pub name: String,
+    /// Streamed geometry file name (empty for a zone model).
+    pub file: String,
+    /// Index into the scanned zone models, for a model that lives in a zone.
+    pub zone: Option<usize>,
+    pub bones: std::collections::HashSet<String>,
+}
 
 #[derive(Clone, PartialEq)]
 enum TexState {
@@ -70,6 +93,10 @@ pub struct ModelTab {
     tex_state: HashMap<String, TexState>,
     tex_tx: Sender<(String, Result<TexImage, String>)>,
     tex_rx: Receiver<(String, Result<TexImage, String>)>,
+    zone_models: Vec<ExtractedModel>,
+    zone_selected: Option<usize>,
+    zone_models_rx: Option<Receiver<Result<Vec<ExtractedModel>, String>>>,
+    zone_models_progress: Arc<(AtomicUsize, AtomicUsize)>,
 }
 
 impl Default for ModelTab {
@@ -125,6 +152,10 @@ impl ModelTab {
             tex_state: HashMap::new(),
             tex_tx,
             tex_rx,
+            zone_models: Vec::new(),
+            zone_selected: None,
+            zone_models_rx: None,
+            zone_models_progress: Arc::new(Default::default()),
         }
     }
 
@@ -143,6 +174,9 @@ impl ModelTab {
         self.loading = false;
         self.surface_tex.clear();
         self.tex_state.clear();
+        self.zone_models.clear();
+        self.zone_selected = None;
+        self.zone_models_rx = None;
         for candidate in [
             crate::config::env_var_os("INDEX").map(std::path::PathBuf::from),
             index_config_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| std::path::PathBuf::from(s.trim())),
@@ -216,6 +250,100 @@ impl ModelTab {
         self.index.clone()
     }
 
+    /// Models the animation preview can pose: streamed models the model index knows a skeleton for whose geometry file
+    /// (first LOD) is in the catalogue, and scanned zone models that carry bones.
+    pub fn preview_models(&self) -> Vec<PreviewModel> {
+        let mut out = Vec::new();
+        if let (Some(index), Some(cat)) = (&self.index, &self.catalog) {
+            let files: HashMap<String, &str> = cat.entries.iter().map(|e| (e.name.to_ascii_lowercase(), e.name.as_str())).collect();
+            for m in &index.models {
+                let (Some(sk), Some(file)) = (m.skeleton.as_ref(), m.lods.first().and_then(|l| l.file.as_ref())) else { continue };
+                let Some(file) = files.get(&file.to_ascii_lowercase()) else { continue };
+                out.push(PreviewModel { name: m.name.clone(), file: (*file).to_string(), zone: None, bones: sk.names.iter().map(|n| n.to_ascii_lowercase()).collect() });
+            }
+        }
+        for (i, m) in self.zone_models.iter().enumerate() {
+            if !m.bones.is_empty() {
+                out.push(PreviewModel { name: m.name.clone(), file: String::new(), zone: Some(i), bones: m.bones.iter().map(|b| b.name.to_ascii_lowercase()).collect() });
+            }
+        }
+        out
+    }
+
+    /// Changes whenever the set `preview_models` returns does.
+    pub fn preview_key(&self) -> usize {
+        self.index.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize) ^ self.zone_models.len().wrapping_mul(0x9E37_79B9)
+    }
+
+    /// True when the game's models live in its zones and have not been scanned yet.
+    pub fn can_scan_zone_models(&self) -> bool {
+        self.catalog.is_none() && self.zone_models.is_empty() && self.zone_models_rx.is_none() && self.root.as_deref().and_then(crate::export::weapon::detect_game_kind).is_some_and(|k| k != crate::export::weapon::GameKind::CoDol)
+    }
+
+    pub fn zone_scan_running(&self) -> bool {
+        self.zone_models_rx.is_some()
+    }
+
+    pub fn zone_scan_progress(&self) -> (usize, usize) {
+        (self.zone_models_progress.0.load(Ordering::Relaxed), self.zone_models_progress.1.load(Ordering::Relaxed))
+    }
+
+    /// Starts reading the zone models (see the Models tab's "Scan zone models").
+    pub fn start_zone_scan(&mut self) {
+        self.scan_zone_models();
+    }
+
+    pub fn can_build_index(&self) -> bool {
+        self.index.is_none() && self.index_jobs == 0 && self.root.is_some() && self.zones.total > 0
+    }
+
+    pub fn index_building(&self) -> bool {
+        self.index_jobs > 0
+    }
+
+    pub fn index_build_progress(&self) -> (usize, usize) {
+        (self.index_progress.0.load(Ordering::Relaxed), self.index_progress.1.load(Ordering::Relaxed))
+    }
+
+    /// Loads a preview model's geometry, skeleton, skin weights and materials.
+    pub fn load_preview(&self, cand: &PreviewModel) -> Result<PreviewLoad, String> {
+        if let Some(zi) = cand.zone {
+            let em = self.zone_models.get(zi).ok_or("zone model not found")?;
+            let (model, tex, states) = em.to_viewer_model(0);
+            let parts = em.lods.first().map(|l| l.parts.as_slice()).unwrap_or(&[]);
+            let weights = parts.iter().map(|p| p.weights.clone()).collect();
+            let skel = crate::modelindex::Skeleton {
+                names: em.bones.iter().map(|b| b.name.clone()).collect(),
+                parents: em.bones.iter().map(|b| b.parent).collect(),
+                local: em.bones.iter().map(|b| (b.local.1, b.local.0)).collect(),
+                global: em.bones.iter().map(|b| (b.global.1, b.global.0)).collect(),
+            };
+            let env = vec![None; model.surfaces.len()];
+            return Ok(PreviewLoad { model, skel, weights, tex, states, env });
+        }
+        let (Some(index), Some(cat)) = (&self.index, &self.catalog) else { return Err("no model index loaded".into()) };
+        let file = cand.file.as_str();
+        let skel = index.find_file(file).and_then(|(m, _)| m.skeleton.clone()).ok_or("the model index has no skeleton for this model")?;
+        let e = cat.entries.iter().find(|e| e.name.eq_ignore_ascii_case(file)).ok_or("model file not found")?;
+        let bytes = cat.providers[e.provider].read(&e.key).map_err(|e| format!("{e:#}"))?;
+        let model = Model::parse(&bytes).map_err(|e| format!("{e:#}"))?;
+        let (tex, states, env) = self.surface_looks(file, model.surfaces.len());
+        let weights = model.skin_weights();
+        Ok(PreviewLoad { model, skel, weights, tex, states, env })
+    }
+    /// The image catalogue textures are read from, when one is set.
+    pub fn images(&self) -> Option<Arc<Catalog>> {
+        self.images.clone()
+    }
+
+    /// Textures, render states and environment parameters of each surface of a streamed file, per the model index.
+    #[allow(clippy::type_complexity)]
+    pub fn surface_looks(&self, file: &str, surfaces: usize) -> (Vec<SurfaceTextures>, Vec<Option<MaterialState>>, Vec<Option<[f32; 4]>>) {
+        match &self.index {
+            Some(i) => (i.surface_textures(file, surfaces), i.surface_states(file, surfaces), i.surface_env(file, surfaces)),
+            None => (vec![SurfaceTextures::default(); surfaces], vec![None; surfaces], vec![None; surfaces]),
+        }
+    }
     pub fn set_images(&mut self, images: Option<Arc<Catalog>>) {
         self.images = images;
         self.tex_state.clear();
@@ -295,6 +423,44 @@ impl ModelTab {
         }
     }
 
+    fn scan_zone_models(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        if self.zone_models_rx.is_some() {
+            return;
+        }
+        let progress = Arc::clone(&self.zone_models_progress);
+        progress.0.store(0, Ordering::Relaxed);
+        progress.1.store(0, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        self.zone_models_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::export::weapon::collect_zone_models(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    fn select_zone_model(&mut self, idx: usize) {
+        let Some(em) = self.zone_models.get(idx).cloned() else { return };
+        self.zone_selected = Some(idx);
+        self.selected = None;
+        self.error = None;
+        let (m, tex, states) = em.to_viewer_model(0);
+        if let Some((lo, hi)) = m.bounds() {
+            self.camera.fit(lo, hi);
+        }
+        self.surface_visible = vec![true; m.surfaces.len()];
+        self.surface_tex = tex;
+        self.surface_states = states;
+        self.surface_env = vec![None; m.surfaces.len()];
+        self.model = Some(Arc::new(m));
+        self.uploaded = false;
+        self.request_textures();
+    }
+
     fn select(&mut self, entry: usize) {
         let Some(cat) = self.catalog.clone() else { return };
         self.selected = Some(entry);
@@ -314,7 +480,28 @@ impl ModelTab {
         });
     }
 
+    /// Collects finished background work (index, zone scan, textures) when this tab is not the one on screen.
+    pub fn poll_background(&mut self, ctx: &egui::Context) {
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+        self.poll();
+    }
+
     fn poll(&mut self) {
+        if let Some(rx) = &self.zone_models_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.zone_models_rx = None;
+                match r {
+                    Ok(list) => {
+                        self.index_status = format!("Zone models: {} models loaded", list.len());
+                        self.zone_models = list;
+                        self.applied = None;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
         while let Ok(r) = self.index_rx.try_recv() {
             self.index_jobs = self.index_jobs.saturating_sub(1);
             match r {
@@ -384,21 +571,33 @@ impl ModelTab {
     }
 
     fn refilter(&mut self) {
-        let Some(cat) = self.catalog.clone() else { return };
         if self.applied.as_deref() == Some(self.filter.as_str()) {
             return;
         }
         let words: Vec<String> = self.filter.split_whitespace().map(str::to_lowercase).collect();
-        self.visible = cat
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                let n = e.name.to_lowercase();
-                words.iter().all(|w| n.contains(w.as_str()))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        if let Some(cat) = self.catalog.clone() {
+            self.visible = cat
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    let n = e.name.to_lowercase();
+                    words.iter().all(|w| n.contains(w.as_str()))
+                })
+                .map(|(i, _)| i)
+                .collect();
+        } else {
+            self.visible = self
+                .zone_models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    let n = m.name.to_lowercase();
+                    words.iter().all(|w| n.contains(w.as_str()))
+                })
+                .map(|(i, _)| i)
+                .collect();
+        }
         self.applied = Some(self.filter.clone());
     }
 
@@ -409,10 +608,39 @@ impl ModelTab {
             ui.checkbox(&mut o.formats.glb, "glTF").on_hover_text("Binary glTF (.glb) with skeleton, skin and embedded textures");
             ui.checkbox(&mut o.formats.obj, "OBJ").on_hover_text("OBJ + MTL, no skeleton");
             ui.checkbox(&mut o.formats.xmodel_export, "XMODEL_EXPORT").on_hover_text("Version 6 text format of the CoD modding tools");
+            ui.checkbox(&mut o.formats.xanim_export, "XANIM_EXPORT").on_hover_text("Version 3 text animation format of the CoD modding tools");
             ui.checkbox(&mut o.formats.semodel, "SEModel").on_hover_text("SE-Tools binary model, in centimetres");
             ui.checkbox(&mut o.formats.cast, "Cast").on_hover_text("Cast (.cast) with the skeleton, skin weights, materials and the animations named below: imports into Blender 3.6+ and Maya through dtzxporter's Cast add-on, in centimetres");
+            ui.checkbox(&mut o.formats.separate_cast_anims, "separate Cast anims").on_hover_text("Write each animation as its own xanim/<name>.cast instead of bundling into the model .cast");
             ui.checkbox(&mut o.images, "textures");
             ui.checkbox(&mut o.formats.seanim, "SEAnim").on_hover_text("Also write the animations named below as xanim/<name>.seanim, and into the glTF");
+        });
+        ui.horizontal_wrapped(|ui| {
+            let o = &mut self.export_options;
+            ui.label("img:");
+            egui::ComboBox::from_id_salt("export_img_fmt")
+                .selected_text(o.image_format.label())
+                .show_ui(ui, |ui| {
+                    for (fmt, label) in ImageFormat::ALL {
+                        ui.selectable_value(&mut o.image_format, fmt, label);
+                    }
+                });
+            ui.label("normals:");
+            egui::ComboBox::from_id_salt("export_norm_fix")
+                .selected_text(NormalFix::ALL.iter().find(|(n, _)| *n == o.normal_fix).map_or("", |(_, l)| *l))
+                .show_ui(ui, |ui| {
+                    for (nf, label) in NormalFix::ALL {
+                        ui.selectable_value(&mut o.normal_fix, nf, label);
+                    }
+                });
+            ui.label("pack:");
+            egui::ComboBox::from_id_salt("export_tex_pack")
+                .selected_text(TexturePackMode::ALL.iter().find(|(p, _)| *p == o.texture_pack).map_or("", |(_, l)| *l))
+                .show_ui(ui, |ui| {
+                    for (pm, label) in TexturePackMode::ALL {
+                        ui.selectable_value(&mut o.texture_pack, pm, label);
+                    }
+                });
         });
         ui.horizontal_wrapped(|ui| {
             let o = &mut self.export_options;
@@ -432,13 +660,13 @@ impl ModelTab {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("animations:");
-            ui.add(egui::TextEdit::singleline(&mut self.export_anims).hint_text("names, or prefix* (comma separated)").desired_width(260.0)).on_hover_text("Found by reading the game's zones (about 15 seconds); leave empty for none");
+            ui.add(egui::TextEdit::singleline(&mut self.export_anims).hint_text("names, or prefix* (comma separated)").desired_width(260.0)).on_hover_text("Found by reading the game's zones; leave empty for none");
         });
         ui.horizontal_wrapped(|ui| {
-            let any = self.export_options.formats.glb || self.export_options.formats.obj || self.export_options.formats.xmodel_export || self.export_options.formats.semodel || self.export_options.formats.cast;
+            let any = self.export_options.formats.glb || self.export_options.formats.obj || self.export_options.formats.xmodel_export || self.export_options.formats.xanim_export || self.export_options.formats.semodel || self.export_options.formats.cast || self.export_options.formats.separate_cast_anims;
             let busy = self.export_rx.is_some();
-            let ready = self.model.is_some() && self.selected.is_some() && any && !busy;
-            if ui.add_enabled(ready, egui::Button::new("Export model...").small()).on_hover_text("Writes xmodel/ and images/ folders under the folder you pick").clicked() {
+            let ready = self.model.is_some() && (self.selected.is_some() || self.zone_selected.is_some()) && any && !busy;
+            if ui.add_enabled(ready, egui::Button::new("Export model...").small()).on_hover_text("Writes xmodel/, xanim/ and images/ folders under the folder you pick").clicked() {
                 self.export_selected();
             }
             if let Some((ok, m)) = &self.export_message {
@@ -448,10 +676,17 @@ impl ModelTab {
     }
 
     fn export_selected(&mut self) {
-        let (Some(cat), Some(sel), Some(model)) = (self.catalog.clone(), self.selected, self.model.clone()) else { return };
-        let Some(dir) = rfd::FileDialog::new().set_title("Export folder").pick_folder() else { return };
-        let file = cat.entries[sel].name.clone();
-        let em = crate::export::ExportModel::from_streamed(&model, self.index.as_deref(), &file);
+        let em = if let (Some(cat), Some(sel), Some(model)) = (self.catalog.clone(), self.selected, self.model.clone()) {
+            let file = cat.entries[sel].name.clone();
+            crate::export::ExportModel::from_streamed(&model, self.index.as_deref(), &file)
+        } else if let Some(zsel) = self.zone_selected {
+            let Some(zm) = self.zone_models.get(zsel) else { return };
+            zm.to_export_model(0)
+        } else {
+            return;
+        };
+        let Some(base) = rfd::FileDialog::new().set_title("Export model (a folder named after the model is created inside)").pick_folder() else { return };
+        let dir = crate::export::named_dir(&base, &em.name);
         let (opts, images, root) = (self.export_options.clone(), self.images.clone(), self.root.clone());
         let names: Vec<String> = self.export_anims.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -462,7 +697,7 @@ impl ModelTab {
                 let (mut anims, mut notes) = (Vec::new(), String::new());
                 if !names.is_empty() {
                     let root = root.ok_or_else(|| anyhow::anyhow!("no game folder"))?;
-                    let (found, problems) = crate::export::find_animations(&root, &names)?;
+                    let (found, problems) = crate::export::weapon::find_animations_any(&root, &names)?;
                     notes = format!("; {} animation(s){}", found.len(), if problems.is_empty() { String::new() } else { format!(", {} could not be decoded", problems.len()) });
                     anims = found;
                 }
@@ -533,33 +768,80 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
                 self.uploaded = true;
             }
         }
-        egui::Panel::left("model_list").resizable(true).default_size(320.0).show(ui, |ui| self.list(ui));
-        egui::Panel::right("model_info").resizable(true).default_size(270.0).show(ui, |ui| self.info(ui));
+        egui::Panel::left("model_list").resizable(true).default_size(320.0).show(ui, |ui| crate::app::fixed_panel_ui(ui, |ui| self.list(ui)));
+        egui::Panel::right("model_info").resizable(true).default_size(270.0).show(ui, |ui| crate::app::fixed_panel_ui(ui, |ui| self.info(ui)));
         egui::CentralPanel::default().show(ui, |ui| self.view(ui));
     }
 
     fn list(&mut self, ui: &mut egui::Ui) {
-        let Some(cat) = self.catalog.clone() else {
-            ui.add_space(8.0);
-            ui.label("No `models` folder found. Choose the game folder (it contains main/models).");
+        if let Some(cat) = self.catalog.clone() {
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("search models…").desired_width(f32::INFINITY));
+            ui.weak(format!("{} of {} models", self.visible.len(), cat.entries.len()));
+            let many = cat.providers.len() > 1;
+            let mut clicked = None;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, self.visible.len(), |ui, range| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                for i in range {
+                    let ei = self.visible[i];
+                    let e = &cat.entries[ei];
+                    let text = if many { format!("{}   {} KiB · {}", e.name, e.size.div_ceil(1024), cat.providers[e.provider].label()) } else { format!("{}   {} KiB", e.name, e.size.div_ceil(1024)) };
+                    if ui.selectable_label(self.selected == Some(ei), text).clicked() {
+                        clicked = Some(ei);
+                    }
+                }
+            });
+            if let Some(ei) = clicked {
+                self.select(ei);
+            }
             return;
-        };
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("search models…").desired_width(f32::INFINITY));
-        ui.weak(format!("{} of {} models", self.visible.len(), cat.entries.len()));
-        let many = cat.providers.len() > 1;
+        }
+
+        // Fallback: zone-embedded models for IW3/IW4/IW5/T6
+        if self.zone_models.is_empty() {
+            ui.add_space(8.0);
+            let can_scan = self.root.as_deref().and_then(crate::export::weapon::detect_game_kind).is_some_and(|k| k != crate::export::weapon::GameKind::CoDol);
+            if self.zone_models_rx.is_some() {
+                let d = self.zone_models_progress.0.load(Ordering::Relaxed);
+                let t = self.zone_models_progress.1.load(Ordering::Relaxed);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if t > 0 { format!("Scanning zones {d}/{t}…") } else { "Scanning zones…".into() });
+                });
+            } else if can_scan {
+                ui.label("Models live inside the game's .ff zones.");
+                if ui.button("Scan zone models").clicked() {
+                    self.scan_zone_models();
+                }
+            } else {
+                ui.label("No `models` folder found. Choose a game folder.");
+            }
+            return;
+        }
+
+        let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row_size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Rescan").clicked() {
+                self.scan_zone_models();
+            }
+            let w = (ui.available_width() - 2.0).max(40.0);
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("search zone models…").desired_width(w));
+        });
+        ui.weak(format!("{} of {} zone models", self.visible.len(), self.zone_models.len()));
         let mut clicked = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, self.visible.len(), |ui, range| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for i in range {
-                let ei = self.visible[i];
-                let e = &cat.entries[ei];
-                let text = if many { format!("{}   {} KiB · {}", e.name, e.size.div_ceil(1024), cat.providers[e.provider].label()) } else { format!("{}   {} KiB", e.name, e.size.div_ceil(1024)) };
-                if ui.selectable_label(self.selected == Some(ei), text).clicked() {
-                    clicked = Some(ei);
+                let mi = self.visible[i];
+                let m = &self.zone_models[mi];
+                let tris: usize = m.lods.first().map(|l| l.parts.iter().map(|p| p.faces.len()).sum()).unwrap_or(0);
+                let text = format!("{}   {} tris · {}", m.name, tris, m.zone);
+                if ui.selectable_label(self.zone_selected == Some(mi), text).clicked() {
+                    clicked = Some(mi);
                 }
             }
         });
-        if let Some(ei) = clicked {
-            self.select(ei);
+        if let Some(mi) = clicked {
+            self.select_zone_model(mi);
         }
     }
 
@@ -576,8 +858,8 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
             }
             return;
         };
-        ui.horizontal(|ui| {
-            ui.heading(&m.name);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&m.name).heading()).wrap());
             if ui.button("Copy name").clicked() {
                 ui.ctx().copy_text(m.name.clone());
             }

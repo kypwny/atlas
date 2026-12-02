@@ -9,7 +9,7 @@
 
 use super::schema_walk::{Game, View, WalkReport, ZoneImage, walk_with};
 use crate::anim::{Animation, RawAnim, RawDelta};
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 /// One animation of a zone: the decoded tracks, or why they could not be decoded.
 #[derive(Debug)]
@@ -21,7 +21,7 @@ pub struct T6Anim {
     pub streamed: bool,
 }
 
-fn raw_of(v: &View, hdr: u32, strings: &[String]) -> Option<(RawAnim, bool)> {
+fn raw_of(v: &View, hdr: u32, strings: &[String]) -> Option<(RawAnim, bool, u32)> {
     let m = |n: &str| v.member("XAnimParts", n);
     let u16f = |n: &str| v.u16(hdr + m(n)?);
     let name = v.cstr(v.ptr(hdr + m("name")?)?)?;
@@ -31,7 +31,8 @@ fn raw_of(v: &View, hdr: u32, strings: &[String]) -> Option<(RawAnim, bool)> {
     let notify_count = v.u8(hdr + m("notifyCount")?)? as u32;
     let asset_type = v.u8(hdr + m("assetType")?)?;
     let framerate = v.f32(hdr + m("framerate")?)?;
-    let streamed = v.u32(hdr + m("streamedFileSize")?)? != 0;
+    let streamed_size = v.u32(hdr + m("streamedFileSize")?)?;
+    let streamed = streamed_size != 0;
     // the header in the layout RawAnim::decode reads
     let mut header = vec![0u8; 88];
     header[14..16].copy_from_slice(&num_frames.to_le_bytes());
@@ -124,7 +125,7 @@ fn raw_of(v: &View, hdr: u32, strings: &[String]) -> Option<(RawAnim, bool)> {
             raw.delta[i] = Some(d);
         }
     }
-    Some((raw, streamed))
+    Some((raw, streamed, streamed_size))
 }
 
 /// Reads every animation of a zone.
@@ -135,9 +136,13 @@ pub fn read_anims(zone: &ZoneImage) -> (Vec<T6Anim>, WalkReport) {
             return;
         }
         let strings = v.script_strings();
-        if let Some((raw, streamed)) = raw_of(v, hdr, &strings) {
+        if let Some((raw, streamed, streamed_size)) = raw_of(v, hdr, &strings) {
             let bone_count = raw.bone_names.len();
-            let anim = raw.decode().map_err(|e| format!("{e:#}"));
+            let anim = if streamed && raw.data_byte.is_empty() && raw.data_short.is_empty() && raw.data_int.is_empty() && raw.indices.is_empty() {
+                Err(format!("streamed T6 animation ({streamed_size} bytes; keyframes are not embedded in the zone)"))
+            } else {
+                raw.decode().map_err(|e| format!("{e:#}"))
+            };
             out.push(T6Anim { name: raw.name, anim, bone_count, streamed });
         }
     };
@@ -147,8 +152,6 @@ pub fn read_anims(zone: &ZoneImage) -> (Vec<T6Anim>, WalkReport) {
 
 /// Opens a Black Ops II fastfile and reads its animations.
 pub fn read_anims_file(path: &std::path::Path) -> Result<(Vec<T6Anim>, WalkReport)> {
-    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
-    let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let zone = ZoneImage::open(Game::T6, &name, &bytes).with_context(|| format!("opening {}", path.display()))?;
+    let zone = ZoneImage::open_shared(Game::T6, path)?;
     Ok(read_anims(&zone))
 }

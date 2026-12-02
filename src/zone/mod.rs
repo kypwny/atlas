@@ -23,8 +23,19 @@ pub mod const_zone;
 pub mod export;
 pub mod fastfile;
 pub mod hq;
+pub mod h2;
+pub mod iw_assets;
+pub mod iw_world;
+pub mod iw6;
+pub mod iw6_assets;
+pub mod iw6_walk;
+pub mod iw6_world;
 pub mod iw7;
+pub mod iw7_assets;
+pub mod iw7_walk;
+pub mod iw7_world;
 pub mod s1;
+pub mod s2;
 pub mod export_map;
 pub mod mapsrc;
 pub mod mapscene;
@@ -35,6 +46,7 @@ pub mod worldwrite;
 pub mod terrain;
 pub mod replay;
 pub mod stock;
+pub mod t4_t5;
 pub mod t6;
 pub mod t6_anims;
 pub mod t6_models;
@@ -51,7 +63,73 @@ pub mod writer;
 mod replay_more;
 mod replay_world;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+
+/// Total inflated bytes the shared zone cache keeps alive for reuse across `Zone::open_shared`
+/// and `schema_walk::ZoneImage::open_shared`.
+const ZONE_CACHE_BUDGET: usize = 768 << 20;
+
+enum SharedZone {
+    Codol(std::sync::Arc<Zone>),
+    Schema(schema_walk::Game, std::sync::Arc<schema_walk::ZoneImage>),
+}
+
+impl SharedZone {
+    fn bytes(&self) -> usize {
+        match self {
+            SharedZone::Codol(z) => z.data.len(),
+            SharedZone::Schema(_, z) => z.image.len(),
+        }
+    }
+}
+
+struct CacheEntry {
+    path: std::path::PathBuf,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    zone: SharedZone,
+}
+
+static ZONE_CACHE: std::sync::Mutex<Vec<CacheEntry>> = std::sync::Mutex::new(Vec::new());
+
+fn file_stamp(path: &std::path::Path) -> Result<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).with_context(|| path.display().to_string())?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok((canon, meta.len(), meta.modified().ok()))
+}
+
+fn insert_cached(cache: &mut Vec<CacheEntry>, entry: CacheEntry, budget: usize) {
+    cache.retain(|e| e.path != entry.path);
+    cache.push(entry);
+    let mut total: usize = cache.iter().map(|e| e.zone.bytes()).sum();
+    while cache.len() > 1 && total > budget {
+        total -= cache.remove(0).zone.bytes();
+    }
+}
+
+pub(crate) fn open_schema_shared(game: schema_walk::Game, path: &std::path::Path) -> Result<std::sync::Arc<schema_walk::ZoneImage>> {
+    let (canon, len, mtime) = file_stamp(path)?;
+    {
+        let mut c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = c.iter().position(|e| {
+            e.path == canon && e.len == len && e.mtime == mtime && matches!(&e.zone, SharedZone::Schema(g, _) if *g == game)
+        }) {
+            let hit = c.remove(i);
+            let SharedZone::Schema(_, ref z) = hit.zone else { unreachable!() };
+            let out = z.clone();
+            c.push(hit);
+            return Ok(out);
+        }
+    }
+    let bytes = std::fs::read(&canon).with_context(|| path.display().to_string())?;
+    let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let zone = std::sync::Arc::new(
+        schema_walk::ZoneImage::open(game, &stem, &bytes).with_context(|| format!("opening {}", path.display()))?,
+    );
+    let mut c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    insert_cached(&mut c, CacheEntry { path: canon, len, mtime, zone: SharedZone::Schema(game, zone.clone()) }, ZONE_CACHE_BUDGET);
+    Ok(zone)
+}
 
 pub fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
@@ -132,6 +210,30 @@ impl Zone {
         Zone::from_image(o.version, o.image)
     }
 
+    /// Like [`Zone::open`], but shares one inflated image between callers. Entries are keyed by path, size and
+    /// modification time (a changed file is re-read) and the least recently used go once the total passes
+    /// `ZONE_CACHE_BUDGET` bytes. The newest entry is always kept, however large.
+    pub fn open_shared(path: &std::path::Path, key: &fastfile::ArchiveKey) -> Result<std::sync::Arc<Zone>> {
+        let (canon, len, mtime) = file_stamp(path)?;
+        {
+            let mut c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = c.iter().position(|e| {
+                e.path == canon && e.len == len && e.mtime == mtime && matches!(e.zone, SharedZone::Codol(_))
+            }) {
+                let hit = c.remove(i);
+                let SharedZone::Codol(ref z) = hit.zone else { unreachable!() };
+                let out = z.clone();
+                c.push(hit);
+                return Ok(out);
+            }
+        }
+        // inflate outside the lock so other zones can load meanwhile
+        let zone = std::sync::Arc::new(Zone::open(&canon, key)?);
+        let mut c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        insert_cached(&mut c, CacheEntry { path: canon, len, mtime, zone: SharedZone::Codol(zone.clone()) }, ZONE_CACHE_BUDGET);
+        Ok(zone)
+    }
+
     /// Script strings in order; `None` for entries that reference another zone's pool.
     pub fn script_strings(&self) -> Vec<Option<String>> {
         let mut pos = 0x38 + self.string_count * 4;
@@ -147,5 +249,70 @@ impl Zone {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    fn synthetic_iw3_fastfile(image_len: usize) -> Vec<u8> {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        enc.write_all(&vec![0u8; image_len.max(64)]).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut raw = b"IWffu100".to_vec();
+        raw.extend_from_slice(&5u32.to_le_bytes());
+        raw.extend_from_slice(&compressed);
+        raw
+    }
+
+    #[test]
+    fn shared_cache_reuses_unchanged_zones_and_reloads_modified_ones() {
+        let path = std::env::temp_dir().join(format!("atlas-zone-cache-{}.ff", std::process::id()));
+        std::fs::write(&path, synthetic_iw3_fastfile(64)).unwrap();
+
+        let first = schema_walk::ZoneImage::open_shared(schema_walk::Game::Iw3, &path).unwrap();
+        let second = schema_walk::ZoneImage::open_shared(schema_walk::Game::Iw3, &path).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "second open should share the cached Arc");
+
+        std::fs::write(&path, synthetic_iw3_fastfile(128)).unwrap();
+        let third = schema_walk::ZoneImage::open_shared(schema_walk::Game::Iw3, &path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third), "modified file should reload");
+        assert_eq!(third.image.len(), 128);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lru_evicts_oldest_entries_above_budget_but_keeps_newest() {
+        let entry = |name: &str, size: usize| CacheEntry {
+            path: std::path::PathBuf::from(name),
+            len: size as u64,
+            mtime: None,
+            zone: SharedZone::Schema(
+                schema_walk::Game::Iw3,
+                Arc::new(schema_walk::ZoneImage {
+                    name: name.into(),
+                    image: vec![0u8; size],
+                    block_sizes: Vec::new(),
+                }),
+            ),
+        };
+        let mut cache = Vec::new();
+        insert_cached(&mut cache, entry("a.ff", 100), 250);
+        insert_cached(&mut cache, entry("b.ff", 100), 250);
+        assert_eq!(cache.len(), 2);
+
+        // Adding 100 pushes total to 300 > 250, evicting oldest ("a.ff").
+        insert_cached(&mut cache, entry("c.ff", 100), 250);
+        let paths: Vec<_> = cache.iter().map(|e| e.path.to_str().unwrap()).collect();
+        assert_eq!(paths, vec!["b.ff", "c.ff"]);
+
+        // Even an entry larger than the budget stays as the sole entry.
+        insert_cached(&mut cache, entry("huge.ff", 500), 250);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].path.to_str().unwrap(), "huge.ff");
     }
 }

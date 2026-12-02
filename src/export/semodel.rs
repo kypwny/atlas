@@ -212,7 +212,7 @@ impl SeModel {
         o.extend(20u16.to_le_bytes());
         let has_bones = !self.bones.is_empty();
         let data = (has_bones as u8) | 2 | ((!self.materials.is_empty()) as u8) << 2;
-        let mesh_flags = 1 | 2 | 8 * (self.meshes.iter().any(|m| !m.weights.is_empty()) as u8) | 4 * (self.meshes.iter().any(|m| !m.colors.is_empty()) as u8);
+        let mesh_flags = 1 | 2 | (8 * (self.meshes.iter().any(|m| !m.weights.is_empty()) as u8)) | (4 * (self.meshes.iter().any(|m| !m.colors.is_empty()) as u8));
         o.extend([data, 3, mesh_flags]);
         for n in [self.bones.len(), self.meshes.len(), self.materials.len()] {
             o.extend((n as u32).to_le_bytes());
@@ -291,6 +291,11 @@ impl SeModel {
 /// Converts an export model to SEModel. SE-Tools expect centimetres, so positions are multiplied by `scale`
 /// (2.54 turns the game's inches into centimetres, which is what the reference dumps use); axes are unchanged.
 pub fn from_export(model: &super::ExportModel, scale: f32) -> SeModel {
+    from_export_with_ext(model, scale, "png")
+}
+
+/// Like [`from_export`], using `image_ext` for texture file paths under `images\`.
+pub fn from_export_with_ext(model: &super::ExportModel, scale: f32, image_ext: &str) -> SeModel {
     let bones = model.bones_or_default();
     let sc = |p: [f32; 3]| [p[0] * scale, p[1] * scale, p[2] * scale];
     let mut out = SeModel {
@@ -299,7 +304,12 @@ pub fn from_export(model: &super::ExportModel, scale: f32) -> SeModel {
     };
     for part in &model.parts {
         let skin = part.weights.iter().map(|w| w.len()).max().unwrap_or(1).clamp(1, 255);
-        let mut m = Mesh { uv_sets: 1, max_skin: skin as u8, positions: part.positions.iter().map(|&p| sc(p)).collect(), normals: part.normals.clone(), uvs: part.uvs.clone(), faces: part.faces.clone(), materials: vec![part.material as i32], ..Default::default() };
+        let colors = if part.colors.len() == part.positions.len() && part.colors.iter().any(|c| *c != [255; 4]) {
+            part.colors.clone()
+        } else {
+            Vec::new()
+        };
+        let mut m = Mesh { uv_sets: 1, max_skin: skin as u8, positions: part.positions.iter().map(|&p| sc(p)).collect(), normals: part.normals.clone(), uvs: part.uvs.clone(), colors, faces: part.faces.clone(), materials: vec![part.material as i32], ..Default::default() };
         for w in &part.weights {
             for k in 0..skin {
                 m.weights.push(w.get(k).map(|&(b, x)| (b, x)).unwrap_or((0, 0.0)));
@@ -307,7 +317,7 @@ pub fn from_export(model: &super::ExportModel, scale: f32) -> SeModel {
         }
         out.meshes.push(m);
     }
-    let image = |n: &Option<String>| n.as_deref().map(|n| format!("_images\\{}", super::ExportModel::image_file(n))).unwrap_or_default();
+    let image = |n: &Option<String>| n.as_deref().map(|n| format!("images\\{}", super::ExportModel::image_file_ext(n, image_ext))).unwrap_or_default();
     for m in &model.materials {
         out.materials.push(Material { name: m.name.clone(), diffuse: image(&m.textures.color), normal: image(&m.textures.normal), specular: image(&m.textures.spec) });
     }

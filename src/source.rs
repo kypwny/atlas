@@ -140,17 +140,29 @@ impl Provider for IwdArchive {
     }
 }
 
-/// A Black Ops II IPAK. Images have no names there, only a hash of the name, so they are listed as `0x<hash>`;
-/// several versions of one image share a hash.
+/// A Black Ops II IPAK. Images have no names inside the IPAK itself, only a hash of the name;
+/// when opened from a game folder containing T6 `.ff` zones, `name_map` resolves those hashes to
+/// their real `GfxImage` names lazily on the background scan thread, falling back to `0x<hash>`.
 pub struct IpakArchive {
     label: String,
     ipak: crate::ipak::Ipak,
+    name_root: Option<PathBuf>,
+    name_map: Option<Arc<std::sync::OnceLock<std::collections::HashMap<u32, String>>>>,
 }
 
 impl IpakArchive {
     pub fn open(path: &Path) -> Result<Self> {
         let label = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(Self { label, ipak: crate::ipak::Ipak::open(path)? })
+        Ok(Self { label, ipak: crate::ipak::Ipak::open(path)?, name_root: None, name_map: None })
+    }
+
+    pub fn open_with_zone_names(
+        path: &Path,
+        root: PathBuf,
+        shared: Arc<std::sync::OnceLock<std::collections::HashMap<u32, String>>>,
+    ) -> Result<Self> {
+        let label = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(Self { label, ipak: crate::ipak::Ipak::open(path)?, name_root: Some(root), name_map: Some(shared) })
     }
 }
 
@@ -160,7 +172,21 @@ impl Provider for IpakArchive {
     }
 
     fn list(&self) -> Result<Vec<Listing>> {
-        Ok(self.ipak.entries.iter().enumerate().map(|(i, e)| Listing { name: format!("0x{:08x}", e.name_hash), key: i.to_string(), size: e.size as u64 }).collect())
+        let resolved = self.name_map.as_ref().zip(self.name_root.as_ref()).map(|(lock, root)| {
+            lock.get_or_init(|| crate::zone::t6_models::collect_image_names(root))
+        });
+        Ok(self
+            .ipak
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let name = resolved
+                    .and_then(|m| m.get(&e.name_hash).cloned())
+                    .unwrap_or_else(|| format!("0x{:08x}", e.name_hash));
+                Listing { name, key: i.to_string(), size: e.size as u64 }
+            })
+            .collect())
     }
 
     fn read(&self, key: &str) -> Result<Vec<u8>> {
@@ -174,6 +200,83 @@ impl Provider for IpakArchive {
     }
 }
 
+/// Inline (embedded `GfxImageLoadDef` / X360 physical) images extracted from IW3, IW4, IW5, T6, or NX1 fastfiles.
+/// Loaded lazily inside [`Provider::list`] on the background scan thread.
+pub struct ZoneImageProvider {
+    label: String,
+    zones: Vec<PathBuf>,
+    cache: std::sync::OnceLock<Vec<crate::zone::iw_assets::InlineZoneImage>>,
+}
+
+impl ZoneImageProvider {
+    pub fn new(label: impl Into<String>, zones: Vec<PathBuf>) -> Self {
+        Self { label: label.into(), zones, cache: std::sync::OnceLock::new() }
+    }
+
+    fn images(&self) -> &[crate::zone::iw_assets::InlineZoneImage] {
+        self.cache.get_or_init(|| {
+            use crate::zone::fastfile::{self, Family};
+            use crate::zone::schema_walk::Game;
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for p in &self.zones {
+                let mut magic = [0u8; 4];
+                let list = if File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"NXff" {
+                    crate::zone::iw_assets::read_nx1_inline_images(p).unwrap_or_default()
+                } else if let Ok(pk) = fastfile::peek(p) {
+                    if pk.big_endian {
+                        continue;
+                    }
+                    let game = match (pk.family, pk.version) {
+                        (Family::Iw, 5) => Some(Game::Iw3),
+                        (Family::Iw, fastfile::VERSION_T4) => Some(Game::T4),
+                        (Family::Iw, 276) => Some(Game::Iw4),
+                        (Family::Iw, fastfile::VERSION_T5) => Some(Game::T5),
+                        (Family::Iw, 1) => Some(Game::Iw5),
+                        (Family::Treyarch, fastfile::VERSION_BO2) => Some(Game::T6),
+                        _ => None,
+                    };
+                    game.and_then(|g| crate::zone::iw_assets::read_inline_images(g, p).ok()).unwrap_or_default()
+                } else {
+                    continue;
+                };
+                for img in list {
+                    if seen.insert(img.name.clone()) {
+                        out.push(img);
+                    }
+                }
+            }
+            out
+        })
+    }
+}
+
+impl Provider for ZoneImageProvider {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn list(&self) -> Result<Vec<Listing>> {
+        Ok(self
+            .images()
+            .iter()
+            .enumerate()
+            .map(|(i, img)| Listing { name: img.name.clone(), key: i.to_string(), size: img.iwi_bytes.len() as u64 })
+            .collect())
+    }
+
+    fn read(&self, key: &str) -> Result<Vec<u8>> {
+        let idx: usize = key.parse()?;
+        self.images().get(idx).map(|img| img.iwi_bytes.clone()).context("no such inline zone image")
+    }
+
+    fn read_head(&self, key: &str, n: usize) -> Result<Vec<u8>> {
+        let idx: usize = key.parse()?;
+        let img = self.images().get(idx).context("no such inline zone image")?;
+        Ok(img.iwi_bytes[..n.min(img.iwi_bytes.len())].to_vec())
+    }
+}
+
 /// Finds image sources under a game folder (or a folder inside one).
 ///
 /// Looks at the folder itself and at `main`, `hires` and `raw` below it for an
@@ -181,6 +284,7 @@ impl Provider for IpakArchive {
 pub fn discover(root: &Path) -> Vec<Arc<dyn Provider>> {
     let mut found: Vec<Arc<dyn Provider>> = Vec::new();
     let mut seen = HashSet::new();
+    let t6_names = Arc::new(std::sync::OnceLock::new());
     let mut dirs = vec![root.to_path_buf()];
     for sub in ["main", "hires", "raw", "zone", "zone/all"] {
         dirs.push(root.join(sub));
@@ -209,7 +313,7 @@ pub fn discover(root: &Path) -> Vec<Arc<dyn Provider>> {
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iwd")))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iwd") || x.eq_ignore_ascii_case("pk3")))
             .collect();
         iwds.sort();
         for p in iwds {
@@ -238,9 +342,73 @@ pub fn discover(root: &Path) -> Vec<Arc<dyn Provider>> {
             if !seen.insert(canon) {
                 continue;
             }
-            match IpakArchive::open(&p) {
+            match IpakArchive::open_with_zone_names(&p, root.to_path_buf(), Arc::clone(&t6_names)) {
                 Ok(a) => found.push(Arc::new(a)),
                 Err(e) => eprintln!("skipping {}: {e:#}", p.display()),
+            }
+        }
+    }
+    // Inline zone textures (embedded GfxImageLoadDef / NX1 physical pixels) and IW6 (DXGI + .pak):
+    let all_zones = crate::zone::export::survey_files(root);
+    if !all_zones.is_empty() {
+        let is_core = |p: &Path| {
+            let n = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            n.starts_with("code_pre_gfx")
+                || n.starts_with("code_post_gfx")
+                || n.starts_with("code_nvidia")
+                || n.starts_with("common")
+                || n.starts_with("ui")
+                || n.starts_with("patch")
+                || n.starts_with("mp_menus")
+        };
+        let mut iw6_zones = Vec::new();
+        let mut iw7_zones = Vec::new();
+        let mut legacy_zones = Vec::new();
+        for p in all_zones {
+            match crate::zone::fastfile::peek(&p) {
+                Ok(pk) if !pk.big_endian && pk.family == crate::zone::fastfile::Family::Iw && pk.version == crate::zone::iw6::VERSION_IW6 => {
+                    iw6_zones.push(p);
+                }
+                Ok(pk) if !pk.big_endian && pk.family == crate::zone::fastfile::Family::Iw && pk.version == crate::zone::iw7::VERSION_IW7 => {
+                    iw7_zones.push(p);
+                }
+                _ => legacy_zones.push(p),
+            }
+        }
+        if !iw6_zones.is_empty() {
+            let picked_iw6: Vec<PathBuf> = if iw6_zones.len() <= 24 {
+                iw6_zones
+            } else {
+                let core: Vec<PathBuf> = iw6_zones.iter().filter(|p| is_core(p)).cloned().collect();
+                if core.is_empty() { iw6_zones.into_iter().take(24).collect() } else { core }
+            };
+            found.push(Arc::new(crate::zone::iw6_assets::Iw6ImageProvider::new(
+                "iw6 zones + pak",
+                root.to_path_buf(),
+                picked_iw6,
+            )));
+        }
+        if !iw7_zones.is_empty() {
+            let picked_iw7: Vec<PathBuf> = if iw7_zones.len() <= 24 {
+                iw7_zones
+            } else {
+                let core: Vec<PathBuf> = iw7_zones.iter().filter(|p| is_core(p)).cloned().collect();
+                if core.is_empty() { iw7_zones.into_iter().take(24).collect() } else { core }
+            };
+            found.push(Arc::new(crate::zone::iw7_assets::Iw7ImageProvider::new(
+                "iw7 zones + pak",
+                root.to_path_buf(),
+                picked_iw7,
+            )));
+        }
+        if !legacy_zones.is_empty() {
+            let picked: Vec<PathBuf> = if found.is_empty() {
+                legacy_zones
+            } else {
+                legacy_zones.into_iter().filter(|p| is_core(p)).collect()
+            };
+            if !picked.is_empty() {
+                found.push(Arc::new(ZoneImageProvider::new("zone inline", picked)));
             }
         }
     }

@@ -17,6 +17,8 @@ const SKELETON: u32 = 0x6C656B73;
 const BONE: u32 = 0x656E6F62;
 const ANIMATION: u32 = 0x6D696E61;
 const CURVE: u32 = 0x76727563;
+const NOTETRACK: u32 = 0x6B72746E;
+const CURVE_MODE_OVERRIDE: u32 = 0x564F4D43;
 const MATERIAL: u32 = 0x6C74616D;
 const FILE: u32 = 0x656C6966;
 const METADATA: u32 = 0x6174656D;
@@ -41,6 +43,7 @@ impl Prop {
     fn u32s(name: &'static str, v: &[u32]) -> Prop {
         Prop { name, code: "i", length: v.len() as u32, data: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
     }
+    #[allow(dead_code)]
     fn u16s(name: &'static str, v: &[u16]) -> Prop {
         Prop { name, code: "h", length: v.len() as u32, data: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
     }
@@ -121,7 +124,7 @@ fn file(bytes: &[Node]) -> Vec<u8> {
     out
 }
 
-fn model_node(model: &ExportModel, scale: f32, h: &mut Hashes) -> Node {
+fn model_node(model: &ExportModel, scale: f32, image_ext: &str, h: &mut Hashes) -> Node {
     let s = |p: [f32; 3]| p.map(|c| c * scale);
     let mut node = Node { id: MODEL, hash: h.next(), props: vec![Prop::string("n", &model.name)], children: Vec::new() };
     if !model.bones.is_empty() {
@@ -149,10 +152,23 @@ fn model_node(model: &ExportModel, scale: f32, h: &mut Hashes) -> Node {
         let hash = h.next();
         material_hashes.push(hash);
         let mut mat = Node { id: MATERIAL, hash, props: vec![Prop::string("n", &m.name), Prop::string("t", "pbr")], children: Vec::new() };
-        for (slot, image) in [("albedo", &m.textures.color), ("normal", &m.textures.normal), ("specular", &m.textures.spec)] {
+        for (slot, image) in [
+            ("albedo", &m.textures.color),
+            ("normal", &m.textures.normal),
+            ("specular", &m.textures.spec),
+            ("gloss", &m.textures.gloss),
+            ("ao", &m.textures.ao),
+            ("emissive", &m.textures.emissive),
+            ("detail", &m.textures.detail),
+        ] {
             if let Some(name) = image {
                 let f = h.next();
-                mat.children.push(Node { id: FILE, hash: f, props: vec![Prop::string("p", &format!("../images/{}", ExportModel::image_file(name.trim_start_matches(','))))], children: Vec::new() });
+                mat.children.push(Node {
+                    id: FILE,
+                    hash: f,
+                    props: vec![Prop::string("p", &format!("../images/{}", ExportModel::image_file_ext(name.trim_start_matches(','), image_ext)))],
+                    children: Vec::new(),
+                });
                 mat.props.push(Prop::u64(slot, f));
             }
         }
@@ -167,9 +183,19 @@ fn model_node(model: &ExportModel, scale: f32, h: &mut Hashes) -> Node {
         if p.normals.len() == p.positions.len() {
             props.push(Prop::vec("vn", "3v", &p.normals));
         }
+        if p.colors.len() == p.positions.len() && p.colors.iter().any(|c| *c != [255; 4]) {
+            let packed: Vec<u32> = p.colors.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            props.push(Prop::u32s("c0", &packed));
+            props.push(Prop::bytes("cl", &[1]));
+        }
         if p.uvs.len() == p.positions.len() {
-            props.push(Prop::vec("u0", "2v", &p.uvs.iter().map(|uv| [uv[0], uv[1]]).collect::<Vec<_>>()));
-            props.push(Prop::bytes("ul", &[1]));
+            props.push(Prop::vec("u0", "2v", &p.uvs));
+            if p.uvs1.len() == p.positions.len() {
+                props.push(Prop::vec("u1", "2v", &p.uvs1));
+                props.push(Prop::bytes("ul", &[2]));
+            } else {
+                props.push(Prop::bytes("ul", &[1]));
+            }
         }
         // the game winds its triangles clockwise; Cast wants counter-clockwise
         let faces: Vec<u32> = p.faces.iter().flat_map(|f| [f[0], f[2], f[1]]).collect();
@@ -195,15 +221,25 @@ fn model_node(model: &ExportModel, scale: f32, h: &mut Hashes) -> Node {
     node
 }
 
-fn animation_node(a: &SeAnim, h: &mut Hashes) -> Node {
-    // type 4 (Black Ops II): rotations replace the bone's, locations are offsets from its bind pose
-    let loc_mode = if a.anim_type == 4 { "relative" } else { "" };
-    let mode = match a.anim_type {
+fn mode_name(t: u8) -> &'static str {
+    match t {
         1 => "additive",
         0 | 4 => "absolute",
         _ => "relative",
-    };
-    let mut node = Node { id: ANIMATION, hash: h.next(), props: vec![Prop::float("fr", a.frame_rate), Prop::bytes("lo", &[a.looped as u8])], children: Vec::new() };
+    }
+}
+
+fn animation_node(a: &SeAnim, h: &mut Hashes) -> Node {
+    // type 4 (Black Ops II): rotations replace the bone's, locations are offsets from its bind pose
+    let loc_mode = if a.anim_type == 4 { "relative" } else { "" };
+    let mode = mode_name(a.anim_type);
+    let mut props = Vec::new();
+    if !a.name.is_empty() {
+        props.push(Prop::string("n", &a.name));
+    }
+    props.push(Prop::float("fr", a.frame_rate));
+    props.push(Prop::bytes("lo", &[a.looped as u8]));
+    let mut node = Node { id: ANIMATION, hash: h.next(), props, children: Vec::new() };
     let mut curve = |bone: &str, key: &'static str, frames: Vec<u32>, value: Prop, mode: &str| {
         node.children.push(Node {
             id: CURVE,
@@ -227,16 +263,53 @@ fn animation_node(a: &SeAnim, h: &mut Hashes) -> Node {
             }
         }
     }
+    for &(bone_idx, mod_type) in &a.modifiers {
+        if let Some(bone) = a.bones.get(bone_idx as usize) {
+            node.children.push(Node {
+                id: CURVE_MODE_OVERRIDE,
+                hash: h.next(),
+                props: vec![
+                    Prop::string("nn", &bone.name),
+                    Prop::string("m", mode_name(mod_type)),
+                    Prop::bytes("ot", &[1]),
+                    Prop::bytes("or", &[1]),
+                    Prop::bytes("os", &[1]),
+                ],
+                children: Vec::new(),
+            });
+        }
+    }
+    let mut grouped_notes: Vec<(String, Vec<u32>)> = Vec::new();
+    for (frame, name) in &a.notes {
+        if let Some(entry) = grouped_notes.iter_mut().find(|(n, _)| n == name) {
+            entry.1.push(*frame);
+        } else {
+            grouped_notes.push((name.clone(), vec![*frame]));
+        }
+    }
+    for (name, frames) in grouped_notes {
+        node.children.push(Node {
+            id: NOTETRACK,
+            hash: h.next(),
+            props: vec![Prop::string("n", &name), Prop::u32s("kb", &frames)],
+            children: Vec::new(),
+        });
+    }
     node
 }
 
 /// A `.cast` file with the model (positions multiplied by `scale`) and the given animations (already converted to bone keys in
 /// the same units). The up axis hint is Z, which is how the game stores its worlds.
 pub fn write(model: &ExportModel, animations: &[SeAnim], scale: f32) -> Vec<u8> {
+    write_with_ext(model, animations, scale, "png")
+}
+
+/// Like [`write`], using `image_ext` for texture file paths under `../images/`.
+pub fn write_with_ext(model: &ExportModel, animations: &[SeAnim], scale: f32, image_ext: &str) -> Vec<u8> {
     let mut h = Hashes(0);
     let mut root = Node { id: ROOT, hash: h.next(), props: Vec::new(), children: Vec::new() };
     root.children.push(Node { id: METADATA, hash: h.next(), props: vec![Prop::string("up", "z"), Prop::string("a", "Atlas")], children: Vec::new() });
-    root.children.push(model_node(model, scale, &mut h));
+    root.children.push(model_node(model, scale, image_ext, &mut h));
     for a in animations {
         root.children.push(animation_node(a, &mut h));
     }
@@ -247,6 +320,7 @@ pub fn write(model: &ExportModel, animations: &[SeAnim], scale: f32) -> Vec<u8> 
 pub fn write_animation(a: &SeAnim) -> Vec<u8> {
     let mut h = Hashes(0);
     let mut root = Node { id: ROOT, hash: h.next(), props: Vec::new(), children: Vec::new() };
+    root.children.push(Node { id: METADATA, hash: h.next(), props: vec![Prop::string("up", "z"), Prop::string("a", "Atlas")], children: Vec::new() });
     root.children.push(animation_node(a, &mut h));
     file(&[root])
 }
@@ -315,5 +389,59 @@ mod tests {
             assert!(found.contains(&id), "missing node {id:#x}");
         }
         assert_eq!(found.iter().filter(|&&i| i == CURVE).count(), 4, "one rotation curve and three location curves");
+    }
+
+    #[test]
+    fn emits_notetracks_curve_mode_overrides_colors_uv1_and_extra_textures() {
+        let mut model = ExportModel {
+            name: "gun".into(),
+            parts: vec![Part {
+                name: "gun_0".into(),
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                uvs1: vec![[0.5, 0.5]; 3],
+                colors: vec![[255, 128, 64, 255]; 3],
+                weights: vec![vec![(0, 1.0)]; 3],
+                faces: vec![[0, 1, 2]],
+                material: 0,
+                ..Default::default()
+            }],
+            materials: vec![ExportMaterial {
+                name: "m".into(),
+                textures: crate::modelindex::SurfaceTextures {
+                    color: Some("c".into()),
+                    gloss: Some("g".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            bones: vec![ExportBone { name: "tag_weapon".into(), parent: -1, ..Default::default() }],
+        };
+        let anim = SeAnim {
+            name: "vm_fire".into(),
+            frame_rate: 30.0,
+            frame_count: 5,
+            bones: vec![crate::export::seanim::BoneKeys { name: "tag_weapon".into(), rotation: vec![(0, [0.0, 0.0, 0.0, 1.0])], ..Default::default() }],
+            modifiers: vec![(0, 1)],
+            notes: vec![(1, "sndnt#fire".into()), (3, "sndnt#fire".into()), (4, "end".into())],
+            ..Default::default()
+        };
+        let bytes = write_with_ext(&model, &[anim.clone()], 1.0, "tga");
+        let mut found = Vec::new();
+        check(&bytes, 16, bytes.len(), 1, &mut found);
+        assert_eq!(found.iter().filter(|&&i| i == NOTETRACK).count(), 2);
+        assert_eq!(found.iter().filter(|&&i| i == CURVE_MODE_OVERRIDE).count(), 1);
+        assert_eq!(found.iter().filter(|&&i| i == FILE).count(), 2);
+        assert!(bytes.windows(b"../images/c.tga".len()).any(|w| w == b"../images/c.tga"));
+        assert!(bytes.windows(b"../images/g.tga".len()).any(|w| w == b"../images/g.tga"));
+
+        let standalone = write_animation(&anim);
+        let mut s_found = Vec::new();
+        check(&standalone, 16, standalone.len(), 1, &mut s_found);
+        assert!(s_found.contains(&METADATA));
+        assert!(s_found.contains(&ANIMATION));
+        assert_eq!(s_found.iter().filter(|&&i| i == NOTETRACK).count(), 2);
+        model.parts[0].colors.clear();
     }
 }

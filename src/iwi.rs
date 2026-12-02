@@ -248,6 +248,32 @@ impl Header {
                     len: 28,
                 })
             }
+            // Black Ops 1 (IWI v13): 48 bytes total — 4-byte tag/version, format (u8), flags (u8),
+            // three u16 dimensions, f32 gamma at +12, and eight u32 fileSizeForPicmip entries at +16..+48.
+            // Low flag bits match v6/v27: 1 no picmip, 2 no mipmaps, 4 cubemap, 8 volmap.
+            13 => {
+                if b.len() < 48 {
+                    bail!("file too short for an IWI header");
+                }
+                let raw = b[5] as u32;
+                let map_bits = if raw & 4 != 0 {
+                    1 << 16
+                } else if raw & 8 != 0 {
+                    2 << 16
+                } else {
+                    0
+                };
+                Ok(Header {
+                    version: 13,
+                    flags: (raw & 3) | map_bits,
+                    format: b[4],
+                    width: u16_at(6),
+                    height: u16_at(8),
+                    depth: u16_at(10),
+                    sizes: [u32_at(16), u32_at(20), u32_at(24), u32_at(28)],
+                    len: 48,
+                })
+            }
             // Black Ops II: format and a one-byte flag field first, then the dimensions, and eight picmip sizes.
             // Flag bits seen to matter for the data layout (checked against 13,366 + 9,767 files): 1 no picmip,
             // 2 no mipmaps, 4 cubemap. They are translated into the version 9 bit positions used elsewhere.
@@ -524,6 +550,46 @@ mod tests {
         assert_eq!(&l0.faces[0][0..4], &[3, 2, 1, 4]);
         let l1 = decode_level(&b, &h, 1).unwrap();
         assert_eq!(&l1.faces[0][0..4], &[30, 20, 10, 40]);
+    }
+
+    #[test]
+    fn parses_and_decodes_bo1_iwi_v13() {
+        // 48-byte BO1 IWI v13 header: 2x2 BGRA with mipmaps (1x1 = 4 B + 2x2 = 16 B).
+        let mut b = b"IWi\x0d".to_vec();
+        b.push(1); // format = BGRA
+        b.push(0); // flags = 2D with mipmaps
+        b.extend(2u16.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(2.2f32.to_le_bytes()); // gamma at +12
+        let sizes = [48u32 + 20, 48 + 4, 48 + 4, 48 + 4, 48 + 4, 48 + 4, 48 + 4, 48 + 4];
+        for s in sizes {
+            b.extend(s.to_le_bytes());
+        }
+        assert_eq!(b.len(), 48);
+        b.extend([10, 20, 30, 40]); // 1x1 mip
+        for _ in 0..4 {
+            b.extend([1, 2, 3, 255]); // 2x2 mip
+        }
+        let h = Header::parse(&b).unwrap();
+        assert_eq!(h.version, 13);
+        assert_eq!(h.len, 48);
+        assert_eq!((h.width, h.height, h.depth), (2, 2, 1));
+        assert_eq!(h.format(), Some(Format::Bgra));
+        assert_eq!(h.map_type(), MapType::Tex2D);
+        assert_eq!(h.mip_count(), 2);
+        assert_eq!(expected_size(&h), Some(48 + 20));
+        let l0 = decode_level(&b, &h, 0).unwrap();
+        assert_eq!(&l0.faces[0][0..4], &[3, 2, 1, 255]);
+        let l1 = decode_level(&b, &h, 1).unwrap();
+        assert_eq!(&l1.faces[0][0..4], &[30, 20, 10, 40]);
+
+        // Also check cubemap + no-mipmaps flag translation (bit 1 = no mipmaps, bit 2 = cubemap).
+        b[5] = 2 | 4;
+        let h_cube = Header::parse(&b).unwrap();
+        assert_eq!(h_cube.map_type(), MapType::Cube);
+        assert!(!h_cube.has_mipmaps());
+        assert_eq!(h_cube.face_count(), 6);
     }
 
     fn hex(s: &str) -> Vec<u8> {

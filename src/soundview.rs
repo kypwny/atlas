@@ -35,6 +35,11 @@ pub struct View {
     pub stats: Stats,
     /// Largest absolute sample in each of 600 slices, 0..1.
     pub peaks: Vec<f32>,
+    /// Per-channel peak envelopes (0..1) for stereo L/R meters; both equal `peaks` for mono sounds.
+    pub peaks_l: Vec<f32>,
+    pub peaks_r: Vec<f32>,
+    /// Per-slice RMS amplitude (0..1) aligned with `peaks` for dual-layer studio waveform rendering.
+    pub rms_slices: Vec<f32>,
     /// RMS level of each of 300 slices, in dB (floor at `FLOOR_DB`).
     pub envelope_db: Vec<f32>,
     /// Average level of `SPECTRUM_BARS` log-spaced bands from 20 Hz to Nyquist, in dB (floor at `FLOOR_DB`).
@@ -87,9 +92,16 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-/// A colour for a spectrogram value (0 quiet .. 255 loud): black, blue, magenta, orange, white.
+/// A colour for a spectrogram value (0 quiet .. 255 loud): obsidian, cobalt, orchid-magenta, amber, champagne white.
 pub fn heat(v: u8) -> [u8; 3] {
-    const STOPS: [(f32, [f32; 3]); 5] = [(0.0, [6.0, 6.0, 14.0]), (0.3, [40.0, 40.0, 170.0]), (0.55, [190.0, 40.0, 150.0]), (0.8, [250.0, 160.0, 40.0]), (1.0, [255.0, 250.0, 220.0])];
+    const STOPS: [(f32, [f32; 3]); 6] = [
+        (0.0, [9.0, 9.0, 15.0]),
+        (0.22, [28.0, 32.0, 108.0]),
+        (0.45, [122.0, 36.0, 168.0]),
+        (0.68, [224.0, 68.0, 96.0]),
+        (0.86, [252.0, 178.0, 52.0]),
+        (1.0, [255.0, 248.0, 228.0]),
+    ];
     let t = v as f32 / 255.0;
     let i = STOPS.iter().position(|s| s.0 >= t).unwrap_or(STOPS.len() - 1).max(1);
     let (a, b) = (STOPS[i - 1], STOPS[i]);
@@ -269,14 +281,39 @@ pub fn analyse(pcm: &[i16], channels: usize, rate: u32) -> Option<View> {
     }
     let mono: Vec<f32> = pcm.chunks_exact(ch).map(|f| f.iter().map(|&s| s as f32).sum::<f32>() / ch as f32 / 32768.0).collect();
 
-    // waveform: the loudest sample of each slice over all channels
+    // waveform: the loudest sample of each slice over all channels, plus per-channel peaks & RMS body
     let slices = 600usize.min(frames);
-    let peaks: Vec<f32> = (0..slices)
-        .map(|b| {
-            let (a, z) = (b * frames / slices, ((b + 1) * frames / slices).max(b * frames / slices + 1).min(frames));
-            pcm[a * ch..z * ch].iter().map(|&s| (s as i32).abs()).max().unwrap_or(0) as f32 / 32768.0
-        })
-        .collect();
+    let mut peaks = Vec::with_capacity(slices);
+    let mut peaks_l = Vec::with_capacity(slices);
+    let mut peaks_r = Vec::with_capacity(slices);
+    let mut rms_slices = Vec::with_capacity(slices);
+    for b in 0..slices {
+        let (a, z) = (b * frames / slices, ((b + 1) * frames / slices).max(b * frames / slices + 1).min(frames));
+        let (mut p_all, mut p_l, mut p_r) = (0i32, 0i32, 0i32);
+        let mut sq_sum = 0.0f64;
+        for f in a..z {
+            let base = f * ch;
+            let s0 = (pcm[base] as i32).abs();
+            p_l = p_l.max(s0);
+            p_all = p_all.max(s0);
+            if ch >= 2 {
+                let s1 = (pcm[base + 1] as i32).abs();
+                p_r = p_r.max(s1);
+                p_all = p_all.max(s1);
+                for c in 2..ch {
+                    p_all = p_all.max((pcm[base + c] as i32).abs());
+                }
+            } else {
+                p_r = p_l;
+            }
+            let m = mono[f] as f64;
+            sq_sum += m * m;
+        }
+        peaks.push(p_all as f32 / 32768.0);
+        peaks_l.push(p_l as f32 / 32768.0);
+        peaks_r.push(p_r as f32 / 32768.0);
+        rms_slices.push((sq_sum / (z - a).max(1) as f64).sqrt() as f32);
+    }
 
     // loudness
     let peak = mono.iter().fold(0f32, |m, &x| m.max(x.abs()));
@@ -369,12 +406,36 @@ pub fn analyse(pcm: &[i16], channels: usize, rate: u32) -> Option<View> {
             tail_s,
         },
         peaks,
+        peaks_l,
+        peaks_r,
+        rms_slices,
         envelope_db,
         spectrum_db,
         spectrogram,
         spec_cols: cols,
         rate,
     })
+}
+
+/// Applies a Pro-Q style perceptual tilt (in dB/octave, pivoted at 1 kHz) to a dB level at `hz`.
+pub fn apply_tilt_db(db_val: f32, hz: f32, tilt_db_per_oct: f32) -> f32 {
+    if tilt_db_per_oct.abs() <= 1e-4 || hz <= 0.0 || !db_val.is_finite() {
+        return db_val;
+    }
+    let oct = (hz / 1000.0).log2();
+    (db_val + oct * tilt_db_per_oct).clamp(FLOOR_DB, 0.0)
+}
+
+/// Nearest musical note name (12-TET, A4 = 440 Hz) for a frequency in Hz, e.g. `"A4"`, `"C#3"`.
+pub fn freq_to_note(hz: f32) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    if !hz.is_finite() || hz < 15.0 || hz > 25000.0 {
+        return String::new();
+    }
+    let midi = (69.0 + 12.0 * (hz / 440.0).log2()).round() as i32;
+    let note = midi.rem_euclid(12) as usize;
+    let octave = midi.div_euclid(12) - 1;
+    format!("{}{}", NAMES[note], octave)
 }
 
 #[cfg(test)]
@@ -490,5 +551,15 @@ mod tests {
         let r = resample_db(&[-60.0, -30.0, 0.0], 5);
         assert_eq!(r.len(), 5);
         assert!((r[2] + 30.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tilt_and_musical_notes_are_accurate() {
+        assert_eq!(freq_to_note(440.0), "A4");
+        assert_eq!(freq_to_note(261.63), "C4");
+        assert_eq!(freq_to_note(880.0), "A5");
+        assert!((apply_tilt_db(-20.0, 1000.0, 3.0) + 20.0).abs() < 1e-4);
+        assert!((apply_tilt_db(-20.0, 2000.0, 3.0) + 17.0).abs() < 1e-4);
+        assert!((apply_tilt_db(-20.0, 500.0, 3.0) + 23.0).abs() < 1e-4);
     }
 }

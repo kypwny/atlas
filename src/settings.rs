@@ -40,7 +40,7 @@ pub enum SoundVisual {
     Waveform,
     Spectrogram,
     Spectrum,
-    ProQ,
+    Pro,
     Loudness,
 }
 
@@ -49,7 +49,7 @@ impl SoundVisual {
         (SoundVisual::Waveform, "Waveform"),
         (SoundVisual::Spectrogram, "Spectrogram"),
         (SoundVisual::Spectrum, "Spectrum"),
-        (SoundVisual::ProQ, "Pro-Q"),
+        (SoundVisual::Pro, "Pro"),
         (SoundVisual::Loudness, "Loudness"),
     ];
 
@@ -58,7 +58,7 @@ impl SoundVisual {
             SoundVisual::Waveform => "waveform",
             SoundVisual::Spectrogram => "spectrogram",
             SoundVisual::Spectrum => "spectrum",
-            SoundVisual::ProQ => "proq",
+            SoundVisual::Pro => "pro",
             SoundVisual::Loudness => "loudness",
         }
     }
@@ -68,7 +68,7 @@ impl SoundVisual {
             "waveform" => Some(SoundVisual::Waveform),
             "spectrogram" => Some(SoundVisual::Spectrogram),
             "spectrum" => Some(SoundVisual::Spectrum),
-            "proq" | "pro-q" | "analyser" | "analyzer" => Some(SoundVisual::ProQ),
+            "pro" | "proq" | "pro-q" | "analyser" | "analyzer" => Some(SoundVisual::Pro),
             "loudness" | "envelope" => Some(SoundVisual::Loudness),
             _ => None,
         }
@@ -158,11 +158,14 @@ pub struct SoundFx {
     pub analyser_trail: bool,
     pub analyser_peak_hold: bool,
     pub analyser_hold_frames: u32,
+    /// Perceptual tilt in dB/octave around 1 kHz for Pro & Spectrum views (Pro-Q style, 0 = flat, 3-4.5 = pink-flat).
+    pub analyser_tilt: f32,
 }
 
 pub const SCAN_FADE_RANGE: (f32, f32) = (0.2, 2.5);
 pub const ANALYSER_FILL_RANGE: (f32, f32) = (0.0, 0.6);
 pub const HOLD_FRAMES_RANGE: (u32, u32) = (0, 90);
+pub const ANALYSER_TILT_RANGE: (f32, f32) = (0.0, 6.0);
 
 impl Default for SoundFx {
     fn default() -> Self {
@@ -174,10 +177,11 @@ impl Default for SoundFx {
             glow_scan: true,
             scan_fade_s: 0.9,
             reactive_palette: ReactivePalette::Spectrum,
-            analyser_fill: 0.28,
+            analyser_fill: 0.30,
             analyser_trail: true,
             analyser_peak_hold: true,
             analyser_hold_frames: 30,
+            analyser_tilt: 3.0,
         }
     }
 }
@@ -196,13 +200,14 @@ impl SoundFx {
             "analyser_trail": self.analyser_trail,
             "analyser_peak_hold": self.analyser_peak_hold,
             "analyser_hold_frames": self.analyser_hold_frames,
+            "analyser_tilt": self.analyser_tilt,
         })
     }
 
     pub fn from_json(v: &Value) -> Self {
         let d = SoundFx::default();
         let legacy_analyser = v["mode"].as_str().is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "analyser" | "analyzer"));
-        let visual = v["visual"].as_str().and_then(SoundVisual::from_code).unwrap_or(if legacy_analyser { SoundVisual::ProQ } else { d.visual });
+        let visual = v["visual"].as_str().and_then(SoundVisual::from_code).unwrap_or(if legacy_analyser { SoundVisual::Pro } else { d.visual });
         SoundFx {
             visual,
             mode: v["mode"].as_str().and_then(SoundVisualMode::from_code).unwrap_or(d.mode),
@@ -215,6 +220,7 @@ impl SoundFx {
             analyser_trail: v["analyser_trail"].as_bool().unwrap_or(d.analyser_trail),
             analyser_peak_hold: v["analyser_peak_hold"].as_bool().unwrap_or(d.analyser_peak_hold),
             analyser_hold_frames: (v["analyser_hold_frames"].as_u64().unwrap_or(d.analyser_hold_frames as u64) as u32).clamp(HOLD_FRAMES_RANGE.0, HOLD_FRAMES_RANGE.1),
+            analyser_tilt: (v["analyser_tilt"].as_f64().unwrap_or(d.analyser_tilt as f64) as f32).clamp(ANALYSER_TILT_RANGE.0, ANALYSER_TILT_RANGE.1),
         }
     }
 }
@@ -403,11 +409,17 @@ mod tests {
         let _ = std::fs::remove_file(&damaged);
         let s = Settings::from_json(&json!({"ui_scale": 9.0, "thumb": 5, "accent": [1, 2], "grid_background": "plaid"}));
         assert_eq!((s.ui_scale, s.thumb, s.accent, s.grid_bg), (SCALE_RANGE.1, THUMB_RANGE.0, Settings::default().accent, GridBackground::Dark));
-        let fx = SoundFx::from_json(&json!({"mode": "analyser", "pulse_strength": 5.0, "scan_fade_s": 0.0, "reactive_palette": "neon", "analyser_fill": 9.0, "analyser_hold_frames": 999}));
-        assert_eq!(fx.visual, SoundVisual::ProQ);
+        let fx = SoundFx::from_json(&json!({"mode": "analyser", "pulse_strength": 5.0, "scan_fade_s": 0.0, "reactive_palette": "neon", "analyser_fill": 9.0, "analyser_hold_frames": 999, "analyser_tilt": 20.0}));
+        assert_eq!(fx.visual, SoundVisual::Pro);
+        assert_eq!(SoundVisual::from_code("pro"), Some(SoundVisual::Pro));
+        assert_eq!(SoundVisual::from_code("pro-q"), Some(SoundVisual::Pro));
+        assert_eq!(SoundVisual::from_code("proq"), Some(SoundVisual::Pro));
         assert_eq!(fx.mode, SoundVisualMode::Studio);
         assert_eq!(fx.reactive_palette, ReactivePalette::Neon);
-        assert_eq!((fx.pulse_strength, fx.scan_fade_s, fx.analyser_fill, fx.analyser_hold_frames), (1.0, SCAN_FADE_RANGE.0, ANALYSER_FILL_RANGE.1, HOLD_FRAMES_RANGE.1));
+        assert_eq!(
+            (fx.pulse_strength, fx.scan_fade_s, fx.analyser_fill, fx.analyser_hold_frames, fx.analyser_tilt),
+            (1.0, SCAN_FADE_RANGE.0, ANALYSER_FILL_RANGE.1, HOLD_FRAMES_RANGE.1, ANALYSER_TILT_RANGE.1)
+        );
     }
 
     #[test]

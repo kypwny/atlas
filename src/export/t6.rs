@@ -56,8 +56,9 @@ fn to_export_model_with_images(m: &T6Model, lod: usize) -> (ExportModel, Vec<(St
                 }
                 out.materials.push(ExportMaterial {
                     name,
-                    textures: mat.map(|x| SurfaceTextures { color: safe(&x.color), normal: safe(&x.normal), spec: safe(&x.spec) }).unwrap_or_default(),
+                    textures: mat.map(|x| SurfaceTextures { color: safe(&x.color), normal: safe(&x.normal), spec: safe(&x.spec), ..Default::default() }).unwrap_or_default(),
                     state: None,
+                    ..Default::default()
                 });
                 out.materials.len() - 1
             }
@@ -69,6 +70,7 @@ fn to_export_model_with_images(m: &T6Model, lod: usize) -> (ExportModel, Vec<(St
             positions: s.vertices.iter().map(|v| v.pos).collect(),
             normals: s.vertices.iter().map(|v| v.normal).collect(),
             uvs: s.vertices.iter().map(|v| v.uv).collect(),
+            uvs1: Vec::new(),
             colors: s.vertices.iter().map(|v| v.color).collect(),
             weights: weights.into_iter().map(|w| if w.is_empty() { vec![(0, 1.0)] } else { w }).collect(),
             faces: s.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).filter(|t| t.iter().all(|&i| i < nverts)).collect(),
@@ -130,6 +132,34 @@ impl ImageStore {
         let dxn = h.format() == Some(iwi::Format::Dxn);
         Ok((level.width, level.height, level.faces.into_iter().next().context("no face")?, dxn))
     }
+
+    /// Decodes the full GPU mip chain of the largest version of `hash` into a [`crate::modeltex::TexImage`].
+    pub fn tex_image(&self, hash: u32) -> Result<crate::modeltex::TexImage> {
+        use crate::iwi;
+        use crate::modeltex::{MipLevel, TexImage};
+        let versions = self.index.get(&hash).context("no archive holds this image")?;
+        let mut best: Option<(u64, usize, IpakEntry, iwi::Header)> = None;
+        for &(i, e) in versions {
+            let Ok(head) = self.ipaks[i].read_prefix(&e, 128) else { continue };
+            let Ok(h) = iwi::Header::parse(&head) else { continue };
+            let area = h.width as u64 * h.height as u64;
+            if best.as_ref().is_none_or(|b| area > b.0) {
+                best = Some((area, i, e, h));
+            }
+        }
+        let (_, i, e, h) = best.context("no readable version")?;
+        let data = self.ipaks[i].read(&e)?;
+        let mut mips = Vec::with_capacity(h.mip_count());
+        for level in 0..h.mip_count() {
+            let l = iwi::decode_level(&data, &h, level)?;
+            mips.push(MipLevel {
+                width: l.width,
+                height: l.height,
+                rgba: l.faces.into_iter().next().context("no face")?,
+            });
+        }
+        Ok(TexImage { mips, clamp_u: h.flags & 0x10 != 0, clamp_v: h.flags & 0x20 != 0 })
+    }
 }
 
 fn png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
@@ -180,7 +210,7 @@ pub struct T6Options {
 
 impl Default for T6Options {
     fn default() -> Self {
-        T6Options { formats: Formats { glb: false, obj: false, xmodel_export: false, semodel: false, cast: true, seanim: false }, lod: 0, filter: None, anims: None, images: false, ipak_dir: None, no_models: false, unit: super::Unit::Default, scale: 1.0, bake: false }
+        T6Options { formats: Formats { glb: false, obj: false, xmodel_export: false, xanim_export: false, semodel: false, cast: true, separate_cast_anims: false, seanim: false }, lod: 0, filter: None, anims: None, images: false, ipak_dir: None, no_models: false, unit: super::Unit::Default, scale: 1.0, bake: false }
     }
 }
 
@@ -208,8 +238,7 @@ fn image_hashes_of_folders(dirs: &[PathBuf]) -> HashMap<String, u32> {
         let mut zones: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ff"))).collect();
         zones.sort();
         for z in zones {
-            let Ok(bytes) = std::fs::read(&z) else { continue };
-            let Ok(img) = ZoneImage::open(Game::T6, "", &bytes) else { continue };
+            let Ok(img) = ZoneImage::open_shared(Game::T6, &z) else { continue };
             let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
                 if ty != "GfxImage" {
                     return;
@@ -246,7 +275,7 @@ pub fn export_zones_with(input: &Path, out_dir: &Path, o: &T6Options) -> Result<
     if files.is_empty() {
         bail!("no .ff files at {}", input.display());
     }
-    let opts = Options { formats: o.formats, images: false, scale: o.scale, unit: o.unit, bake: o.bake };
+    let opts = Options { formats: o.formats, images: false, scale: o.scale, unit: o.unit, bake: o.bake, ..Default::default() };
     let mut sum = Summary::default();
     let mut seen = std::collections::HashSet::new();
     let mut seen_images = std::collections::HashSet::new();
@@ -396,7 +425,7 @@ pub fn command(args: &[String]) -> Result<()> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--format" => {
-                o.formats = Formats { glb: false, obj: false, xmodel_export: false, semodel: false, cast: false, seanim: false };
+                o.formats = Formats { glb: false, obj: false, xmodel_export: false, xanim_export: false, semodel: false, cast: false, separate_cast_anims: false, seanim: false };
                 for f in it.next().context("--format needs a list")?.split(',') {
                     match f.trim() {
                         "cast" => o.formats.cast = true,

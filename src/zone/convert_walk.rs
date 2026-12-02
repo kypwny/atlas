@@ -472,7 +472,7 @@ struct Walker<'a> {
     following: u64,
     mem: Vec<Vec<u8>>,
     off: Vec<usize>,
-    game: Game,
+    _game: Game,
     stack: Vec<usize>,
     temp_stack: Vec<usize>,
     temp_peak: usize,
@@ -590,7 +590,7 @@ impl<'a> Walker<'a> {
         }
         Walker {
             s,
-            game,
+            _game: game,
             shift: s.shift,
             psz: s.ptr,
             sshift: s.shift,

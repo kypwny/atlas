@@ -26,6 +26,7 @@ pub struct BoneKeys {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeAnim {
+    pub name: String,
     pub anim_type: u8,
     pub looped: bool,
     pub frame_rate: f32,
@@ -224,6 +225,7 @@ impl SeAnim {
 pub fn from_animation(anim: &crate::anim::Animation, model: Option<&super::ExportModel>, scale: f32) -> SeAnim {
     use crate::anim::{Rotation, Translation};
     let mut out = SeAnim {
+        name: anim.name.clone(),
         // root motion makes it a delta animation (type 3), as in the reference dumps
         anim_type: if anim.delta.is_some() { 3 } else if anim.asset_type == 1 { 0 } else { 2 },
         looped: anim.looped,
@@ -323,6 +325,7 @@ mod tests {
 
     fn sample() -> SeAnim {
         SeAnim {
+            name: String::new(),
             anim_type: 0,
             looped: true,
             frame_rate: 30.0,

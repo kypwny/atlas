@@ -5,6 +5,7 @@
 //! too. The maths follows the S3TC / D3D9 documentation (565 expansion by bit
 //! replication, 1/3 and 2/3 interpolation).
 
+mod bcn;
 mod encode;
 pub use encode::encode;
 
@@ -76,18 +77,22 @@ fn alpha_block(b: &[u8]) -> [u8; 16] {
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bc {
     Dxt1,
     Dxt3,
     Dxt5,
     Dxn,
+    Bc4,
+    Bc6hSigned,
+    Bc6hUnsigned,
+    Bc7,
 }
 
 impl Bc {
     pub fn block_bytes(self) -> usize {
         match self {
-            Bc::Dxt1 => 8,
+            Bc::Dxt1 | Bc::Bc4 => 8,
             _ => 16,
         }
     }
@@ -139,6 +144,17 @@ pub fn decode(kind: Bc, data: &[u8], w: u32, h: u32) -> Vec<u8> {
                     }
                     t
                 }
+                Bc::Bc4 => {
+                    let r = alpha_block(blk);
+                    let mut t = [[0u8, 0, 0, 255]; 16];
+                    for i in 0..16 {
+                        t[i] = [r[i], r[i], r[i], 255];
+                    }
+                    t
+                }
+                Bc::Bc6hSigned => bcn::decode_bc6h_block(blk, true),
+                Bc::Bc6hUnsigned => bcn::decode_bc6h_block(blk, false),
+                Bc::Bc7 => bcn::decode_bc7_block(blk),
             };
             for ty in 0..4 {
                 for tx in 0..4 {
@@ -188,5 +204,26 @@ mod tests {
     fn partial_block_sizes() {
         assert_eq!(surface_size(Bc::Dxt1, 1, 1), 8);
         assert_eq!(surface_size(Bc::Dxt5, 5, 2), 32);
+        assert_eq!(surface_size(Bc::Bc4, 4, 4), 8);
+        assert_eq!(surface_size(Bc::Bc6hUnsigned, 4, 4), 16);
+        assert_eq!(surface_size(Bc::Bc7, 4, 4), 16);
+    }
+
+    #[test]
+    fn bc4_and_bc7_smoke() {
+        let mut bc4 = [0u8; 8];
+        bc4[0] = 200;
+        bc4[1] = 100;
+        let px4 = decode(Bc::Bc4, &bc4, 4, 4);
+        assert_eq!(&px4[0..4], &[200, 200, 200, 255]);
+
+        // BC7 mode 6 (bit 0..6 = 0b1000000): 7-bit endpoints + 1 p-bit per endpoint, 4-bit indices
+        let mut bc7 = [0u8; 16];
+        bc7[0] = 0b0100_0000; // mode 6
+        let px7 = decode(Bc::Bc7, &bc7, 4, 4);
+        assert_eq!(px7.len(), 64);
+        let bc6 = [0x03u8; 16]; // mode 0b00011 (1-subset)
+        let px6 = decode(Bc::Bc6hUnsigned, &bc6, 4, 4);
+        assert_eq!(px6.len(), 64);
     }
 }

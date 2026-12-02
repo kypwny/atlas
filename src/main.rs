@@ -25,9 +25,11 @@ usage:
   atlas --packiwd OUT.iwd INPUT...        pack folders (paths relative to each), files, or archives into an IWD; .dds become images/*.iwi
   atlas --verifyiwd FILE.iwd              read every entry back (CRC) and check the .iwi headers
   atlas --ipak FILE.ipak [INDEX OUT.iwi]   check a Black Ops II IPAK, or extract entry INDEX
-  atlas --exportmodel GAME_FOLDER NAME OUT_DIR --index MODEL_INDEX.tsv [--format glb,obj,xe,se,sa,cast] [--unit inches|cm|m] [--scale S] [--bake] [--no-images] [--anim NAME,PREFIX*]
-                                                      export a model (an xmodel name, or a streamed file name) with its skeleton, skin weights,
-                                                      materials and textures; --format picks glTF (glb), OBJ+MTL, XMODEL_EXPORT (xe), SEModel (se), SEAnim (sa); --anim adds animations (to the glb and as xanim/*.seanim)
+  atlas --exportmodel GAME_FOLDER NAME OUT_DIR [--index MODEL_INDEX.tsv] [--format glb,obj,xe,xa,se,sa,cast] [--img-format png|tga|tiff|dds] [--normal none|opengl|directx] [--normal-mode auto|slope|standard] [--pack-textures raw|split|pbr] [--separate-anims] [--unit inches|cm|m] [--scale S] [--bake] [--no-images] [--anim NAME,PREFIX*]
+                                                      export a model (CoDOL streamed or IW3/IW4/IW5/T6 zone model) with its skeleton, skin weights,
+                                                      materials and textures; --format picks glTF (glb), OBJ+MTL, XMODEL_EXPORT (xe), XANIM_EXPORT (xa), SEModel (se), SEAnim (sa), Cast (cast)
+  atlas --exportweapon GAME_OR_ZONE WEAPON|PATTERN OUT_DIR [--preset cast|bo3|oat|all] [--format ...] [--img-format png|tga|tiff|dds] [--normal none|opengl|directx] [--normal-mode auto|slope|standard] [--pack-textures raw|split|pbr] [--with-hands MODEL] [--unit inches|cm|m] [--scale S] [--bake] [--gdt] [--all-lods] [--list]
+                                                      export a complete weapon bundle (models, animations with notetracks, textures, sound aliases & audio, weapon.json, optional .gdt)
   atlas --buildanims GAME_FOLDER OUT.tsv [NAME_FILTER]   replay the zones and write the animation index (anim lines)
   atlas --animcheck GAME_FOLDER           replay the zones and decode every animation, report failures
   atlas --animframe GAME_FOLDER MODEL ANIMS.tsv ANIM FRAME[,FRAME...] OUT.png --index MODEL_INDEX.tsv [--yaw D] [--pitch D] [--size WxH]
@@ -59,10 +61,13 @@ usage:
                                                       zone's (renaming is refused), the map list (mapsTable) and IWD images are not made, no game is started. --dry-run
                                                       writes nothing; existing files in OUT_DIR need --force; the written zones are read back with the target's reader.
                                                       Start the map with devmap MAP (or map MAP)
-  atlas --zonewalk iw3|iw4|iw5|t6|nx1 FILE|FOLDER [-v] [--dump DIR]   walk the assets of Call of Duty 4, MW2, MW3 or Black Ops II zones (--t6walk = t6)
+  atlas --zonewalk iw3|t4|iw4|t5|iw5|t6|nx1|iw6|iw7 FILE|FOLDER [-v] [--dump DIR]  walk the assets of CoD4, WaW, MW2, BO1, MW3, BO2, NX1, Ghosts or IW zones (--t6walk = t6)
   atlas --nx1info FILE.ff...   the container of Future Warfare (NX1) Xbox 360 fastfiles and their assets by type
-  atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT]   loaded zone sounds as WAV, plus streamed .iwd/.sabs sounds for a folder (search words: length:>2 rate:44100 !name)
+  atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT] [--format wav|flac|ogg]   loaded zone sounds, plus streamed .iwd/.pk3/.sabs sounds for a folder (search words: length:>2 rate:44100 !name)
   atlas --sabinfo GAME_FOLDER|FILE.sabs   list sound bank entries (stream_key, codec, rate, size)
+  atlas --iw6info FILE.ff...   open Call of Duty: Ghosts (v565) fastfiles, print image size, script strings and asset counts
+  atlas --exportmovies GAME_FOLDER OUT_DIR   discover and export .bik/.bk2 movies and movies.json manifest
+  atlas --techset FILE.cso...   reflect DXBC shader blobs ($Globals constant buffer and texture bindings as JSON)
   atlas --hashpkg GAME_FOLDER [HASH|NAME...]   list hash_pkg/*.cdb databases and resolve hashes (BO7/MW19+/Vanguard/WZM name lookup)
   atlas --newinfo GAME_FOLDER [FILE]   detect the newer title and probe a blob as XModel/XAnim/GfxImage/Material/GfxWorld
   atlas --fxdump GAME_FOLDER ZONE.ff [NAME_PART]   the effects of a Call of Duty Online zone, element by element (spawn, life, velocity and visual samples)
@@ -91,7 +96,7 @@ fn attach_parent_console() {
         if AttachConsole(u32::MAX) == 0 {
             return; // started without a console (a pipe or a file is already wired up, or there is nowhere to print)
         }
-        let conout: Vec<u16> = "CONOUT$ ".encode_utf16().collect();
+        let conout: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
         for which in [(-11i32) as u32, (-12i32) as u32] {
             let h = GetStdHandle(which);
             if h == 0 || h == -1 {
@@ -121,6 +126,7 @@ fn main() -> Result<()> {
         Some("--verifyiwd") => verifyiwd(path_arg(&args, 1)?),
         Some("--ipak") => ipak_cmd(&args[1..]),
         Some("--exportmodel") => exportmodel(&args[1..]),
+        Some("--exportweapon") => exportweapon(&args[1..]),
         Some("--buildanims") => {
             let (root, out) = (path_arg(&args, 1)?, path_arg(&args, 2)?);
             let progress = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -321,15 +327,21 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("--exportsound") => {
-            // atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT]: loaded zone sounds as WAV, plus streamed .iwd/.sabs sounds when given a folder
+            // atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT] [--format wav|flac|ogg]
             let (input, out) = (path_arg(&args, 1)?, path_arg(&args, 2)?);
             let filter = args.iter().position(|a| a == "--filter").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+            let fmt = args
+                .iter()
+                .position(|a| a == "--format")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| atlas::sound::AudioFormat::from_code(s))
+                .unwrap_or(atlas::sound::AudioFormat::Wav);
             let t = Instant::now();
             let files = if input.is_file() { vec![input.clone()] } else { zone::export::survey_files(&input) };
             let q = atlas::query::Query::parse(&filter, atlas::sound::PROPERTIES);
             let (mut zones, mut written, mut skipped) = (0usize, 0usize, 0usize);
             for f in files {
-                if zone::fastfile::peek(&f).ok().and_then(|p| atlas::sound::game_of(&p)).is_none() {
+                if !zone::fastfile::peek(&f).ok().is_some_and(|p| atlas::sound::can_read_zone(&p)) {
                     continue;
                 }
                 match atlas::sound::read_zone(&f) {
@@ -337,22 +349,22 @@ fn main() -> Result<()> {
                         zones += 1;
                         let keep: Vec<&atlas::sound::Sound> = list.iter().filter(|s| q.matches(&s.name.to_lowercase(), |p| atlas::sound::property(s, p))).collect();
                         skipped += list.len() - keep.len();
-                        written += atlas::sound::write_all(&keep, &out)?;
+                        written += atlas::sound::write_all_as(&keep, &out, fmt)?;
                     }
                     Err(e) => eprintln!("{}: {e:#}", f.display()),
                 }
             }
             if input.is_dir() {
-                // streamed sounds: .sabs banks (hash_pkg-resolved) + audio blobs in .iwd archives
+                // streamed sounds: .sabs banks + audio blobs in .iwd/.pk3 archives
                 let streamed = atlas::sound::read_streamed(&input);
                 let keep: Vec<&atlas::sound::Sound> = streamed.iter().filter(|s| q.matches(&s.name.to_lowercase(), |p| atlas::sound::property(s, p))).collect();
                 skipped += streamed.len() - keep.len();
-                written += atlas::sound::write_all(&keep, &out)?;
+                written += atlas::sound::write_all_as(&keep, &out, fmt)?;
                 if !streamed.is_empty() {
                     zones += 1;
                 }
             }
-            println!("{zones} zones, {written} sounds -> {} ({skipped} filtered out, {:.1}s)", out.display(), t.elapsed().as_secs_f32());
+            println!("{zones} zones, {written} sounds ({}) -> {} ({skipped} filtered out, {:.1}s)", fmt.ext(), out.display(), t.elapsed().as_secs_f32());
             Ok(())
         }
         Some("--hashpkg") => {
@@ -460,11 +472,45 @@ fn main() -> Result<()> {
         Some("--t6walk") => zone::schema_walk::command(Some(zone::schema_walk::Game::T6), &args[1..]),
         Some("--nx1info") => zone::nx1::command(&args[1..]),
         Some("--zonewalk") if args.get(1).is_some_and(|g| g.eq_ignore_ascii_case("nx1")) => zone::nx1_walk::command(Some(zone::nx1_walk::Game::Nx1), &args[2..]),
+        Some("--zonewalk") if args.get(1).is_some_and(|g| g.eq_ignore_ascii_case("iw6")) => zone::iw6_walk::command(&args[2..]),
+        Some("--zonewalk") if args.get(1).is_some_and(|g| g.eq_ignore_ascii_case("iw7")) => zone::iw7_walk::command(&args[2..]),
         Some("--zonewalk") => zone::schema_walk::command(None, &args[1..]),
         Some("--t6export") => atlas::export::t6::command(&args[1..]),
         Some("--hqinfo") => zone::hq::command(&args[1..]),
         Some("--s1info") => zone::s1::command(&args[1..]),
         Some("--s1dump") => zone::s1::command_dump(&args[1..]),
+        Some("--iw6info") => {
+            for p in &args[1..] {
+                match zone::iw6::open(std::path::Path::new(p)) {
+                    Ok(z) => println!(
+                        "{p}: Ghosts {} v{}, image {} bytes, {} script strings, {} assets",
+                        if z.signed { "IWff0100" } else { "IWffu100" },
+                        z.version,
+                        z.image.len(),
+                        z.string_count,
+                        z.asset_count
+                    ),
+                    Err(e) => println!("{p}: {e:#}"),
+                }
+            }
+            Ok(())
+        }
+        Some("--exportmovies") => {
+            let (root, out) = (path_arg(&args, 1)?, path_arg(&args, 2)?);
+            let n = atlas::movies::export_all(&root, &out)?;
+            println!("{n} movie(s) + movies.json -> {}", out.display());
+            Ok(())
+        }
+        Some("--techset") => {
+            for p in &args[1..] {
+                let bytes = std::fs::read(p).with_context(|| p.clone())?;
+                match atlas::techset::reflect_dxbc(&bytes) {
+                    Ok(r) => println!("{}", serde_json::to_string_pretty(&r.to_json())?),
+                    Err(e) => println!("{p}: {e:#}"),
+                }
+            }
+            Ok(())
+        }
         Some("--iw7info") => zone::iw7::command(&args[1..]),
         Some("--iw7dump") => zone::iw7::command_dump(&args[1..]),
         Some("--hash") => atlas::hashindex::command(&args[1..]),
@@ -693,8 +739,10 @@ fn ipak_cmd(args: &[String]) -> Result<()> {
 }
 
 fn exportmodel(args: &[String]) -> Result<()> {
-    use atlas::export::{self, ExportModel, Formats, Options};
-    let (root, name, out) = (PathBuf::from(args.first().context("usage: --exportmodel GAME NAME OUT_DIR --index IDX")?), args.get(1).context("model name missing")?, PathBuf::from(args.get(2).context("output folder missing")?));
+    use atlas::export::{self, ExportModel, Formats, Options, weapon};
+    use atlas::imgexport::{ImageFormat, NormalDecodeMode, NormalFix, TexturePackMode};
+    let (root, name, out) = (PathBuf::from(args.first().context("usage: --exportmodel GAME NAME OUT_DIR [--index IDX]")?), args.get(1).context("model name missing")?, PathBuf::from(args.get(2).context("output folder missing")?));
+    let out = atlas::export::named_dir(&out, name);
     let mut opts = Options::default();
     let mut index_path = None;
     let mut anim_names: Vec<String> = Vec::new();
@@ -706,19 +754,26 @@ fn exportmodel(args: &[String]) -> Result<()> {
             "--unit" => opts.unit = export::Unit::from_code(it.next().context("--unit needs inches, cm or m")?).context("unknown unit (inches, cm, m)")?,
             "--bake" => opts.bake = true,
             "--no-images" => opts.images = false,
+            "--separate-anims" => opts.formats.separate_cast_anims = true,
+            "--xanim-export" => opts.formats.xanim_export = true,
+            "--img-format" => opts.image_format = ImageFormat::from_code(it.next().context("--img-format needs png|tga|tiff|dds")?).context("unknown image format")?,
+            "--normal" => opts.normal_fix = NormalFix::from_code(it.next().context("--normal needs none|opengl|directx")?).context("unknown normal fix")?,
+            "--normal-mode" => opts.normal_mode = NormalDecodeMode::from_code(it.next().context("--normal-mode needs auto|slope|standard")?).context("unknown normal mode")?,
+            "--pack-textures" => opts.texture_pack = TexturePackMode::from_code(it.next().context("--pack-textures needs raw|split|pbr")?).context("unknown texture pack mode")?,
             "--anim" => anim_names = it.next().context("--anim needs names")?.split(',').map(str::to_string).collect(),
             "--format" => {
                 let list = it.next().context("--format needs a list")?;
-                opts.formats = Formats { glb: false, obj: false, xmodel_export: false, semodel: false, cast: false, seanim: false };
+                opts.formats = Formats { glb: false, obj: false, xmodel_export: false, xanim_export: false, semodel: false, cast: false, separate_cast_anims: opts.formats.separate_cast_anims, seanim: false };
                 for f in list.split(',') {
                     match f.trim() {
                         "glb" | "gltf" => opts.formats.glb = true,
                         "obj" => opts.formats.obj = true,
                         "xe" | "xmodel_export" => opts.formats.xmodel_export = true,
+                        "xa" | "xanim_export" => opts.formats.xanim_export = true,
                         "se" | "semodel" => opts.formats.semodel = true,
                         "cast" => opts.formats.cast = true,
                         "sa" | "seanim" => opts.formats.seanim = true,
-                        other => bail!("unknown format {other} (glb, obj, xe, se, sa, cast)"),
+                        other => bail!("unknown format {other} (glb, obj, xe, xa, se, sa, cast)"),
                     }
                 }
             }
@@ -735,28 +790,124 @@ fn exportmodel(args: &[String]) -> Result<()> {
         .unwrap_or_else(|| name.clone());
     // loose folders, archives and 3.19's .ifs alike: the model catalogue knows where the file is
     let models = modelsource::scan(modelsource::discover(&root));
-    let entry = models.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&file)).with_context(|| format!("no streamed model file named {file}"))?;
-    let model = model::Model::parse(&models.providers[entry.provider].read(&entry.key)?)?;
-    let em = ExportModel::from_streamed(&model, index.as_ref(), &file);
-    let catalog = build(&root);
     let t = Instant::now();
-    // animations are found by replaying the zones: exact names, or a prefix ending in *
-    let mut anims: Vec<atlas::anim::Animation> = Vec::new();
-    if !anim_names.is_empty() {
-        let (found, problems) = export::find_animations(&root, &anim_names)?;
-        for p in problems {
-            eprintln!("{p}");
+    if let Some(entry) = models.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&file)) {
+        let model = model::Model::parse(&models.providers[entry.provider].read(&entry.key)?)?;
+        let em = ExportModel::from_streamed(&model, index.as_ref(), &file);
+        let catalog = build(&root);
+        let mut anims: Vec<atlas::anim::Animation> = Vec::new();
+        if !anim_names.is_empty() {
+            let (found, problems) = export::find_animations(&root, &anim_names)?;
+            for p in problems {
+                eprintln!("{p}");
+            }
+            anims = found;
+            println!("{} animation(s) found for {:?}", anims.len(), anim_names);
         }
-        anims = found;
-        println!("{} animation(s) found for {:?}", anims.len(), anim_names);
+        let (files, missing) = export::export(&em, &out, Some(&catalog), &opts, &anims)?;
+        println!("{}: {} parts, {} bones, {} materials -> {} files [{:.1}s]", em.name, em.parts.len(), em.bones.len(), em.materials.len(), files.len(), t.elapsed().as_secs_f32());
+        for f in &files {
+            println!("  {}", f.display());
+        }
+        if !missing.is_empty() {
+            println!("  images not found: {}", missing.join(", "));
+        }
+        return Ok(());
     }
-    let (files, missing) = export::export(&em, &out, Some(&catalog), &opts, &anims)?;
-    println!("{}: {} parts, {} bones, {} materials -> {} files [{:.1}s]", em.name, em.parts.len(), em.bones.len(), em.materials.len(), files.len(), t.elapsed().as_secs_f32());
+    let (files, missing) = weapon::export_zone_model_by_name(&root, name, &out, &opts, &anim_names)?;
+    println!("{name}: exported from zone -> {} files [{:.1}s]", files.len(), t.elapsed().as_secs_f32());
     for f in &files {
         println!("  {}", f.display());
     }
     if !missing.is_empty() {
         println!("  images not found: {}", missing.join(", "));
+    }
+    Ok(())
+}
+
+fn exportweapon(args: &[String]) -> Result<()> {
+    use atlas::export::{self, Formats, weapon};
+    use atlas::imgexport::{ImageFormat, NormalDecodeMode, NormalFix, TexturePackMode};
+    const HELP: &str = "usage: --exportweapon GAME_OR_ZONE WEAPON|PATTERN OUT_DIR [--preset cast|bo3|oat|all] [--list]";
+    let root = PathBuf::from(args.first().context(HELP)?);
+    if args.iter().any(|a| a == "--list") {
+        let cat = weapon::collect_weapons(&root, None)?;
+        println!("{} ({} zones read): {} weapon(s), {} sound alias(es)", cat.game.map_or("unknown", |g| g.label()), cat.zones_read, cat.weapons.len(), cat.sound_aliases.len());
+        for w in &cat.weapons {
+            let disp = cat.display_text(&w.display_name);
+            println!("  {:<28} {:<28} vm={} wm={} anims={} snd={} [{}]", w.name, disp, w.viewmodels.len(), w.worldmodels.len(), w.anims.len(), w.sound_aliases.len(), w.zone);
+        }
+        return Ok(());
+    }
+    let pattern = args.get(1).context("weapon name or pattern missing (or pass --list)")?;
+    let out_base = PathBuf::from(args.get(2).context("output folder missing")?);
+    let mut opts = weapon::WeaponExportOptions::default();
+    let mut it = args[3..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--preset" => {
+                let p = weapon::WeaponPreset::from_code(it.next().context("--preset needs cast|bo3|oat|all")?).context("unknown preset (cast, bo3, oat, all)")?;
+                opts = p.to_options();
+            }
+            "--format" => {
+                let list = it.next().context("--format needs a list")?;
+                opts.export.formats = Formats { glb: false, obj: false, xmodel_export: false, xanim_export: false, semodel: false, cast: false, separate_cast_anims: opts.export.formats.separate_cast_anims, seanim: false };
+                for f in list.split(',') {
+                    match f.trim() {
+                        "glb" | "gltf" => opts.export.formats.glb = true,
+                        "obj" => opts.export.formats.obj = true,
+                        "xe" | "xmodel_export" => opts.export.formats.xmodel_export = true,
+                        "xa" | "xanim_export" => opts.export.formats.xanim_export = true,
+                        "se" | "semodel" => opts.export.formats.semodel = true,
+                        "cast" => opts.export.formats.cast = true,
+                        "sa" | "seanim" => opts.export.formats.seanim = true,
+                        other => bail!("unknown format {other}"),
+                    }
+                }
+            }
+            "--img-format" => opts.export.image_format = ImageFormat::from_code(it.next().context("--img-format needs png|tga|tiff|dds")?).context("unknown image format")?,
+            "--normal" => opts.export.normal_fix = NormalFix::from_code(it.next().context("--normal needs none|opengl|directx")?).context("unknown normal fix")?,
+            "--normal-mode" => opts.export.normal_mode = NormalDecodeMode::from_code(it.next().context("--normal-mode needs auto|slope|standard")?).context("unknown normal mode")?,
+            "--pack-textures" => opts.export.texture_pack = TexturePackMode::from_code(it.next().context("--pack-textures needs raw|split|pbr")?).context("unknown texture pack")?,
+            "--separate-anims" => opts.export.formats.separate_cast_anims = true,
+            "--with-hands" => opts.with_hands = Some(it.next().context("--with-hands needs a model name")?.clone()),
+            "--unit" => opts.export.unit = export::Unit::from_code(it.next().context("--unit needs inches, cm or m")?).context("unknown unit")?,
+            "--scale" => opts.export.scale = it.next().context("--scale needs a number")?.parse()?,
+            "--bake" => opts.export.bake = true,
+            "--gdt" => opts.gdt = true,
+            "--all-lods" => opts.all_lods = true,
+            "--no-images" => opts.export.images = false,
+            other => bail!("unknown option {other}"),
+        }
+    }
+    let t = Instant::now();
+    let cat = weapon::collect_weapons(&root, None)?;
+    let matched: Vec<_> = cat
+        .weapons
+        .iter()
+        .filter(|w| match pattern.strip_suffix('*') {
+            Some(prefix) => w.name.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()),
+            None => w.name.eq_ignore_ascii_case(pattern),
+        })
+        .collect();
+    if matched.is_empty() {
+        bail!("no weapon matching {pattern:?} found in {} ({} weapons scanned)", root.display(), cat.weapons.len());
+    }
+    for w in &matched {
+        let dest = weapon::weapon_dir(&out_base, w);
+        let r = weapon::export_weapon(&root, w, &cat.sound_aliases, &dest, &opts)?;
+        println!(
+            "{}: {} models, {} anims, {} sounds ({} missing sounds, {} missing images), {} files -> {} [{:.1}s]",
+            r.weapon,
+            r.models_exported,
+            r.anims_exported,
+            r.sounds_exported,
+            r.sounds_missing.len(),
+            r.images_missing,
+            r.files_written.len(),
+            dest.display(),
+            t.elapsed().as_secs_f32()
+        );
     }
     Ok(())
 }
@@ -1399,8 +1550,8 @@ fn skeldump(args: &[String]) -> Result<()> {
 /// `--fxdump GAME_FOLDER ZONE.ff [NAME_PART]`: the effects of a Call of Duty Online zone, element by element.
 fn fxdump(args: &[String]) -> Result<()> {
     let (Some(root), Some(zone_path)) = (args.first(), args.get(1)) else { bail!("--fxdump GAME_FOLDER ZONE.ff [NAME_PART]") };
-    let key = zone::export::find_key(&PathBuf::from(root))?;
-    let (effects, _, _) = atlas::fx::def::read_zone(&PathBuf::from(zone_path), &key)?;
+    let key = zone::export::find_key(&PathBuf::from(root)).ok();
+    let (effects, _, _) = atlas::fx::def::read_zone_any(&PathBuf::from(zone_path), key.as_ref())?;
     let part = args.get(2).map(|s| s.to_ascii_lowercase());
     println!("{} effects", effects.len());
     for fx in effects.iter().filter(|e| part.as_ref().is_none_or(|p| e.name.to_ascii_lowercase().contains(p.as_str()))) {
@@ -1465,12 +1616,15 @@ fn fxrender(args: &[String]) -> Result<()> {
         i += 2;
     }
     let root = PathBuf::from(root);
-    let key = zone::export::find_key(&root)?;
+    let key = zone::export::find_key(&root).ok();
     let mut lib = atlas::fx::Library::default();
     let zone_path = PathBuf::from(zone_path);
-    lib.read_zone(&zone_path, &key)?;
-    if let Some(common) = zone::export::zone_files(&root).into_iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common_mp.ff")) && *p != zone_path) {
-        lib.read_zone(&common, &key)?;
+    lib.read_zone_any(&zone_path, key.as_ref())?;
+    if let Some(common) = zone::export::survey_files(&root)
+        .into_iter()
+        .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common_mp.ff") || n.eq_ignore_ascii_case("common.ff")) && *p != zone_path)
+    {
+        let _ = lib.read_zone_any(&common, key.as_ref());
     }
     let lib = Arc::new(lib);
     let fx = lib.get(name).cloned().with_context(|| format!("no effect {name}"))?;

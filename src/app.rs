@@ -16,17 +16,29 @@ use crate::settings::{GridBackground, Settings};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+mod animtab;
 mod datatab;
 mod extras;
 mod effecttab;
 mod mapview;
 mod materialtab;
 mod soundtab;
+mod weapontab;
 mod workflow;
 
 /// Opens the folder holding `path` in the file manager (selecting the file).
 pub fn reveal_path(path: &std::path::Path) {
     workflow::reveal(path)
+}
+
+/// Runs `f` inside `ui` with its outer rect locked to `ui.max_rect()`, so a resizable `egui::Panel` never shrinks on
+/// early returns (loading/empty states) or grows when inner widgets overflow, while still following manual splitter drags.
+pub fn fixed_panel_ui<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let rect = ui.max_rect();
+    ui.expand_to_include_rect(rect);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+    child.shrink_clip_rect(rect);
+    f(&mut child)
 }
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -322,6 +334,8 @@ struct Capture {
 enum Tab {
     Images,
     Models,
+    Animations,
+    Weapons,
     Maps,
     Materials,
     Sounds,
@@ -374,6 +388,8 @@ struct App {
     materials: materialtab::MaterialState,
     mapview: mapview::MapView,
     effects: effecttab::EffectState,
+    anims: animtab::AnimState,
+    weapons: weapontab::WeaponState,
     /// `ATLAS_MAP=<zone file name>`: open that zone's map when the Maps tab has its list (for screenshots).
     pending_map: Option<String>,
     /// The folder the last batch export wrote to.
@@ -407,7 +423,12 @@ impl App {
             models_started: false,
         });
         let mut app = Self {
-            tab: if crate::config::env_var("TAB").is_ok_and(|t| t == "models") { Tab::Models } else { Tab::Images },
+            tab: match crate::config::env_var("TAB").ok().as_deref() {
+                Some("models") => Tab::Models,
+                Some("animations" | "anims") => Tab::Animations,
+                Some("weapons") => Tab::Weapons,
+                _ => Tab::Images,
+            },
             models: ModelTab::new(),
             wgpu_state: cc.wgpu_render_state.clone(),
             capture,
@@ -445,6 +466,8 @@ impl App {
             materials: Default::default(),
             mapview: Default::default(),
             effects: Default::default(),
+            anims: Default::default(),
+            weapons: Default::default(),
             pending_map: crate::config::env_var("MAP").ok(),
             batch_dir: None,
             focus_search: false,
@@ -474,6 +497,8 @@ impl App {
                     "games" => app.games_open = true,
                     "log" => app.log_open = true,
                     "maps" => app.tab = Tab::Maps,
+                    "animations" | "anims" => app.tab = Tab::Animations,
+                    "weapons" => app.tab = Tab::Weapons,
                     "data" => app.tab = Tab::Data,
                     "sounds" => app.tab = Tab::Sounds,
                     "effects" => app.tab = Tab::Effects,
@@ -508,6 +533,9 @@ impl App {
         }
         self.models.set_root(&root);
         self.models.set_images(None);
+        self.anims.reset();
+        self.weapons.reset();
+        self.materials.reset();
         let providers = source::discover(&root);
         self.thumbs.clear();
         self.selected = None;
@@ -736,6 +764,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Images, "Images");
             ui.selectable_value(&mut self.tab, Tab::Models, "Models");
+            ui.selectable_value(&mut self.tab, Tab::Animations, "Animations");
+            ui.selectable_value(&mut self.tab, Tab::Weapons, "Weapons");
             ui.selectable_value(&mut self.tab, Tab::Maps, "Maps");
             ui.selectable_value(&mut self.tab, Tab::Materials, "Materials");
             ui.selectable_value(&mut self.tab, Tab::Sounds, "Sounds");
@@ -823,7 +853,11 @@ impl App {
 
     /// The bar at the bottom: what the current tab last reported, scan progress, counts, and where things are.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let bar_h = ui.spacing().interact_size.y;
+        ui.set_height(bar_h);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         ui.horizontal(|ui| {
+            ui.set_height(bar_h);
             // right side first: buttons, the engine, the folder
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Log").on_hover_text("What the long jobs report").clicked() {
@@ -860,11 +894,13 @@ This version's layout is not yet checked against real files here." }
                         let (d, t) = (s.progress.done.load(Ordering::Relaxed), s.progress.total.load(Ordering::Relaxed));
                         ui.spinner();
                         if t > 0 {
-                            ui.add(egui::ProgressBar::new(d as f32 / t as f32).desired_width(160.0).text(format!("{d} / {t}")));
+                            ui.add(egui::ProgressBar::new(d as f32 / t as f32).desired_width(160.0).desired_height(bar_h - 2.0).text(format!("{d} / {t}")));
                         }
                     }
                     let message: Option<String> = match self.tab {
                         Tab::Images => self.batch_message.clone().or_else(|| Some(self.status.clone())),
+                        Tab::Animations => self.anims.message.clone(),
+                        Tab::Weapons => self.weapons.message.clone(),
                         Tab::Maps => self.maps.message.clone(),
                         Tab::Materials => self.materials.message.clone(),
                         Tab::Sounds => self.sounds.message.clone(),
@@ -1028,8 +1064,8 @@ This version's layout is not yet checked against real files here." }
             return;
         };
         let entry = &cat.entries[ei];
-        ui.horizontal(|ui| {
-            ui.heading(&entry.name);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&entry.name).heading()).wrap());
             if ui.button("Copy name").clicked() {
                 ui.ctx().copy_text(entry.name.clone());
             }
@@ -1296,6 +1332,10 @@ impl App {
         let c = self.capture.as_mut().unwrap();
         let busy = if models_tab {
             self.models.is_busy() || self.scan.is_some() || !self.models.has_model()
+        } else if self.tab == Tab::Animations {
+            self.anims.is_busy()
+        } else if self.tab == Tab::Weapons {
+            self.weapons.is_busy()
         } else if self.tab == Tab::Maps {
             self.scan.is_some() || self.mapview.is_busy()
         } else if self.tab == Tab::Data {
@@ -1304,6 +1344,8 @@ impl App {
             self.sounds.is_busy()
         } else if self.tab == Tab::Effects {
             self.effects.is_busy() || self.scan.is_some()
+        } else if self.tab == Tab::Materials {
+            self.materials.is_busy()
         } else {
             self.preview.loading || self.queue.state.lock().unwrap().inflight.len() > 0 || self.thumbs.len() < self.visible.len().min(12)
         };
@@ -1482,9 +1524,12 @@ impl eframe::App for App {
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.tab != Tab::Maps || !self.mapview.active {
+            self.mapview.release_cursor_lock(ui.ctx());
+        }
         match self.tab {
             Tab::Images => {
-                egui::Panel::right("details").resizable(true).default_size(460.0).show(ui, |ui| self.details(ui));
+                egui::Panel::right("details").resizable(true).default_size(460.0).show(ui, |ui| fixed_panel_ui(ui, |ui| self.details(ui)));
                 egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
             }
             Tab::Models => {
@@ -1492,9 +1537,15 @@ impl eframe::App for App {
                 let state = self.wgpu_state.clone();
                 self.models.ui(ui, state.as_ref());
             }
+            Tab::Animations => {
+                egui::CentralPanel::default().show(ui, |ui| self.anims_ui(ui));
+            }
+            Tab::Weapons => {
+                egui::CentralPanel::default().show(ui, |ui| self.weapons_ui(ui));
+            }
             Tab::Maps => {
                 if self.mapview.active {
-                    egui::Panel::left("map_zones").resizable(true).default_size(380.0).show(ui, |ui| self.maps_ui(ui));
+                    egui::Panel::left("map_zones").resizable(true).default_size(380.0).show(ui, |ui| fixed_panel_ui(ui, |ui| self.maps_ui(ui)));
                     egui::CentralPanel::default().show(ui, |ui| self.mapview_ui(ui));
                 } else {
                     egui::CentralPanel::default().show(ui, |ui| self.maps_ui(ui));

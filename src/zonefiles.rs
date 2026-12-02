@@ -146,8 +146,7 @@ pub(crate) fn with_nested_text(blob: &[u8], (hdr, at, n): (usize, usize, usize),
 
 /// Writes the zone at `zone_path` into `out`.
 pub fn unpack(zone_path: &Path, key: &ArchiveKey, out: &Path) -> Result<usize> {
-    let opened = fastfile::open(zone_path, key)?;
-    let zone = Zone::from_image(opened.version, opened.image)?;
+    let zone = Zone::open_shared(zone_path, key)?;
     std::fs::create_dir_all(out.join("assets"))?;
     let mut manifest = String::from("index\ttype\treference\textent\tfile\ttext\n");
     let nested = nested_entities(&zone);
