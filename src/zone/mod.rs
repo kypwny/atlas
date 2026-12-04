@@ -40,6 +40,7 @@ pub mod export_map;
 pub mod mapsrc;
 pub mod mapscene;
 pub mod mapwrite;
+pub mod mapedit;
 pub mod colltree;
 pub mod clipwrite;
 pub mod worldwrite;

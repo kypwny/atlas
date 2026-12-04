@@ -58,8 +58,14 @@ pub struct Layout {
     pub draw: Vec<(usize, usize)>,
     /// Offset of the 36-byte per-model records (bounds), indexed like the zone's static model list.
     pub insts: usize,
+    /// Offset of the world's static model count word (the inst and draw array pointers follow at +80 and +92).
+    pub static_count: usize,
+    /// Per-cell arrays of 44-byte culling tree nodes (offset, count).
+    pub cell_nodes: Vec<(usize, usize)>,
     /// Offset and count of the collision map's 76-byte static model records.
     pub clip_statics: (usize, usize),
+    /// Offset of the collision map's static model count word (the record pointer is at +4).
+    pub clip_statics_count: usize,
     /// Header offset, text offset and length (with the NUL) of the entity string; zero length when there is none.
     pub entity_text: (usize, usize, usize),
     /// Offset of the world header, and offset and count of the plane array (20-byte planes) the collision map's sides point into.
@@ -67,7 +73,7 @@ pub struct Layout {
     pub world_planes: (usize, usize),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MapSource {
     pub layout: Layout,
     pub name: String,
@@ -413,6 +419,8 @@ pub fn read(zone: &Zone, name: &str) -> Result<MapSource> {
     if let Some(w) = r.rec.world.as_ref() {
         let d = &zone.data;
         out.layout.insts = w.static_insts;
+        out.layout.static_count = w.static_count;
+        out.layout.cell_nodes = w.cell_nodes.clone();
         out.layout.world_header = w.header;
         out.layout.world_planes = w.planes;
         for (index, (at, model)) in w.static_models.iter().enumerate() {
@@ -427,6 +435,7 @@ pub fn read(zone: &Zone, name: &str) -> Result<MapSource> {
     let d = &zone.data;
     let mut best: Option<String> = None;
     out.layout.clip_statics = r.rec.clip_statics;
+    out.layout.clip_statics_count = r.rec.clips.iter().find(|c| c.tag == 0).map_or(0, |c| c.header + 76);
     for &(hdr, at, n) in &r.rec.map_ents {
         if n == 0 || at + n > d.len() {
             continue;

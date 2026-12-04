@@ -394,8 +394,10 @@ impl<'a> Replay<'a> {
         if self.rd32(p + 80) != 0 {
             let at = self.bytes(models, 36, 4)?;
             if self.apply {
+                let count_at = self.adjust(p);
                 if let Some(w) = self.rec.world.as_mut() {
                     w.static_insts = at;
+                    w.static_count = count_at;
                 }
             }
         }

@@ -219,6 +219,8 @@ pub struct WorldRec {
     pub static_models: Vec<(usize, Option<String>)>,
     /// Offset of the 36-byte per-model records that follow the draw records (bounds first: mins, maxs), one per static model.
     pub static_insts: usize,
+    /// Offset of the dpvs static model count word (the inst and draw array pointers are at +80 and +92).
+    pub static_count: usize,
     /// Offset of the world header, and offset and count of the plane array the collision map's sides point into (20-byte planes;
     /// the count word is at header + 8).
     pub header: usize,

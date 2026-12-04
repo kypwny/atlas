@@ -1,5 +1,5 @@
 //! Writing an edited .map back into a 3.19 zone: static models move / turn, entities change and grow, and what is not supported is refused.
-use atlas::zone::{Zone, export, mapsrc, mapwrite};
+use atlas::zone::{Zone, export, mapedit, mapsrc, mapwrite};
 use std::path::PathBuf;
 
 fn find(root: &std::path::Path, name: &str) -> PathBuf {
@@ -380,4 +380,148 @@ fn a_new_brush_is_drawn() {
         }
         assert!(done, "{name}: no material of the map could be used");
     }
+}
+
+/// The edit session owns the zone and its working source together: saving writes the edit and makes the written zone the new
+/// baseline, while undo/redo only move the working source (an edit can be redone after a save, or undone before one).
+#[test]
+fn the_edit_session_saves_and_undoes() {
+    let Some(root) = std::env::var_os("CODOL_TEST_319").map(PathBuf::from) else { return };
+    let key = export::find_key(&root).unwrap();
+    let path = find(&root, "mp_bridge.ff");
+    let mut edit = mapedit::MapEdit::open(&path, &key).unwrap();
+    assert!(!edit.is_dirty() && !edit.can_undo());
+    assert_eq!(edit.source().models.len(), edit.baseline().models.len(), "the session opens the zone's own source");
+    let before = edit.source().models[0].clone();
+
+    edit.checkpoint();
+    edit.source_mut().models[0].origin[0] = before.origin[0] + 25.0;
+    assert!(edit.is_dirty());
+    let plan = edit.plan().unwrap();
+    assert_eq!(plan.models_changed, 1, "{:?}", plan.notes);
+
+    let out = std::env::temp_dir().join(format!("atlas_mapedit_{}.ff", std::process::id()));
+    edit.save(&out).unwrap();
+    assert!(!edit.is_dirty(), "saving clears the dirty mark");
+
+    let after_zone = Zone::open(&out, &key).unwrap();
+    let after = mapsrc::read(&after_zone, "mp_bridge").unwrap();
+    assert!((after.models[0].origin[0] - (before.origin[0] + 25.0)).abs() < 0.01, "saved origin {:?}", after.models[0].origin);
+    let again = edit.plan().unwrap();
+    assert_eq!((again.models_changed, again.entities_changed), (0, false), "the written zone is the new baseline: {:?}", again.notes);
+
+    assert!(edit.undo());
+    assert!((edit.source().models[0].origin[0] - before.origin[0]).abs() < 1e-9);
+    assert!(edit.redo());
+    assert!((edit.source().models[0].origin[0] - (before.origin[0] + 25.0)).abs() < 1e-9);
+    let _ = std::fs::remove_file(&out);
+}
+
+/// Static models can be added and deleted: the draw, bounds and collision arrays and the culling lists follow, the zone reads
+/// back, and the world's structural check still holds.
+#[test]
+fn static_models_can_be_added_and_deleted() {
+    let Some(root) = std::env::var_os("CODOL_TEST_319").map(PathBuf::from) else { return };
+    let key = export::find_key(&root).unwrap();
+    let path = find(&root, "mp_bridge.ff");
+    let mut edit = mapedit::MapEdit::open(&path, &key).unwrap();
+    let before = edit.source().models.len();
+    edit.checkpoint();
+
+    let mut copy = edit.source().models[0].clone();
+    copy.origin[0] += 64.0;
+    let copy_origin = copy.origin;
+    edit.source_mut().models.push(copy);
+    let out = std::env::temp_dir().join(format!("atlas_add_model_{}.ff", std::process::id()));
+    assert!(!out.exists());
+    // undo before saving touches no file; redo brings the edit back
+    assert!(edit.undo());
+    assert!(!out.exists(), "undo must not write the zone");
+    assert!(edit.redo());
+    let plan = edit.save(&out).unwrap();
+    assert!(plan.models_changed >= 1, "{:?}", plan.notes);
+
+    let zone = Zone::open(&out, &key).unwrap();
+    let after = mapsrc::read(&zone, "mp_bridge").unwrap();
+    assert_eq!(after.models.len(), before + 1, "the added model must be in the written zone");
+    let last = after.models.last().unwrap();
+    assert!((last.origin[0] - copy_origin[0]).abs() < 0.01 && (last.origin[1] - copy_origin[1]).abs() < 0.01 && (last.origin[2] - copy_origin[2]).abs() < 0.01, "placement {:?} vs {copy_origin:?}", last.origin);
+    let bad = atlas::zone::worldwrite::check(&zone).unwrap();
+    assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(8)]);
+
+    // delete the model that was just added
+    edit.checkpoint();
+    let n = edit.source().models.len();
+    edit.source_mut().models.remove(n - 1);
+    let out = std::env::temp_dir().join(format!("atlas_del_model_{}.ff", std::process::id()));
+    edit.save(&out).unwrap();
+    let zone = Zone::open(&out, &key).unwrap();
+    let back = mapsrc::read(&zone, "mp_bridge").unwrap();
+    assert_eq!(back.models.len(), before, "the deleted model must be gone");
+    let bad = atlas::zone::worldwrite::check(&zone).unwrap();
+    assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(8)]);
+
+    // delete the first model: every later model index (and the culling lists that name them) shifts down
+    let second = edit.source().models[1].clone();
+    edit.checkpoint();
+    edit.source_mut().models.remove(0);
+    let out = std::env::temp_dir().join(format!("atlas_del_model0_{}.ff", std::process::id()));
+    edit.save(&out).unwrap();
+    let zone = Zone::open(&out, &key).unwrap();
+    let shifted = mapsrc::read(&zone, "mp_bridge").unwrap();
+    assert_eq!(shifted.models.len(), before - 1);
+    let first = &shifted.models[0];
+    assert_eq!(first.name, second.name, "the old second model must now be first");
+    assert!((first.origin[0] - second.origin[0]).abs() < 0.01 && (first.origin[1] - second.origin[1]).abs() < 0.01, "{:?} vs {:?}", first.origin, second.origin);
+    let bad = atlas::zone::worldwrite::check(&zone).unwrap();
+    assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(8)]);
+    let _ = std::fs::remove_file(&out);
+}
+
+/// A structural static model change and an entity edit in one save: the save stages the structural change first, then applies
+/// the entity edit, so both land in the written zone.
+#[test]
+fn a_structural_edit_and_an_entity_edit_save_together() {
+    let Some(root) = std::env::var_os("CODOL_TEST_319").map(PathBuf::from) else { return };
+    let key = export::find_key(&root).unwrap();
+    let path = find(&root, "mp_bridge.ff");
+    let mut edit = mapedit::MapEdit::open(&path, &key).unwrap();
+    let (models_before, entities_before) = (edit.source().models.len(), edit.source().entities.len());
+    edit.checkpoint();
+    let mut copy = edit.source().models[0].clone();
+    copy.origin[1] += 32.0;
+    let copy_origin = copy.origin;
+    let source = edit.source_mut();
+    source.models.push(copy);
+    source.entities.push(mapsrc::Entity {
+        keys: vec![
+            ("classname".into(), "script_origin".into()),
+            ("targetname".into(), "atlas_combined".into()),
+            ("origin".into(), "1 2 3".into()),
+        ],
+    });
+    let out = std::env::temp_dir().join(format!("atlas_combined_{}.ff", std::process::id()));
+    edit.save(&out).unwrap();
+
+    let zone = Zone::open(&out, &key).unwrap();
+    let after = mapsrc::read(&zone, "mp_bridge").unwrap();
+    assert_eq!(after.models.len(), models_before + 1, "the added model is there");
+    assert_eq!(after.entities.len(), entities_before + 1, "the added entity is there");
+    let last = after.models.last().unwrap();
+    assert!((last.origin[1] - copy_origin[1]).abs() < 0.01, "placement {:?} vs {copy_origin:?}", last.origin);
+    assert_eq!(after.entities.last().unwrap().get("targetname"), Some("atlas_combined"));
+    let bad = atlas::zone::worldwrite::check(&zone).unwrap();
+    assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(8)]);
+
+    // delete the added entity again; the entity text is rewritten
+    edit.checkpoint();
+    let n = edit.source().entities.len();
+    edit.source_mut().entities.remove(n - 1);
+    let out = std::env::temp_dir().join(format!("atlas_combined_del_{}.ff", std::process::id()));
+    edit.save(&out).unwrap();
+    let zone = Zone::open(&out, &key).unwrap();
+    let after = mapsrc::read(&zone, "mp_bridge").unwrap();
+    assert_eq!(after.entities.len(), entities_before, "the added entity must be gone");
+    assert!(!after.entities.iter().any(|e| e.get("targetname") == Some("atlas_combined")));
+    let _ = std::fs::remove_file(&out);
 }

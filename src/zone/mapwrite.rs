@@ -3,8 +3,9 @@
 //! * **Entities.** The entity text nested in the collision map is replaced (it may change length; `ZoneBuilder` relocates what
 //!   lies behind it).
 //! * **Static models.** Moving, turning and scaling a model rewrites its draw record (origin, axis, scale), its culling bounds
-//!   and, when the model has collision, its collision record (origin, inverse scaled axis, absolute bounds). Adding or
-//!   deleting static models changes counts and lists all over the world asset and is refused.
+//!   and, when the model has collision, its collision record (origin, inverse scaled axis, absolute bounds). Adding or deleting
+//!   models rebuilds those three arrays and repairs the culling nodes' model lists; a new model copies the record of one of the
+//!   same name. Such a structural change is staged before entity or brush edits in the same save.
 //! * **Brushes.** Added, deleted and changed collision brushes of the world and of existing brush models are rewritten by
 //!   [`clipwrite`](super::clipwrite) (new brushes without edge data; the BSP and the terrain keep their shape). New brush
 //!   entities (a brush model that does not exist yet) are refused.
@@ -127,17 +128,15 @@ pub fn plan_with(zone: &Zone, orig: &MapSource, edited: &MapSource, opts: super:
         Err(e) if e.to_string().contains("brush models of the map differ") => return Err(e),
         Err(_) => true,
     };
-    if orig.models.len() != edited.models.len() {
-        bail!("the map has {} static models, the zone {}: adding or deleting static models is not supported yet", edited.models.len(), orig.models.len());
-    }
+    let models_differ = orig.models.len() != edited.models.len();
     let lay = &orig.layout;
     let mut plan = Plan::default();
-    let changed: Vec<usize> = (0..orig.models.len()).filter(|&i| !same_placement(&orig.models[i], &edited.models[i])).collect();
+    let changed: Vec<usize> = if models_differ { Vec::new() } else { (0..orig.models.len()).filter(|&i| !same_placement(&orig.models[i], &edited.models[i])).collect() };
     let entities_changed = !entities_equal(&orig.entities, &edited.entities);
 
     let world_at = lay.draw.first().map(|d| d.0);
     let clip_at = if lay.entity_text.2 > 0 { Some(lay.entity_text.0) } else if lay.clip_statics.1 > 0 { Some(lay.clip_statics.0) } else { None };
-    if (!changed.is_empty() && world_at.is_none()) || (entities_changed && lay.entity_text.2 == 0) || (brush_edit && lay.clip_statics.1 == 0 && lay.entity_text.2 == 0) {
+    if ((models_differ || !changed.is_empty()) && world_at.is_none()) || (entities_changed && lay.entity_text.2 == 0) || (brush_edit && lay.clip_statics.1 == 0 && lay.entity_text.2 == 0) {
         bail!("this zone has no static models or entity text to write to");
     }
     if let Some(w) = world_at {
@@ -153,6 +152,12 @@ pub fn plan_with(zone: &Zone, orig: &MapSource, edited: &MapSource, opts: super:
     let (world_start, clip_start) = (zone.assets.get(plan.world_asset).map_or(0, |a| a.start), zone.assets.get(plan.clip_asset).map_or(0, |a| a.start));
 
     let mut used_clip: HashSet<usize> = HashSet::new();
+    if models_differ {
+        if entities_changed || brush_edit {
+            bail!("adding or deleting static models cannot share a save with entity or brush edits; save the structural change first");
+        }
+        plan_models(zone, orig, edited, &mut plan, world_start, clip_start)?;
+    } else {
     for &i in &changed {
         let (old, new) = (&orig.models[i], &edited.models[i]);
         let (draw_at, list_index) = lay.draw[i];
@@ -240,6 +245,7 @@ pub fn plan_with(zone: &Zone, orig: &MapSource, edited: &MapSource, opts: super:
         }
         plan.models_changed += 1;
     }
+    }
 
     if entities_changed {
         let (hdr, at, n) = lay.entity_text;
@@ -315,20 +321,267 @@ pub fn plan_with(zone: &Zone, orig: &MapSource, edited: &MapSource, opts: super:
     Ok(plan)
 }
 
-/// Reads `map_text`, compares it with the zone at `zone_path` and writes the changed zone to `out` (unsigned).
-pub fn apply(zone_path: &std::path::Path, key: &super::fastfile::ArchiveKey, map_text: &str, out: &std::path::Path) -> Result<Plan> {
-    apply_with(zone_path, key, map_text, out, super::clipwrite::Options::default())
+fn rd16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
 }
 
-/// [`apply`] with options for the collision rewrite.
-pub fn apply_with(zone_path: &std::path::Path, key: &super::fastfile::ArchiveKey, map_text: &str, out: &std::path::Path, opts: super::clipwrite::Options) -> Result<Plan> {
-    let opened = super::fastfile::open(zone_path, key)?;
-    let zone = Zone::from_image(opened.version, opened.image.clone())?;
-    let name = zone_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let orig = mapsrc::read(&zone, &name)?;
-    let edited = mapsrc::parse_map(map_text)?;
-    let plan = plan_with(&zone, &orig, &edited, opts)?;
-    let mut builder = super::writer::ZoneBuilder::from_zone(&zone);
+fn rd32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+/// Writes a model's placement into a 76-byte draw record (origin at 0, axis rows at 12, scale at 48).
+fn put_placement(record: &mut [u8], old: &StaticModel, new: &StaticModel) {
+    let keep = same_angles(old, new);
+    for k in 0..3 {
+        put(record, 4 * k, new.origin[k] as f32);
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            put(record, 12 + 12 * r + 4 * c, if keep { old.axis[r][c] } else { new.axis[r][c] } as f32);
+        }
+    }
+    put(record, 48, if new.scale > 0.0 { new.scale as f32 } else { 1.0 });
+}
+
+/// Moves a 36-byte instance-bounds record with the model: a pure move shifts the box, a turn or scale grows it.
+fn put_bounds(inst: &mut [u8], old: &StaticModel, new: &StaticModel) {
+    let old_scale = old.scale.max(1e-6);
+    let new_scale = if new.scale > 0.0 { new.scale } else { 1.0 };
+    let pure = same_angles(old, new) && (old_scale - new_scale).abs() < 1e-3;
+    let delta: [f32; 3] = std::array::from_fn(|k| (new.origin[k] - old.origin[k]) as f32);
+    if pure {
+        for k in 0..3 {
+            put(inst, 4 * k, f32_at(inst, 4 * k) + delta[k]);
+            put(inst, 24 + 4 * k, f32_at(inst, 24 + 4 * k) + delta[k]);
+        }
+    } else {
+        let mins: [f32; 3] = std::array::from_fn(|k| f32_at(inst, 4 * k));
+        let size: [f32; 3] = std::array::from_fn(|k| f32_at(inst, 12 + 4 * k));
+        let centre: [f32; 3] = std::array::from_fn(|k| mins[k] + size[k] * 0.5 - old.origin[k] as f32);
+        let ratio = new_scale as f32 / old_scale as f32;
+        let radius = ((centre.iter().map(|x| x * x).sum::<f32>()).sqrt() + (size.iter().map(|x| x * x).sum::<f32>()).sqrt() * 0.5) * ratio;
+        for k in 0..3 {
+            put(inst, 4 * k, new.origin[k] as f32 - radius);
+            put(inst, 12 + 4 * k, radius * 2.0);
+            put(inst, 24 + 4 * k, new.origin[k] as f32 - radius);
+        }
+    }
+}
+
+/// Writes a model's placement into a 76-byte collision record (origin at 4, inverse scaled axis at 16, box at 52/64).
+fn put_collision(record: &mut [u8], old: &StaticModel, new: &StaticModel) {
+    let old_scale = old.scale.max(1e-6);
+    let new_scale = if new.scale > 0.0 { new.scale } else { 1.0 };
+    let keep = same_angles(old, new);
+    for k in 0..3 {
+        put(record, 4 + 4 * k, new.origin[k] as f32);
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            let v = if keep { old.axis[c][r] } else { new.axis[c][r] };
+            put(record, 16 + 12 * r + 4 * c, v as f32 / new_scale as f32);
+        }
+    }
+    let mid: [f32; 3] = std::array::from_fn(|k| f32_at(record, 52 + 4 * k));
+    let half: [f32; 3] = std::array::from_fn(|k| f32_at(record, 64 + 4 * k));
+    if keep && (old_scale - new_scale).abs() < 1e-3 {
+        for k in 0..3 {
+            put(record, 52 + 4 * k, mid[k] + (new.origin[k] - old.origin[k]) as f32);
+        }
+    } else {
+        let offset: [f32; 3] = std::array::from_fn(|k| mid[k] - old.origin[k] as f32);
+        let ratio = new_scale as f32 / old_scale as f32;
+        let radius = ((offset.iter().map(|x| x * x).sum::<f32>()).sqrt() + (half.iter().map(|x| x * x).sum::<f32>()).sqrt()) * ratio;
+        for k in 0..3 {
+            put(record, 52 + 4 * k, new.origin[k] as f32);
+            put(record, 64 + 4 * k, radius);
+        }
+    }
+}
+
+fn apply_edits(blob: &mut Vec<u8>, mut edits: Vec<(usize, usize, Vec<u8>)>) -> Result<()> {
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut previous = usize::MAX;
+    for (at, old_len, bytes) in edits {
+        if at + old_len > blob.len() {
+            bail!("a static model edit lies outside its asset");
+        }
+        if at + old_len > previous {
+            bail!("two static model edits overlap");
+        }
+        blob.splice(at..at + old_len, bytes);
+        previous = at;
+    }
+    Ok(())
+}
+
+/// Adds and deletes static models: the world's draw and instance-bounds arrays and the collision map's records are rebuilt
+/// from `edited`, and the culling nodes' model lists are repaired. Only called when the numbers differ and nothing else in
+/// the map changed (the caller stages such a save).
+fn plan_models(zone: &Zone, orig: &MapSource, edited: &MapSource, plan: &mut Plan, world_start: usize, clip_start: usize) -> Result<()> {
+    let lay = &orig.layout;
+    let n = orig.models.len();
+    if n == 0 || lay.draw.len() != n || lay.insts == 0 || lay.static_count == 0 {
+        bail!("this zone has no static model arrays to add to or delete from");
+    }
+    let draw_at = lay.draw[0].0;
+    for (i, (at, _)) in lay.draw.iter().enumerate() {
+        if *at != draw_at + 76 * i {
+            bail!("the zone's static model draw records are not contiguous");
+        }
+    }
+    let (draw, insts) = (draw_at - world_start, lay.insts - world_start);
+    if draw + 76 * n > plan.world_blob.len() || insts + 36 * n > plan.world_blob.len() {
+        bail!("the world asset does not hold its static model arrays");
+    }
+
+    // What each edited model was in the zone: the same placement keeps its record, anything else is a new model.
+    let mut used = vec![false; n];
+    let mut matched: Vec<Option<usize>> = vec![None; edited.models.len()];
+    for (e, m) in edited.models.iter().enumerate() {
+        if let Some(o) = (0..n).find(|&o| !used[o] && same_placement(&orig.models[o], m)) {
+            used[o] = true;
+            matched[e] = Some(o);
+        }
+    }
+    let deleted: Vec<usize> = (0..n).filter(|&o| !used[o]).collect();
+    let added: Vec<usize> = (0..edited.models.len()).filter(|&e| matched[e].is_none()).collect();
+    if added.len() > u16::MAX as usize {
+        bail!("too many static models to index in 16 bits");
+    }
+
+    // The collision record of each existing model, found by origin and orientation.
+    let (c0, cn) = lay.clip_statics;
+    let mut clip_of = vec![None; n];
+    if c0 > 0 && cn > 0 && !plan.clip_blob.is_empty() {
+        let mut taken = vec![false; cn];
+        for (mi, m) in orig.models.iter().enumerate() {
+            let old_scale = m.scale.max(1e-6);
+            for ci in 0..cn {
+                if taken[ci] {
+                    continue;
+                }
+                let at = c0 + 76 * ci - clip_start;
+                if at + 76 > plan.clip_blob.len() {
+                    continue;
+                }
+                let o = [f32_at(&plan.clip_blob, at + 4), f32_at(&plan.clip_blob, at + 8), f32_at(&plan.clip_blob, at + 12)];
+                if o != m.origin.map(|x| x as f32) {
+                    continue;
+                }
+                let matches = (0..3).all(|r| (0..3).all(|c| (f32_at(&plan.clip_blob, at + 16 + 12 * r + 4 * c) - (m.axis[c][r] / old_scale) as f32).abs() < 2e-3));
+                if matches {
+                    clip_of[mi] = Some(ci);
+                    taken[ci] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut draws = Vec::with_capacity(76 * edited.models.len());
+    let mut insts_bytes = Vec::with_capacity(36 * edited.models.len());
+    let mut clips = Vec::with_capacity(76 * cn);
+    let mut new_clip_count = 0usize;
+    for (e, m) in edited.models.iter().enumerate() {
+        let Some(template) = matched[e].or_else(|| orig.models.iter().position(|o| o.name == m.name)) else {
+            bail!("no existing static model named {:?} to copy for the new one", m.name);
+        };
+        let old = &orig.models[template];
+        let mut record = plan.world_blob[draw + 76 * template..draw + 76 * template + 76].to_vec();
+        put_placement(&mut record, old, m);
+        draws.extend_from_slice(&record);
+        let mut bounds = plan.world_blob[insts + 36 * template..insts + 36 * template + 36].to_vec();
+        put_bounds(&mut bounds, old, m);
+        insts_bytes.extend_from_slice(&bounds);
+        if let Some(ci) = clip_of[template] {
+            let at = c0 + 76 * ci - clip_start;
+            let mut record = plan.clip_blob[at..at + 76].to_vec();
+            put_collision(&mut record, old, m);
+            clips.extend_from_slice(&record);
+            new_clip_count += 1;
+        }
+    }
+
+    let mut world_edits = vec![
+        (draw, 76 * n, draws),
+        (insts, 36 * n, insts_bytes),
+        (lay.static_count - world_start, 4, (edited.models.len() as u32).to_le_bytes().to_vec()),
+    ];
+
+    // The culling nodes list model indices in inline arrays that follow each cell's node array, in node order.
+    let index_of: Vec<Option<u16>> = {
+        let mut v = vec![None; n];
+        for (e, o) in matched.iter().enumerate() {
+            if let Some(o) = o {
+                v[*o] = Some(e as u16);
+            }
+        }
+        v
+    };
+    let additions: Vec<u16> = added.iter().map(|&e| e as u16).collect();
+    let mut list_len: std::collections::HashMap<usize, u16> = Default::default();
+    let mut list_edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut add_target: Option<usize> = None;
+    for &(nodes, count) in &lay.cell_nodes {
+        let mut cursor = nodes + 44 * count;
+        for j in 0..count {
+            let node = nodes + 44 * j;
+            let entries = rd16(&zone.data, node + 34) as usize;
+            if rd32(&zone.data, node + 36) != super::replay::INLINE {
+                continue;
+            }
+            let list = cursor;
+            cursor += 2 * entries;
+            if list_len.contains_key(&list) {
+                continue;
+            }
+            let mut values: Vec<u16> = (0..entries).map(|k| rd16(&zone.data, list + 2 * k)).filter_map(|v| index_of.get(v as usize).copied().flatten()).collect();
+            if add_target.is_none() && !additions.is_empty() {
+                add_target = Some(list);
+                values.extend_from_slice(&additions);
+            }
+            if values.len() > u16::MAX as usize {
+                bail!("a culling list would overflow 16 bits");
+            }
+            list_len.insert(list, values.len() as u16);
+            list_edits.push((list - world_start, 2 * entries, values.iter().flat_map(|v| v.to_le_bytes()).collect()));
+        }
+    }
+    for &(nodes, count) in &lay.cell_nodes {
+        let mut cursor = nodes + 44 * count;
+        for j in 0..count {
+            let node = nodes + 44 * j;
+            let entries = rd16(&zone.data, node + 34) as usize;
+            if rd32(&zone.data, node + 36) != super::replay::INLINE {
+                continue;
+            }
+            let list = cursor;
+            cursor += 2 * entries;
+            if let Some(&len) = list_len.get(&list) {
+                world_edits.push((node + 34 - world_start, 2, len.to_le_bytes().to_vec()));
+            }
+        }
+    }
+    world_edits.extend(list_edits);
+    apply_edits(&mut plan.world_blob, world_edits)?;
+
+    if cn > 0 {
+        let mut clip_edits = vec![
+            (c0 - clip_start, 76 * cn, clips),
+            (lay.clip_statics_count - clip_start, 4, (new_clip_count as u32).to_le_bytes().to_vec()),
+        ];
+        apply_edits(&mut plan.clip_blob, clip_edits.split_off(0))?;
+    }
+    plan.world_changed = true;
+    plan.models_changed = deleted.len() + added.len();
+    plan.notes.push(format!("static models: {} added, {} deleted ({} now)", added.len(), deleted.len(), edited.models.len()));
+    Ok(())
+}
+
+/// The zone image with `plan` applied. The caller seals it (the image itself carries no key material).
+pub fn build_image(zone: &Zone, plan: &Plan) -> Result<Vec<u8>> {
+    let mut builder = super::writer::ZoneBuilder::from_zone(zone);
     if plan.models_changed > 0 || plan.world_changed {
         builder.replace_same_layout(plan.world_asset, plan.world_blob.clone());
     }
@@ -337,9 +590,59 @@ pub fn apply_with(zone_path: &std::path::Path, key: &super::fastfile::ArchiveKey
     } else if plan.models_changed > 0 || plan.entities_changed {
         builder.replace_same_layout(plan.clip_asset, plan.clip_blob.clone());
     }
-    let built = builder.build(&zone)?;
+    Ok(builder.build(zone)?.image)
+}
+
+/// Plans and builds `edited` against `zone`. A static model count change is applied first, as its own revision, when the same
+/// save also edits entities or brushes: their offsets would otherwise move under the array splice. Returns the combined plan
+/// and the image to seal.
+pub fn build(zone: &Zone, version: u32, orig: &MapSource, edited: &MapSource) -> Result<(Plan, Vec<u8>)> {
+    let structural = orig.models.len() != edited.models.len();
+    let entities_same = entities_equal(&orig.entities, &edited.entities);
+    let brushes_same = brush_differences(orig, edited).is_ok_and(|d| d.is_empty());
+    if structural && (!entities_same || !brushes_same) {
+        let mut staged = edited.clone();
+        staged.entities = orig.entities.clone();
+        staged.world = orig.world.clone();
+        staged.submodels = orig.submodels.clone();
+        let stage = plan(zone, orig, &staged)?;
+        let image = build_image(zone, &stage)?;
+        let zone_a = Zone::from_image(version, image)?;
+        let orig_a = mapsrc::read(&zone_a, &orig.name)?;
+        let mut plan = plan(&zone_a, &orig_a, edited)?;
+        let image = build_image(&zone_a, &plan)?;
+        plan.models_changed += stage.models_changed;
+        plan.collision_changed += stage.collision_changed;
+        plan.world_changed |= stage.world_changed;
+        plan.notes.extend(stage.notes);
+        return Ok((plan, image));
+    }
+    let plan = plan(zone, orig, edited)?;
+    let image = build_image(zone, &plan)?;
+    Ok((plan, image))
+}
+
+/// Reads `map_text`, compares it with the zone at `zone_path` and writes the changed zone to `out` (unsigned).
+pub fn apply(zone_path: &std::path::Path, key: &super::fastfile::ArchiveKey, map_text: &str, out: &std::path::Path) -> Result<Plan> {
+    apply_with(zone_path, key, map_text, out, super::clipwrite::Options::default())
+}
+
+/// [`apply`] with options for the collision rewrite.
+pub fn apply_with(zone_path: &std::path::Path, key: &super::fastfile::ArchiveKey, map_text: &str, out: &std::path::Path, opts: super::clipwrite::Options) -> Result<Plan> {
+    let opened = super::fastfile::open(zone_path, key)?;
+    let zone = Zone::from_image(opened.version, opened.image)?;
+    let name = zone_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let orig = mapsrc::read(&zone, &name)?;
+    let edited = mapsrc::parse_map(map_text)?;
+    let (plan, image) = if opts.rebuild_bsp || opts.render_new_brushes {
+        let plan = plan_with(&zone, &orig, &edited, opts)?;
+        let image = build_image(&zone, &plan)?;
+        (plan, image)
+    } else {
+        build(&zone, opened.version, &orig, &edited)?
+    };
     let mut container = opened.container.clone();
     container.signed = false;
-    std::fs::write(out, super::fastfile::seal(&built.image, opened.version, &container)?)?;
+    std::fs::write(out, super::fastfile::seal(&image, opened.version, &container)?)?;
     Ok(plan)
 }
