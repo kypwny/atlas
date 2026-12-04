@@ -52,8 +52,7 @@ fn index_config_file() -> Option<std::path::PathBuf> {
 
 pub struct ModelTab {
     catalog: Option<Arc<ModelCatalog>>,
-    filter: String,
-    applied: Option<String>,
+    applied: Option<(crate::settings::ListPrefs, usize, usize)>,
     visible: Vec<usize>,
     selected: Option<usize>,
     model: Option<Arc<Model>>,
@@ -69,6 +68,16 @@ pub struct ModelTab {
     cull: Cull,
     wire: bool,
     viewer: Option<Viewer>,
+    /// The theme colours the viewer draws with (set by the app when the theme changes).
+    chrome: viewer::RenderChrome,
+    /// The theme's UI colours, for labels and legends.
+    colors: crate::theme::ThemeColors,
+    /// The search and sort of the list (persisted as the Models tab's preferences).
+    pub list: crate::settings::ListPrefs,
+    /// A Ctrl+F request to focus the search box, taken by the list.
+    pub focus_search: bool,
+    /// The theme's icon glyphs.
+    icons: crate::theme::IconMap,
     ctx: Option<egui::Context>,
     index: Option<Arc<ModelIndex>>,
     /// How the mouse moves the camera (set from the settings every frame).
@@ -112,7 +121,6 @@ impl ModelTab {
         let (tex_tx, tex_rx) = channel();
         Self {
             catalog: None,
-            filter: String::new(),
             applied: None,
             visible: Vec::new(),
             selected: None,
@@ -129,6 +137,11 @@ impl ModelTab {
             cull: Cull::Material,
             wire: false,
             viewer: None,
+            chrome: viewer::RenderChrome::default(),
+            colors: Default::default(),
+            list: Default::default(),
+            focus_search: false,
+            icons: Default::default(),
             ctx: None,
             index: None,
             camera_style: Default::default(),
@@ -571,34 +584,42 @@ impl ModelTab {
     }
 
     fn refilter(&mut self) {
-        if self.applied.as_deref() == Some(self.filter.as_str()) {
+        let key = (self.list.clone(), self.catalog.as_ref().map_or(0, |c| c.entries.len()), self.zone_models.len());
+        if self.applied.as_ref() == Some(&key) {
             return;
         }
-        let words: Vec<String> = self.filter.split_whitespace().map(str::to_lowercase).collect();
+        let prefs = self.list.clone();
+        let sort = prefs.sort;
         if let Some(cat) = self.catalog.clone() {
-            self.visible = cat
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    let n = e.name.to_lowercase();
-                    words.iter().all(|w| n.contains(w.as_str()))
-                })
-                .map(|(i, _)| i)
-                .collect();
+            let visible = crate::app::assetlist::visible(
+                cat.entries.len(),
+                |i| cat.entries[i].name.as_str(),
+                |i| match sort {
+                    crate::settings::SortKey::Size => crate::app::assetlist::SortVal::Bytes(cat.entries[i].size),
+                    crate::settings::SortKey::Format => crate::app::assetlist::SortVal::Format(0),
+                    crate::settings::SortKey::Rows => crate::app::assetlist::SortVal::Rows(0),
+                    crate::settings::SortKey::Name => crate::app::assetlist::SortVal::Name(cat.entries[i].name.to_lowercase()),
+                },
+                &prefs,
+            );
+            self.visible = visible;
         } else {
-            self.visible = self
-                .zone_models
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    let n = m.name.to_lowercase();
-                    words.iter().all(|w| n.contains(w.as_str()))
-                })
-                .map(|(i, _)| i)
-                .collect();
+            let visible = crate::app::assetlist::visible(
+                self.zone_models.len(),
+                |i| self.zone_models[i].name.as_str(),
+                |i| match sort {
+                    crate::settings::SortKey::Rows => {
+                        let m = &self.zone_models[i];
+                        crate::app::assetlist::SortVal::Rows(m.lods.first().map_or(0, |l| l.parts.iter().map(|p| p.faces.len() as u64).sum()))
+                    }
+                    crate::settings::SortKey::Size | crate::settings::SortKey::Format => crate::app::assetlist::SortVal::Bytes(0),
+                    crate::settings::SortKey::Name => crate::app::assetlist::SortVal::Name(self.zone_models[i].name.to_lowercase()),
+                },
+                &prefs,
+            );
+            self.visible = visible;
         }
-        self.applied = Some(self.filter.clone());
+        self.applied = Some(key);
     }
 
     /// Export controls: formats, textures, and the button that writes the selected model with its skeleton and skin weights.
@@ -670,7 +691,7 @@ impl ModelTab {
                 self.export_selected();
             }
             if let Some((ok, m)) = &self.export_message {
-                ui.colored_label(if *ok { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED }, m);
+                ui.colored_label(crate::app::extras::col(if *ok { self.colors.success } else { self.colors.error }), m);
             }
         });
     }
@@ -748,6 +769,16 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
         ));
     }
 
+    /// The active theme: UI colours and the renderer's chrome (a viewer created later gets them in `ui`).
+    pub fn set_theme(&mut self, theme: &crate::theme::Theme) {
+        self.chrome = viewer::RenderChrome::from_theme(theme);
+        self.colors = theme.colors.clone();
+        self.icons = theme.icons.clone();
+        if let Some(v) = &mut self.viewer {
+            v.set_chrome(&self.chrome);
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, state: Option<&RenderState>) {
         self.ctx = Some(ui.ctx().clone());
         self.poll();
@@ -760,6 +791,9 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
         self.refilter();
         if self.viewer.is_none() {
             self.viewer = state.map(Viewer::new);
+            if let Some(v) = &mut self.viewer {
+                v.set_chrome(&self.chrome);
+            }
             self.request_textures();
         }
         if !self.uploaded {
@@ -775,19 +809,24 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
 
     fn list(&mut self, ui: &mut egui::Ui) {
         if let Some(cat) = self.catalog.clone() {
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("search models…").desired_width(f32::INFINITY));
-            ui.weak(format!("{} of {} models", self.visible.len(), cat.entries.len()));
+            crate::app::assetlist::controls(
+                ui,
+                crate::settings::TabId::Models,
+                &mut self.list,
+                &[crate::settings::SortKey::Name, crate::settings::SortKey::Size],
+                &mut self.focus_search,
+                &self.icons,
+            );
+            crate::app::assetlist::count_label(ui, self.visible.len(), cat.entries.len(), "models");
             let many = cat.providers.len() > 1;
             let mut clicked = None;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, self.visible.len(), |ui, range| {
+            crate::app::assetlist::rows(ui, self.visible.len(), |ui, i| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                for i in range {
-                    let ei = self.visible[i];
-                    let e = &cat.entries[ei];
-                    let text = if many { format!("{}   {} KiB · {}", e.name, e.size.div_ceil(1024), cat.providers[e.provider].label()) } else { format!("{}   {} KiB", e.name, e.size.div_ceil(1024)) };
-                    if ui.selectable_label(self.selected == Some(ei), text).clicked() {
-                        clicked = Some(ei);
-                    }
+                let ei = self.visible[i];
+                let e = &cat.entries[ei];
+                let text = if many { format!("{}   {} KiB · {}", e.name, e.size.div_ceil(1024), cat.providers[e.provider].label()) } else { format!("{}   {} KiB", e.name, e.size.div_ceil(1024)) };
+                if ui.selectable_label(self.selected == Some(ei), text).clicked() {
+                    clicked = Some(ei);
                 }
             });
             if let Some(ei) = clicked {
@@ -818,26 +857,27 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
             return;
         }
 
-        let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-        ui.allocate_ui_with_layout(row_size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Rescan").clicked() {
-                self.scan_zone_models();
-            }
-            let w = (ui.available_width() - 2.0).max(40.0);
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("search zone models…").desired_width(w));
-        });
-        ui.weak(format!("{} of {} zone models", self.visible.len(), self.zone_models.len()));
+        if ui.small_button("Rescan").clicked() {
+            self.scan_zone_models();
+        }
+        crate::app::assetlist::controls(
+            ui,
+            crate::settings::TabId::Models,
+            &mut self.list,
+            &[crate::settings::SortKey::Name, crate::settings::SortKey::Rows],
+            &mut self.focus_search,
+            &self.icons,
+        );
+        crate::app::assetlist::count_label(ui, self.visible.len(), self.zone_models.len(), "zone models");
         let mut clicked = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, self.visible.len(), |ui, range| {
+        crate::app::assetlist::rows(ui, self.visible.len(), |ui, i| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            for i in range {
-                let mi = self.visible[i];
-                let m = &self.zone_models[mi];
-                let tris: usize = m.lods.first().map(|l| l.parts.iter().map(|p| p.faces.len()).sum()).unwrap_or(0);
-                let text = format!("{}   {} tris · {}", m.name, tris, m.zone);
-                if ui.selectable_label(self.zone_selected == Some(mi), text).clicked() {
-                    clicked = Some(mi);
-                }
+            let mi = self.visible[i];
+            let m = &self.zone_models[mi];
+            let tris: usize = m.lods.first().map(|l| l.parts.iter().map(|p| p.faces.len()).sum()).unwrap_or(0);
+            let text = format!("{}   {} tris · {}", m.name, tris, m.zone);
+            if ui.selectable_label(self.zone_selected == Some(mi), text).clicked() {
+                clicked = Some(mi);
             }
         });
         if let Some(mi) = clicked {
@@ -850,7 +890,7 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
             ui.weak("loading…");
         }
         if let Some(e) = &self.error {
-            ui.colored_label(Color32::LIGHT_RED, e);
+            ui.colored_label(crate::app::extras::col(self.colors.error), e);
         }
         let Some(m) = self.model.clone() else {
             if !self.loading && self.error.is_none() {
@@ -908,7 +948,7 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (i, s) in m.surfaces.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    let t = viewer::surface_tint(i);
+                    let t = self.chrome.surface_palette[i % self.chrome.surface_palette.len()];
                     let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
                     ui.painter().rect_filled(r, 2.0, Color32::from_rgb(t[0], t[1], t[2]));
                     if let Some(v) = self.surface_visible.get_mut(i) {
@@ -923,9 +963,9 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
                         let Some(name) = name else { continue };
                         let state = self.tex_state.get(&name.to_ascii_lowercase());
                         let (mark, color) = match state {
-                            Some(TexState::Ready) => ("OK", Color32::LIGHT_GREEN),
-                            Some(TexState::Failed(_)) => ("missing", Color32::LIGHT_RED),
-                            _ => ("...", Color32::GRAY),
+                            Some(TexState::Ready) => ("OK", crate::app::extras::col(self.colors.success)),
+                            Some(TexState::Failed(_)) => ("missing", crate::app::extras::col(self.colors.error)),
+                            _ => ("...", crate::app::extras::col(self.colors.muted)),
                         };
                         let r = ui.colored_label(color, format!("    {label}: {name}  [{mark}]"));
                         if let Some(TexState::Failed(e)) = state {
@@ -974,9 +1014,9 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             None => {
-                ui.painter().rect_filled(rect, 0.0, Color32::from_gray(23));
+                ui.painter().rect_filled(rect, 0.0, crate::app::extras::rgb(self.chrome.viewport_bg));
                 let msg = if self.viewer.is_none() { "The GPU renderer is not available" } else if self.loading { "loading…" } else { "Select a model on the left" };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(16.0), Color32::GRAY);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(16.0), crate::app::extras::col(self.colors.muted));
             }
         }
     }

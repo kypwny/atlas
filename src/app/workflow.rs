@@ -109,7 +109,7 @@ impl App {
         let mut check = None;
         let mut check_shallow = Vec::new();
         let mut revalidate = Vec::new();
-        egui::Window::new("Games").open(&mut open).default_width(560.0).default_height(420.0).show(ctx, |ui| {
+        super::extras::floater(ctx, "Games", &mut open).default_width(560.0).default_height(420.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Add a folder…").clicked()
                     && let Some(dir) = rfd::FileDialog::new().set_title("Game folder").pick_folder()
@@ -154,7 +154,7 @@ impl App {
                             ui.label(format!("• images: {i}"));
                         }
                         for n in &info.notes {
-                            let (mark, colour) = if n.ok { ("ok", Color32::LIGHT_GREEN) } else { ("!", Color32::LIGHT_RED) };
+                            let (mark, colour) = if n.ok { ("ok", crate::app::extras::col(self.theme.colors.success)) } else { ("!", crate::app::extras::col(self.theme.colors.error)) };
                             ui.colored_label(colour, format!("[{mark}] {}", n.text));
                         }
                     } else {
@@ -217,8 +217,7 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Log")
-            .open(&mut open)
+        super::extras::floater(ctx, "Log", &mut open)
             .default_width(640.0)
             .default_height(300.0)
             .show(ctx, |ui| {

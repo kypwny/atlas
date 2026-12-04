@@ -20,7 +20,7 @@ pub(super) struct AnimState {
     anims: Vec<ExtractedAnim>,
     for_root: Option<PathBuf>,
     filter: String,
-    applied: Option<(String, usize)>,
+    applied: Option<(String, crate::settings::SortKey, crate::settings::SortDir, usize)>,
     visible: Vec<usize>,
     selected: Option<usize>,
     multi: BTreeSet<usize>,
@@ -134,22 +134,24 @@ impl App {
     }
 
     fn refilter_anims(&mut self) {
-        let key = (self.anims.filter.clone(), self.anims.anims.len());
+        let prefs = self.settings.list_prefs(crate::settings::TabId::Animations).clone();
+        let key = (self.anims.filter.clone(), prefs.sort, prefs.dir, self.anims.anims.len());
         if self.anims.applied.as_ref() == Some(&key) {
             return;
         }
-        let words: Vec<String> = self.anims.filter.split_whitespace().map(str::to_lowercase).collect();
-        self.anims.visible = self
-            .anims
-            .anims
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                let n = a.name.to_lowercase();
-                words.iter().all(|w| n.contains(w.as_str()))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let mut query = prefs.clone();
+        query.query = self.anims.filter.clone();
+        let sort = prefs.sort;
+        let visible = crate::app::assetlist::visible(
+            self.anims.anims.len(),
+            |i| self.anims.anims[i].name.as_str(),
+            |i| match sort {
+                crate::settings::SortKey::Rows => crate::app::assetlist::SortVal::Rows(self.anims.anims[i].anim.as_ref().map_or(0, |a| a.num_frames as u64 + 1)),
+                _ => crate::app::assetlist::SortVal::Name(self.anims.anims[i].name.to_lowercase()),
+            },
+            &query,
+        );
+        self.anims.visible = visible;
         self.anims.applied = Some(key);
     }
 
@@ -233,9 +235,24 @@ impl App {
                 if ui.add_enabled(self.anims.rx.is_none(), egui::Button::new("Rescan").small()).clicked() {
                     self.start_anim_scan();
                 }
-                let w = (ui.available_width() - 2.0).max(40.0);
-                ui.add(egui::TextEdit::singleline(&mut self.anims.filter).hint_text("search animations…").desired_width(w));
             });
+            {
+                let mut prefs = self.settings.list_prefs(crate::settings::TabId::Animations).clone();
+                prefs.query = std::mem::take(&mut self.anims.filter);
+                crate::app::assetlist::controls(
+                    ui,
+                    crate::settings::TabId::Animations,
+                    &mut prefs,
+                    &[crate::settings::SortKey::Name, crate::settings::SortKey::Rows],
+                    &mut self.focus_search,
+                    &self.theme.icons,
+                );
+                self.anims.filter = prefs.query.clone();
+                if prefs != *self.settings.list_prefs(crate::settings::TabId::Animations) {
+                    self.settings.lists.insert(crate::settings::TabId::Animations, prefs);
+                    self.save_settings();
+                }
+            }
             if self.anims.rx.is_some() {
                 let d = self.anims.progress.0.load(Ordering::Relaxed);
                 let t = self.anims.progress.1.load(Ordering::Relaxed);
@@ -245,16 +262,16 @@ impl App {
                 });
             } else if self.anims.anims.is_empty() {
                 if let Some(msg) = &self.anims.message {
-                    ui.colored_label(Color32::LIGHT_RED, msg);
+                    ui.colored_label(crate::app::extras::col(self.theme.colors.error), msg);
                 } else {
                     ui.weak("0 animations");
                 }
             } else {
-                ui.weak(format!("{} of {} animations ({} selected)", self.anims.visible.len(), self.anims.anims.len(), self.anims.multi.len()));
+                crate::app::assetlist::count_label(ui, self.anims.visible.len(), self.anims.anims.len(), &format!("animations ({} selected)", self.anims.multi.len()));
             }
             let mut clicked = None;
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, self.anims.visible.len(), |ui, range| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, crate::app::assetlist::row_height(ui), self.anims.visible.len(), |ui, range| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 for row in range {
                     let idx = self.anims.visible[row];
@@ -327,7 +344,7 @@ impl App {
             ui.weak(format!("Zone: {}", sel.zone));
             match &sel.anim {
                 Err(e) => {
-                    ui.colored_label(Color32::LIGHT_RED, format!("Decode error: {e}"));
+                    ui.colored_label(crate::app::extras::col(self.theme.colors.error), format!("Decode error: {e}"));
                 }
                 Ok(a) => {
                     ui.label(format!(
@@ -637,7 +654,7 @@ impl App {
         });
         ui.weak(format!("{} models fit {sel_name} ({} bones driven)", shown.len(), anim.tracks.len()));
         let mut picked = None;
-        egui::ScrollArea::vertical().id_salt("anim_models").max_height(150.0).auto_shrink([false, false]).show_rows(ui, 18.0, shown.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt("anim_models").max_height(150.0).auto_shrink([false, false]).show_rows(ui, crate::app::assetlist::row_height(ui), shown.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for row in range {
                 let m = shown[row];
@@ -691,13 +708,16 @@ impl App {
         }
 
         if let Some(e) = &pv.error {
-            ui.colored_label(Color32::LIGHT_RED, e);
+            ui.colored_label(crate::app::extras::col(self.theme.colors.error), e);
         }
         let (resp, size) = viewer::viewport_rect(ui);
         let rect = resp.rect;
         viewer::camera_input(ui, &resp, rect.height(), &mut pv.camera, style, 1.0);
         if pv.viewer.is_none() {
             pv.viewer = state.as_ref().map(Viewer::new);
+            if let Some(v) = &mut pv.viewer {
+                v.set_chrome(&self.render_chrome);
+            }
             pv.uploaded = false;
         }
         pv.images = models.images();
@@ -727,9 +747,9 @@ impl App {
                 ui.painter().image(id, rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             None => {
-                ui.painter().rect_filled(rect, 0.0, Color32::from_gray(23));
+                ui.painter().rect_filled(rect, 0.0, crate::app::extras::rgb(self.theme.markers.viewport_bg));
                 let msg = if pv.viewer.is_none() { "The GPU renderer is not available" } else { "Pick a model above" };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(15.0), Color32::GRAY);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(15.0), crate::app::extras::col(self.theme.colors.muted));
             }
         }
     }

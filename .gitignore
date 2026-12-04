@@ -12,3 +12,6 @@
 dist/
 __pycache__/
 *.pyc
+
+# local editor config (glsl debugging)
+/.glsld/

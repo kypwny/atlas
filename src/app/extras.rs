@@ -6,42 +6,70 @@ use crate::settings::{self, GridBackground, SavedSearch, Settings};
 use eframe::egui::{Key, Modifiers};
 use std::collections::BTreeSet;
 
-/// Applies the theme: dark or light, the accent as selection and link colour, and the UI scale.
-pub(super) fn apply_theme(ctx: &egui::Context, s: &Settings) {
-    let mut v = if s.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let a = Color32::from_rgb(s.accent[0], s.accent[1], s.accent[2]);
-    v.selection.bg_fill = a.gamma_multiply(if s.dark { 0.45 } else { 0.35 });
-    v.selection.stroke = egui::Stroke::new(1.0, a);
-    v.hyperlink_color = a;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, a.gamma_multiply(0.8));
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, a);
+/// A theme colour (`[r, g, b, a]`) as egui sees it.
+pub(crate) fn col(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+/// A theme colour without its alpha channel.
+pub(crate) fn col3(c: [u8; 4]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// A plain RGB colour.
+pub(crate) fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Applies a theme: the appearance's base visuals, every semantic role, thicker strokes in high contrast, and the UI scale.
+pub(super) fn apply_theme(ctx: &egui::Context, s: &Settings, theme: &crate::theme::Theme) {
+    use crate::theme::Appearance;
+    let c = &theme.colors;
+    let mut v = if theme.appearance == Appearance::Dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.selection.bg_fill = col(c.selection);
+    v.selection.stroke = egui::Stroke::new(1.0, col3(c.accent));
+    v.hyperlink_color = col3(c.hyperlink);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, col3(c.hover_stroke));
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, col3(c.accent));
+    v.window_fill = col(c.window_fill);
+    v.panel_fill = col(c.panel_fill);
+    v.extreme_bg_color = col(c.extreme_bg);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, col(c.text));
+    if theme.high_contrast {
+        // every widget and window gets a real edge, and the selection fill is solid, so shapes stay legible at a glance
+        let edge = col([c.text[0], c.text[1], c.text[2], 150]);
+        v.window_stroke = egui::Stroke::new(2.0, edge);
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(2.0, col([c.text[0], c.text[1], c.text[2], 110]));
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.bg_stroke = egui::Stroke::new(2.0, edge);
+            w.fg_stroke.width = (w.fg_stroke.width * 2.0).max(1.4);
+        }
+        v.selection.bg_fill = col([c.accent[0], c.accent[1], c.accent[2], c.selection[3].max(170)]);
+    }
     ctx.set_visuals(v);
     ctx.set_zoom_factor(s.ui_scale);
 }
 
-/// A five-pointed star (drawn, because the interface font has no star glyph): filled when `filled`, otherwise an outline.
-pub(super) fn draw_star(painter: &egui::Painter, center: Pos2, r: f32, color: Color32, filled: bool) {
-    let points: Vec<Pos2> = (0..10)
-        .map(|i| {
-            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-            let radius = if i % 2 == 0 { r } else { r * 0.42 };
-            center + Vec2::new(angle.cos(), angle.sin()) * radius
-        })
-        .collect();
-    if filled {
-        // the outline is star-shaped around its centre, so a fan of triangles fills it
-        let mut mesh = egui::epaint::Mesh::default();
-        mesh.colored_vertex(center, color);
-        for p in &points {
-            mesh.colored_vertex(*p, color);
-        }
-        for i in 0..10u32 {
-            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 10);
-        }
-        painter.add(egui::Shape::mesh(mesh));
-    } else {
-        painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.3, color)));
-    }
+/// A floater window centred on the interface, so it never opens half off-screen or behind the main window.
+pub(crate) fn floater<'a>(ctx: &egui::Context, title: &'static str, open: &'a mut bool) -> egui::Window<'a> {
+    let pos = ctx.content_rect().center() - egui::vec2(210.0, 170.0);
+    egui::Window::new(title).open(open).default_pos(pos).collapsible(false)
+}
+
+/// The glyph and a label, separated by two spaces.
+pub(crate) fn icon_label_text(icon: crate::theme::Icon, text: &str, icons: &crate::theme::IconMap) -> String {
+    let glyph = icon.ch(icons);
+    if text.is_empty() { glyph.to_string() } else { format!("{glyph}  {text}") }
+}
+
+/// A label with `icon` before its text.
+pub(crate) fn icon_label(ui: &mut egui::Ui, icon: crate::theme::Icon, text: &str, icons: &crate::theme::IconMap) -> egui::Response {
+    ui.label(icon_label_text(icon, text, icons))
+}
+
+/// A button with `icon` before its text (the text may be empty: an icon-only button).
+pub(crate) fn icon_button(ui: &mut egui::Ui, icon: crate::theme::Icon, text: &str, icons: &crate::theme::IconMap) -> egui::Response {
+    ui.button(icon_label_text(icon, text, icons))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +88,21 @@ struct BatchItem {
 
 pub(super) fn file_safe(name: &str) -> String {
     name.chars().map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect()
+}
+
+/// One marker role row: a colour swatch and a button that drops the override.
+fn marker_color_row(ui: &mut egui::Ui, over: &mut crate::theme::MarkerOverrides, theme: &crate::theme::MarkerColors, name: &str, label: &str) {
+    let current = over.colors.get(name).copied().or_else(|| theme.role(name)).unwrap_or([255, 255, 255, 255]);
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut rgb = [current[0], current[1], current[2]];
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            over.colors.insert(name.to_string(), [rgb[0], rgb[1], rgb[2], current[3]]);
+        }
+        if over.colors.contains_key(name) && ui.small_button("↺").on_hover_text("Use the theme's colour").clicked() {
+            over.colors.remove(name);
+        }
+    });
 }
 
 /// Writes every item into `dir` in the chosen form and returns a one-line summary.
@@ -115,8 +158,89 @@ impl App {
         }
     }
 
-    pub(super) fn restyle(&self) {
-        apply_theme(&self.ctx, &self.settings);
+    /// Loads the active theme (a built-in or `<config_dir>/themes/<name>.json`), merges the INI colour overrides,
+    /// stores it and applies it. Warnings go to the Log window.
+    pub(super) fn refresh_theme(&mut self) {
+        let (base, warnings) = crate::theme::load_active(&self.settings);
+        self.theme = crate::theme::effective_theme(&base, self.settings.accent_override.then_some(self.settings.accent), &self.settings.marker_overrides);
+        self.render_chrome = crate::viewer::RenderChrome::from_theme(&self.theme);
+        for w in &warnings {
+            crate::log::log(format!("theme: {w}"));
+        }
+        self.theme_warnings = warnings;
+        self.restyle();
+        for w in self.theme_warnings.clone() {
+            self.toast(super::ToastKind::Warn, w);
+        }
+        self.mapview.refresh_colors(&self.theme);
+    }
+
+    /// Shows a short message above the status bar (Ok and Warn expire, errors wait to be dismissed).
+    pub(super) fn toast(&mut self, kind: super::ToastKind, msg: impl Into<String>) {
+        let msg = msg.into();
+        if msg.is_empty() || self.toasts.iter().any(|t| t.msg == msg) {
+            return;
+        }
+        self.toasts.push(super::Toast { msg, kind, born: std::time::Instant::now() });
+        if self.toasts.len() > 6 {
+            self.toasts.remove(0);
+        }
+    }
+
+    /// Draws and expires the toasts.
+    pub(super) fn toasts_ui(&mut self, ctx: &egui::Context) {
+        use super::ToastKind;
+        let now = std::time::Instant::now();
+        self.toasts.retain(|t| match t.kind {
+            ToastKind::Ok => now.duration_since(t.born).as_secs_f32() < 5.0,
+            ToastKind::Warn => now.duration_since(t.born).as_secs_f32() < 10.0,
+            ToastKind::Error => true,
+        });
+        if self.toasts.is_empty() {
+            return;
+        }
+        let colors = self.theme.colors.clone();
+        let icons = self.theme.icons.clone();
+        let mut dismiss: Option<usize> = None;
+        egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -30.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.vertical(|ui| {
+                for (i, t) in self.toasts.iter().enumerate() {
+                    let (bg, icon) = match t.kind {
+                        ToastKind::Ok => (colors.toast_ok, crate::theme::Icon::Info),
+                        ToastKind::Warn => (colors.toast_warn, crate::theme::Icon::Warning),
+                        ToastKind::Error => (colors.toast_error, crate::theme::Icon::Error),
+                    };
+                    let border = [colors.text[0], colors.text[1], colors.text[2], 60];
+                    egui::Frame::new()
+                        .fill(col(bg))
+                        .stroke(egui::Stroke::new(1.0, col(border)))
+                        .corner_radius(6)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(icon.ch(&icons).to_string()).color(col(colors.text)));
+                                ui.label(egui::RichText::new(&t.msg).color(col(colors.text)));
+                                if ui.small_button(crate::theme::Icon::Close.ch(&icons).to_string()).clicked() {
+                                    dismiss = Some(i);
+                                }
+                            });
+                        });
+                }
+            });
+        });
+        if let Some(i) = dismiss {
+            self.toasts.remove(i);
+        }
+    }
+
+    /// Applies the theme already in `self.theme`.
+    pub(super) fn restyle(&mut self) {
+        apply_theme(&self.ctx, &self.settings, &self.theme);
+        self.render_chrome = crate::viewer::RenderChrome::from_theme(&self.theme);
+        self.models.set_theme(&self.theme);
+        self.mapview.set_theme(&self.theme);
+        self.effects.set_chrome(&self.render_chrome);
     }
 
     fn accent(&self) -> Color32 {
@@ -195,8 +319,10 @@ impl App {
         if let Some(rx) = &self.batch_rx {
             if let Ok((m, marks)) = rx.try_recv() {
                 crate::log::log(&m);
+                let failed = marks.iter().any(|(_, ok)| !ok);
                 self.image_marks.extend(marks);
-                self.batch_message = Some(m);
+                self.batch_message = Some(m.clone());
+                self.toast(if failed { super::ToastKind::Warn } else { super::ToastKind::Ok }, m);
                 self.batch_rx = None;
             }
         }
@@ -326,31 +452,178 @@ impl App {
         }
         let mut open = true;
         let before = self.settings.clone();
-        egui::Window::new("Settings").open(&mut open).default_width(380.0).show(ctx, |ui| {
+        let appearance = self.theme.appearance;
+        let active_is_hc = self.theme.high_contrast;
+        let mut theme_names: Vec<(String, String)> = crate::theme::BUILTIN_THEMES.iter().map(|(n, l)| (*n, *l)).map(|(n, l)| (n.to_string(), l.to_string())).collect();
+        if let Some(dir) = crate::theme::themes_dir() {
+            for (name, _) in crate::theme::Theme::discover(&dir) {
+                if !theme_names.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    theme_names.push((name.clone(), name));
+                }
+            }
+        }
+        let mut theme_label = self.theme.name.clone();
+        let mut open_themes = false;
+        let mut reload_themes = false;
+        let mut save_theme = false;
+        let theme_markers = self.theme.markers.clone();
+        let mut save_name = std::mem::take(&mut self.save_theme_name);
+        let mut class_name = std::mem::take(&mut self.marker_class_name);
+        floater(ctx, "Settings", &mut open).default_width(380.0).default_height(600.0).show(ctx, |ui| {
             let s = &mut self.settings;
-            ui.strong("Look");
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.strong("Theme");
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut s.dark, true, "Dark");
-                ui.selectable_value(&mut s.dark, false, "Light");
+                let current = theme_names.iter().find(|(n, _)| n == &s.theme).map(|(_, l)| l.clone()).unwrap_or_else(|| s.theme.clone());
+                egui::ComboBox::from_id_salt("theme").selected_text(current).show_ui(ui, |ui| {
+                    for (name, label) in &theme_names {
+                        if ui.selectable_value(&mut s.theme, name.clone(), label).clicked() {
+                            theme_label = label.clone();
+                        }
+                    }
+                });
+                if ui.small_button("Reload").on_hover_text("Read the theme files again").clicked() {
+                    reload_themes = true;
+                }
+                if ui.small_button("Open folder").on_hover_text("Where your own themes live").clicked() {
+                    open_themes = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                let mut hc = s.high_contrast;
+                if active_is_hc && !s.high_contrast {
+                    hc = true;
+                }
+                if ui.checkbox(&mut hc, "High contrast").on_hover_text("Thicker strokes and stronger colours; a custom high-contrast theme boosts itself").changed() {
+                    if hc {
+                        if !active_is_hc {
+                            s.theme_before_hc = Some(s.theme.clone());
+                            s.theme = format!("high-contrast-{}", appearance.code());
+                        }
+                        s.high_contrast = true;
+                    } else {
+                        s.high_contrast = false;
+                        if let Some(prev) = s.theme_before_hc.take() {
+                            s.theme = prev;
+                        }
+                    }
+                }
+                ui.weak(theme_label.clone());
             });
             ui.horizontal(|ui| {
                 ui.label("Accent");
+                let theme_accent = crate::theme::ThemeColors::default().accent;
+                let shown = if s.accent_override { s.accent } else { [theme_accent[0], theme_accent[1], theme_accent[2]] };
                 for (rgb, name) in settings::ACCENTS {
                     let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                     ui.painter().rect_filled(rect, 4.0, c);
-                    if s.accent == rgb {
+                    if shown == rgb {
                         ui.painter().rect_stroke(rect.expand(2.0), 5.0, egui::Stroke::new(2.0, ui.visuals().text_color()), egui::StrokeKind::Outside);
                     }
                     if resp.on_hover_text(name).clicked() {
                         s.accent = rgb;
+                        s.accent_override = true;
                     }
                 }
-                ui.color_edit_button_srgb(&mut s.accent);
+                let mut custom = s.accent;
+                if ui.color_edit_button_srgb(&mut custom).changed() {
+                    s.accent = custom;
+                    s.accent_override = true;
+                }
+                if s.accent_override && ui.small_button("Use theme").on_hover_text("Follow the theme's accent").clicked() {
+                    s.accent_override = false;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut save_name).hint_text("new theme name").desired_width(150.0));
+                if ui.add_enabled(!save_name.trim().is_empty(), egui::Button::new("Save look as theme…")).on_hover_text("Writes the current colours and icons to a theme file").clicked() {
+                    save_theme = true;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("Interface scale");
                 ui.add(egui::Slider::new(&mut s.ui_scale, settings::SCALE_RANGE.0..=settings::SCALE_RANGE.1).step_by(0.05));
+            });
+            ui.separator();
+            ui.strong("Tabs & layout");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Order");
+                let order: Vec<&str> = s.tab_order.iter().map(|t| t.label()).collect();
+                ui.weak(order.join(" · "));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Reset tab order").clicked() {
+                    s.tab_order = settings::TabId::ALL.to_vec();
+                }
+                ui.weak("drag a tab in the bar to reorder");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Tab strip");
+                for (v, n) in [(settings::TabStrip::Top, "Top"), (settings::TabStrip::Bottom, "Bottom")] {
+                    ui.selectable_value(&mut s.layout.tab_strip, v, n);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Details panel");
+                for (v, n) in [(settings::Side::Right, "Right"), (settings::Side::Left, "Left")] {
+                    ui.selectable_value(&mut s.layout.details_side, v, n);
+                }
+                ui.checkbox(&mut s.layout.details_open, "open");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Map zones");
+                ui.checkbox(&mut s.layout.map_zones_open, "open");
+            });
+            ui.separator();
+            ui.strong("Markers");
+            ui.horizontal(|ui| {
+                ui.label("Entity marker radius");
+                let mut radius = s.marker_overrides.entity_radius.unwrap_or(theme_markers.entity_radius);
+                if ui.add(egui::Slider::new(&mut radius, 2.0..=80.0).suffix(" u")).changed() {
+                    s.marker_overrides.entity_radius = Some(radius);
+                }
+                if s.marker_overrides.entity_radius.is_some() && ui.small_button("Use theme").clicked() {
+                    s.marker_overrides.entity_radius = None;
+                }
+            });
+            for (name, label) in [("brush_world", "World brushes"), ("brush_mover", "Brush models"), ("static_model", "Static models"), ("terrain_base", "Terrain")] {
+                marker_color_row(ui, &mut s.marker_overrides, &theme_markers, name, label);
+            }
+            for (name, label) in [("entity_spawn", "Spawns"), ("entity_path", "Path nodes"), ("entity_script", "Script"), ("entity_light", "Lights"), ("entity_other", "Other entities")] {
+                marker_color_row(ui, &mut s.marker_overrides, &theme_markers, name, label);
+            }
+            for (name, label) in [("selection", "Selection"), ("hover", "Hover"), ("gizmo_x", "Gizmo X"), ("gizmo_y", "Gizmo Y"), ("gizmo_z", "Gizmo Z"), ("light_outline", "Light outline"), ("light_highlight", "Light highlight")] {
+                marker_color_row(ui, &mut s.marker_overrides, &theme_markers, name, label);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Use theme colors").clicked() {
+                    s.marker_overrides.clear();
+                }
+                ui.weak("the theme is the shared look; these are yours");
+            });
+            let mut remove_class: Option<String> = None;
+            for (class, color) in s.marker_overrides.entity_class.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(&class);
+                    let mut rgb = [color[0], color[1], color[2]];
+                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                        s.marker_overrides.entity_class.insert(class.clone(), [rgb[0], rgb[1], rgb[2], color[3]]);
+                    }
+                    if ui.small_button("×").clicked() {
+                        remove_class = Some(class.clone());
+                    }
+                });
+            }
+            if let Some(class) = remove_class {
+                s.marker_overrides.entity_class.remove(&class);
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut class_name).hint_text("classname").desired_width(140.0));
+                if ui.add_enabled(!class_name.trim().is_empty(), egui::Button::new("Color this class")).on_hover_text("An exact classname overrides the group colour").clicked() {
+                    s.marker_overrides.entity_class.insert(class_name.trim().to_string(), theme_markers.entity_other);
+                    class_name.clear();
+                }
             });
             ui.separator();
             ui.strong("Image grid");
@@ -440,14 +713,44 @@ impl App {
                 }
                 if ui.button("Reset look").clicked() {
                     let d = Settings::default();
-                    (s.dark, s.accent, s.ui_scale, s.thumb, s.grid_bg, s.sound_fx) = (d.dark, d.accent, d.ui_scale, d.thumb, d.grid_bg, d.sound_fx);
+                    (s.theme, s.high_contrast, s.theme_before_hc, s.accent, s.accent_override, s.ui_scale, s.thumb, s.grid_bg, s.sound_fx) =
+                        (d.theme, d.high_contrast, d.theme_before_hc, d.accent, d.accent_override, d.ui_scale, d.thumb, d.grid_bg, d.sound_fx);
                 }
             });
             if let Some(p) = settings::config_path() {
                 ui.weak(format!("Stored in {}", p.display()));
             }
+            });
         });
         self.settings_open = open;
+        self.save_theme_name = save_name.clone();
+        self.marker_class_name = class_name;
+        if save_theme {
+            if let Some(dir) = crate::theme::themes_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let mut theme = self.theme.clone();
+                theme.name = save_name.trim().to_string();
+                let path = dir.join(format!("{}.json", file_safe(&theme.name)));
+                match serde_json::to_string_pretty(&theme.to_json()).map_err(anyhow::Error::from).and_then(|text| std::fs::write(&path, text).map_err(anyhow::Error::from)) {
+                    Ok(()) => {
+                        self.settings.theme = theme.name.clone();
+                        self.save_settings();
+                        self.refresh_theme();
+                        self.toast(super::ToastKind::Ok, format!("theme saved to {}", path.display()));
+                    }
+                    Err(e) => self.toast(super::ToastKind::Error, format!("could not save the theme: {e:#}")),
+                }
+            }
+        }
+        if open_themes {
+            if let Some(dir) = crate::theme::themes_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                super::workflow::reveal(&dir);
+            }
+        }
+        if reload_themes {
+            self.refresh_theme();
+        }
         if self.settings != before {
             if self.settings.thumb != before.thumb {
                 self.apply_thumb_size();
@@ -455,7 +758,7 @@ impl App {
             if self.settings.favourites != before.favourites {
                 self.after_favourites_changed();
             }
-            self.restyle();
+            self.refresh_theme();
             self.save_settings();
         }
     }
@@ -464,6 +767,7 @@ impl App {
     pub(super) fn apply_thumb_size(&mut self) {
         THUMB_PX.store(self.settings.thumb, Ordering::Relaxed);
         self.thumbs.clear();
+        self.status = "Regenerating thumbnails…".to_string();
     }
 
     pub(super) fn help_window(&mut self, ctx: &egui::Context) {
@@ -471,7 +775,7 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Keyboard shortcuts").open(&mut open).default_width(360.0).show(ctx, |ui| {
+        floater(ctx, "Keyboard shortcuts", &mut open).default_width(360.0).show(ctx, |ui| {
             egui::Grid::new("keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
                 for (k, what) in SHORTCUTS {
                     ui.strong(k);
@@ -491,9 +795,7 @@ impl App {
         let typing = ctx.memory(|m| m.focused()).is_some() && ctx.egui_wants_keyboard_input();
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         if pressed(Modifiers::COMMAND, Key::F) {
-            if !matches!(self.tab, Tab::Sounds | Tab::Materials) {
-                self.tab = Tab::Images;
-            }
+            // every tab's search box takes the focus; nothing else jumps to Images
             self.focus_search = true;
         }
         if pressed(Modifiers::COMMAND, Key::O) {
@@ -510,7 +812,7 @@ impl App {
         if typing {
             return;
         }
-        if self.tab != Tab::Images {
+        if self.tab != crate::settings::TabId::Images {
             return;
         }
         if pressed(Modifiers::COMMAND, Key::A) {

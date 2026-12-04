@@ -6,7 +6,7 @@ use super::App;
 use crate::export::weapon::{self, GameKind, WeaponCatalog, WeaponExportOptions, WeaponExportReport, WeaponPreset};
 use crate::imgexport::{ImageFormat, NormalFix, TexturePackMode};
 use crate::zone::iw_assets::{SoundAliasDef, WeaponBundle};
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,7 +25,7 @@ pub(super) struct WeaponState {
     catalog: Option<Arc<WeaponCatalog>>,
     for_root: Option<PathBuf>,
     filter: String,
-    applied: Option<(String, usize)>,
+    applied: Option<(String, crate::settings::SortKey, crate::settings::SortDir, usize)>,
     visible: Vec<usize>,
     selected: Option<usize>,
     opts: WeaponExportOptions,
@@ -213,12 +213,13 @@ impl App {
             self.weapons.visible.clear();
             return;
         };
-        let key = (self.weapons.filter.clone(), cat.weapons.len());
+        let prefs = self.settings.list_prefs(crate::settings::TabId::Weapons).clone();
+        let key = (self.weapons.filter.clone(), prefs.sort, prefs.dir, cat.weapons.len());
         if self.weapons.applied.as_ref() == Some(&key) {
             return;
         }
         let words: Vec<String> = self.weapons.filter.split_whitespace().map(str::to_lowercase).collect();
-        self.weapons.visible = cat
+        let mut visible: Vec<usize> = cat
             .weapons
             .iter()
             .enumerate()
@@ -229,6 +230,8 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect();
+        crate::app::assetlist::sort_indices(&mut visible, |i| crate::app::assetlist::SortVal::Name(cat.weapons[i].name.to_lowercase()), &prefs);
+        self.weapons.visible = visible;
         self.weapons.applied = Some(key);
     }
 
@@ -273,9 +276,17 @@ impl App {
                 if ui.add_enabled(self.weapons.rx.is_none(), egui::Button::new("Rescan").small()).clicked() {
                     self.start_weapon_scan();
                 }
-                let w = (ui.available_width() - 2.0).max(40.0);
-                ui.add(egui::TextEdit::singleline(&mut self.weapons.filter).hint_text("search weapons…").desired_width(w));
             });
+            {
+                let mut prefs = self.settings.list_prefs(crate::settings::TabId::Weapons).clone();
+                prefs.query = std::mem::take(&mut self.weapons.filter);
+                crate::app::assetlist::controls(ui, crate::settings::TabId::Weapons, &mut prefs, &[crate::settings::SortKey::Name], &mut self.focus_search, &self.theme.icons);
+                self.weapons.filter = prefs.query.clone();
+                if prefs != *self.settings.list_prefs(crate::settings::TabId::Weapons) {
+                    self.settings.lists.insert(crate::settings::TabId::Weapons, prefs);
+                    self.save_settings();
+                }
+            }
             if self.weapons.rx.is_some() {
                 let d = self.weapons.progress.0.load(Ordering::Relaxed);
                 let t = self.weapons.progress.1.load(Ordering::Relaxed);
@@ -285,17 +296,17 @@ impl App {
                 });
             }
             if let Some(cat) = &self.weapons.catalog {
-                ui.weak(format!("{} of {} weapons", self.weapons.visible.len(), cat.weapons.len()));
+                crate::app::assetlist::count_label(ui, self.weapons.visible.len(), cat.weapons.len(), "weapons");
             } else if self.weapons.rx.is_none() {
                 if let Some(err) = &self.weapons.scan_error {
-                    ui.colored_label(Color32::LIGHT_RED, err);
+                    ui.colored_label(crate::app::extras::col(self.theme.colors.error), err);
                 } else {
                     ui.weak("No weapons found.");
                 }
             }
             let Some(cat) = self.weapons.catalog.clone() else { return };
             let mut clicked = None;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, self.weapons.visible.len(), |ui, range| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, crate::app::assetlist::row_height(ui), self.weapons.visible.len(), |ui, range| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 for row in range {
                     let idx = self.weapons.visible[row];
@@ -379,7 +390,7 @@ impl App {
                         self.export_selected_weapon();
                     }
                     if let Some((ok, msg, dir)) = &self.weapons.last_report {
-                        ui.colored_label(if *ok { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED }, msg);
+                        ui.colored_label(crate::app::extras::col(if *ok { self.theme.colors.success } else { self.theme.colors.error }), msg);
                         if let Some(d) = dir {
                             if ui.button("Show in folder").clicked() {
                                 super::workflow::reveal(d);

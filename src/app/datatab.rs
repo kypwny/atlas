@@ -32,6 +32,11 @@ pub(super) struct DataState {
     pub(super) message: Option<String>,
     progress: Arc<(AtomicUsize, AtomicUsize)>,
     pub(super) rx: Option<Receiver<Result<GameData, String>>>,
+    /// The filter and source sizes the name lists below were made for.
+    applied: Option<(String, u8, usize, usize, usize)>,
+    filtered_tables: Vec<String>,
+    filtered_files: Vec<String>,
+    filtered_strings: Vec<String>,
 }
 
 fn grid(ui: &mut egui::Ui, t: &Table, limit: usize) {
@@ -107,12 +112,21 @@ impl App {
             self.start_data_job();
         }
         let busy = self.data.rx.is_some();
+        {
+            let mut prefs = self.settings.list_prefs(crate::settings::TabId::Data).clone();
+            prefs.query = std::mem::take(&mut self.data.filter);
+            crate::app::assetlist::controls(ui, crate::settings::TabId::Data, &mut prefs, &[crate::settings::SortKey::Name], &mut self.focus_search, &self.theme.icons);
+            self.data.filter = prefs.query.clone();
+            if prefs != *self.settings.list_prefs(crate::settings::TabId::Data) {
+                self.settings.lists.insert(crate::settings::TabId::Data, prefs);
+                self.save_settings();
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             for (k, label) in [(Kind::Tables, "String tables"), (Kind::Weapons, "Weapons"), (Kind::Strings, "Localised text"), (Kind::Files, "Raw files")] {
                 ui.selectable_value(&mut self.data.kind, k, label);
             }
             ui.separator();
-            ui.add(egui::TextEdit::singleline(&mut self.data.filter).hint_text("filter…").desired_width(200.0));
             if self.data.kind == Kind::Weapons {
                 ui.checkbox(&mut self.data.full, "every field").on_hover_text("All fields with a known place in the weapon record, not just the main stats");
             }
@@ -142,16 +156,23 @@ impl App {
         let Some(data) = self.data.data.clone() else { return };
         let words: Vec<String> = self.data.filter.split_whitespace().map(str::to_lowercase).collect();
         let matches = |s: &str| words.iter().all(|w| s.to_ascii_lowercase().contains(w));
+        let key = (self.data.filter.clone(), self.data.kind as u8, data.tables.len(), data.rawfiles.len(), data.localize.len());
+        if self.data.applied.as_ref() != Some(&key) {
+            self.data.filtered_tables = data.tables.keys().filter(|n| matches(n)).cloned().collect();
+            self.data.filtered_files = data.rawfiles.keys().filter(|n| matches(n)).cloned().collect();
+            self.data.filtered_strings = data.localize.iter().filter(|(k, (t, _))| matches(k) || matches(t)).map(|(k, _)| k.clone()).collect();
+            self.data.applied = Some(key);
+        }
         match self.data.kind {
             Kind::Tables => {
-                let names: Vec<&String> = data.tables.keys().filter(|n| matches(n)).collect();
+                let names = self.data.filtered_tables.clone();
                 if self.data.selected.as_ref().is_none_or(|s| !data.tables.contains_key(s)) {
-                    self.data.selected = names.iter().find(|n| data.tables[**n].rows > 1).or(names.first()).map(|n| (*n).clone());
+                    self.data.selected = names.iter().find(|n| data.tables[*n].rows > 1).or(names.first()).map(|n| (*n).clone());
                 }
                 ui.columns(2, |cols| {
                     egui::ScrollArea::vertical().id_salt("data-names").auto_shrink([false, false]).show(&mut cols[0], |ui| {
                         for n in &names {
-                            let t = &data.tables[*n];
+                            let t = &data.tables[n];
                             let label = format!("{}   ({}x{})", t.name, t.columns, t.rows);
                             if ui.selectable_label(self.data.selected.as_deref() == Some(n.as_str()), label).clicked() {
                                 self.data.selected = Some((*n).clone());
@@ -184,22 +205,22 @@ impl App {
                 self.data.weapons = weapons;
             }
             Kind::Strings => {
-                let keys: Vec<&String> = data.localize.iter().filter(|(k, (t, _))| matches(k) || matches(t)).map(|(k, _)| k).collect();
+                let keys = self.data.filtered_strings.clone();
                 ui.weak(format!("{} of {} strings", keys.len(), data.localize.len()));
                 let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, keys.len(), |ui, range| {
                     for i in range {
-                        let (text, zone) = &data.localize[keys[i]];
+                        let (text, zone) = &data.localize[&keys[i]];
                         ui.label(egui::RichText::new(format!("{:<44} {}   [{zone}]", keys[i], text.replace('\n', " | "))).monospace());
                     }
                 });
             }
             Kind::Files => {
-                let names: Vec<&String> = data.rawfiles.keys().filter(|n| matches(n)).collect();
+                let names = self.data.filtered_files.clone();
                 ui.columns(2, |cols| {
                     egui::ScrollArea::vertical().id_salt("data-files").auto_shrink([false, false]).show(&mut cols[0], |ui| {
                         for n in &names {
-                            let f = &data.rawfiles[*n];
+                            let f = &data.rawfiles[n];
                             if ui.selectable_label(self.data.selected.as_deref() == Some(n.as_str()), format!("{}   ({} bytes)", f.name, f.bytes.len())).clicked() {
                                 self.data.selected = Some((*n).clone());
                             }

@@ -37,12 +37,17 @@ pub(super) struct EffectState {
     lib: Option<Arc<Library>>,
     names: Vec<String>,
     filter: String,
+    /// The filtered and sorted effect indices (memoised by `applied`).
+    visible: Vec<usize>,
+    applied: Option<(String, crate::settings::SortKey, crate::settings::SortDir, usize)>,
     selected: Option<String>,
     /// The effect the camera was last framed for.
     framed: Option<String>,
     rx: Option<Receiver<LoadResult>>,
     pub(super) message: Option<String>,
     viewer: Option<Viewer>,
+    /// The theme's render colours (set by the app when the theme changes).
+    chrome: viewer::RenderChrome,
     camera: Camera,
     ground_uploaded: bool,
     player: Option<Player>,
@@ -79,11 +84,14 @@ impl Default for EffectState {
             lib: None,
             names: Vec::new(),
             filter: String::new(),
+            visible: Vec::new(),
+            applied: None,
             selected: None,
             framed: None,
             rx: None,
             message: None,
             viewer: None,
+            chrome: Default::default(),
             camera: Camera { dist: 260.0, radius: 120.0, target: Vec3::new(0.0, 0.0, 40.0), ..Default::default() },
             ground_uploaded: false,
             player: None,
@@ -109,6 +117,13 @@ impl Default for EffectState {
 }
 
 impl EffectState {
+    pub(super) fn set_chrome(&mut self, chrome: &viewer::RenderChrome) {
+        self.chrome = chrome.clone();
+        if let Some(v) = &mut self.viewer {
+            v.set_chrome(chrome);
+        }
+    }
+
     /// True the first time `name` is played (the camera frames it then, not on every restart).
     fn selected_changed(&mut self, name: &str) -> bool {
         if self.framed.as_deref() == Some(name) {
@@ -330,6 +345,17 @@ impl App {
     fn effect_list(&mut self, ui: &mut egui::Ui) {
         let mut load = None;
         let mut play = None;
+        let prefs = {
+            let mut prefs = self.settings.list_prefs(crate::settings::TabId::Effects).clone();
+            prefs.query = std::mem::take(&mut self.effects.filter);
+            crate::app::assetlist::controls(ui, crate::settings::TabId::Effects, &mut prefs, &[crate::settings::SortKey::Name], &mut self.focus_search, &self.theme.icons);
+            self.effects.filter = prefs.query.clone();
+            if prefs != *self.settings.list_prefs(crate::settings::TabId::Effects) {
+                self.settings.lists.insert(crate::settings::TabId::Effects, prefs.clone());
+                self.save_settings();
+            }
+            prefs
+        };
         let fx = &mut self.effects;
         let current = fx.zone.and_then(|z| fx.zones.get(z)).map_or("pick a zone", |z| z.0.as_str()).to_string();
         ui.horizontal(|ui| {
@@ -345,22 +371,23 @@ impl App {
                 ui.spinner();
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Filter");
-            ui.text_edit_singleline(&mut fx.filter);
-        });
         ui.separator();
-        let filter = fx.filter.to_ascii_lowercase();
-        let shown: Vec<&String> = fx.names.iter().filter(|n| filter.is_empty() || n.to_ascii_lowercase().contains(&filter)).collect();
-        ui.weak(format!("{} of {} effects", shown.len(), fx.names.len()));
-        let row = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show_rows(ui, row, shown.len(), |ui, range| {
+        let key = (fx.filter.to_ascii_lowercase(), prefs.sort, prefs.dir, fx.names.len());
+        if fx.applied.as_ref() != Some(&key) {
+            let filter = key.0.clone();
+            let mut visible: Vec<usize> = (0..fx.names.len()).filter(|&i| filter.is_empty() || fx.names[i].to_ascii_lowercase().contains(&filter)).collect();
+            crate::app::assetlist::sort_indices(&mut visible, |i| crate::app::assetlist::SortVal::Name(fx.names[i].to_ascii_lowercase()), &prefs);
+            fx.visible = visible;
+            fx.applied = Some(key);
+        }
+        crate::app::assetlist::count_label(ui, fx.visible.len(), fx.names.len(), "effects");
+        let visible = fx.visible.clone();
+        crate::app::assetlist::rows(ui, visible.len(), |ui, row| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            for name in &shown[range] {
-                let on = fx.selected.as_deref() == Some(name.as_str());
-                if ui.selectable_label(on, name.as_str()).clicked() {
-                    play = Some((*name).clone());
-                }
+            let name = &fx.names[visible[row]];
+            let on = fx.selected.as_deref() == Some(name.as_str());
+            if ui.selectable_label(on, name.as_str()).clicked() {
+                play = Some(name.clone());
             }
         });
         if let Some(i) = load {
@@ -383,7 +410,7 @@ impl App {
             ui.weak(format!("{} looping, {} one-shot, {} emission elements", e.looping, e.one_shot, e.emission));
             if let Some(p) = &fx.player {
                 if !p.missing.is_empty() {
-                    ui.colored_label(Color32::from_rgb(230, 170, 90), format!("not found: {}", p.missing.join(", ")));
+                    ui.colored_label(crate::app::extras::col(self.theme.colors.warning), format!("not found: {}", p.missing.join(", ")));
                 }
             }
         });
@@ -403,7 +430,7 @@ impl App {
                     let visual = el.visuals.iter().map(|v| v.label()).collect::<Vec<_>>().join(", ");
                     let missing = el.visuals.iter().any(|v| matches!(v, Visual::Material { textures, .. } if textures.color.is_none()));
                     if missing && el.elem_type != ElemType::Model {
-                        ui.colored_label(Color32::from_rgb(230, 170, 90), visual).on_hover_text("This material's images were not found in the zone or common_mp: drawn as a soft spot");
+                        ui.colored_label(crate::app::extras::col(self.theme.colors.warning), visual).on_hover_text("This material's images were not found in the zone or common_mp: drawn as a soft spot");
                     } else {
                         ui.label(visual);
                     }
@@ -455,7 +482,7 @@ impl App {
                 ui.weak(format!("{:.2} s, {} elements{state}", p.time / 1000.0, p.particle_count()));
             }
             if self.catalog.is_none() {
-                ui.colored_label(Color32::from_rgb(230, 170, 90), "images: waiting for the image catalogue (soft spots until then)");
+                ui.colored_label(crate::app::extras::col(self.theme.colors.warning), "images: waiting for the image catalogue (soft spots until then)");
             } else {
                 let pending = fx.tex_state.values().filter(|d| !**d).count();
                 if pending > 0 {
@@ -515,8 +542,8 @@ impl App {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             None => {
-                ui.painter().rect_filled(rect, 0.0, Color32::from_gray(23));
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The GPU renderer is not available", egui::FontId::proportional(16.0), Color32::GRAY);
+                ui.painter().rect_filled(rect, 0.0, crate::app::extras::rgb(self.theme.markers.viewport_bg));
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The GPU renderer is not available", egui::FontId::proportional(16.0), crate::app::extras::col(self.theme.colors.muted));
             }
         }
         if restart {

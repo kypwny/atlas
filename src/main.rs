@@ -14,7 +14,7 @@ atlas - the Call of Duty asset workbench
 usage:
   atlas [GAME_FOLDER]                     open the browser
   atlas --selftest GAME_FOLDER            decode every image, report problems
-  atlas --map2zone GAME_FOLDER ZONE.ff EDITED.map OUT.ff   writes the edits of a .map made by --zone2map into the zone: entities and static model placement (added / deleted static models are refused; --rebuild-bsp builds the BSP again, terrain collision kept; --render-new-brushes also draws new and moved brushes as GfxWorld surfaces)
+  atlas --map2zone GAME_FOLDER ZONE.ff EDITED.map OUT.ff   writes the edits of a .map made by --zone2map into the zone: entities, static model placement and added or deleted static models (a structural model change is staged before other edits; --rebuild-bsp builds the BSP again, terrain collision kept; --render-new-brushes also draws new and moved brushes as GfxWorld surfaces)
   atlas --terrain2obj GAME_FOLDER ZONE.ff OUT.obj          the terrain collision of a CoDOL map as a Wavefront OBJ
   atlas --unzone GAME_FOLDER ZONE.ff OUT_DIR   every asset of a CoDOL zone as a file (map entities and raw files also as text)
   atlas --buildzone GAME_FOLDER DIR OUT.ff [--signed]   builds the zone again from those files: edited text replaces its asset, a deleted file removes it
@@ -1352,9 +1352,10 @@ fn rendermap(args: &[String]) -> Result<()> {
     let src = zone::mapsrc::read(&z, zone_name)?;
     let mut model = zone::world::model_of_zone(&z).map(|m| m.0).unwrap_or(model::Model { name: zone_name.clone(), surfaces: Vec::new() });
     let world_surfaces = model.surfaces.len();
-    let mut layers = zone::mapscene::layers(&src);
+    let marker_colors = atlas::theme::MarkerColors::default();
+    let mut layers = zone::mapscene::layers(&src, &marker_colors);
     if let Ok(t) = zone::terrain::read(&z) {
-        layers.push(zone::mapscene::terrain_layer(&t));
+        layers.push(zone::mapscene::terrain_layer(&t, marker_colors.terrain_base));
     }
     let mut visible = vec![world_on; world_surfaces];
     for l in layers {

@@ -110,7 +110,7 @@ pub(super) struct SoundState {
     zone: Option<usize>,
     sounds: Vec<Arc<Sound>>,
     filter: String,
-    applied: Option<(String, usize)>,
+    applied: Option<(String, crate::settings::SortKey, crate::settings::SortDir, usize)>,
     visible: Vec<usize>,
     selected: Option<usize>,
     pub(super) message: Option<String>,
@@ -280,17 +280,29 @@ impl App {
     }
 
     fn refilter_sounds(&mut self) {
-        let key = (self.sounds.filter.clone(), self.sounds.generation);
+        let prefs_now = self.settings.list_prefs(crate::settings::TabId::Sounds).clone();
+        let key = (self.sounds.filter.clone(), prefs_now.sort, prefs_now.dir, self.sounds.generation);
         if self.sounds.applied.as_ref() == Some(&key) {
             return;
         }
         let q = Query::parse(&self.sounds.filter, sound::PROPERTIES);
-        self.sounds.visible = (0..self.sounds.sounds.len())
+        let mut visible: Vec<usize> = (0..self.sounds.sounds.len())
             .filter(|&i| {
                 let s = &self.sounds.sounds[i];
                 q.matches(&s.name.to_lowercase(), |p| sound::property(s, p))
             })
             .collect();
+        let prefs = self.settings.list_prefs(crate::settings::TabId::Sounds).clone();
+        let sort = prefs.sort;
+        crate::app::assetlist::sort_indices(
+            &mut visible,
+            |i| match sort {
+                crate::settings::SortKey::Size => crate::app::assetlist::SortVal::Bytes(self.sounds.sounds[i].data.len() as u64),
+                _ => crate::app::assetlist::SortVal::Name(self.sounds.sounds[i].name.to_lowercase()),
+            },
+            &prefs,
+        );
+        self.sounds.visible = visible;
         self.sounds.applied = Some(key);
     }
 
@@ -376,6 +388,23 @@ impl App {
             return;
         }
         let busy = self.sounds.rx.is_some();
+        {
+            let mut prefs = self.settings.list_prefs(crate::settings::TabId::Sounds).clone();
+            prefs.query = std::mem::take(&mut self.sounds.filter);
+            crate::app::assetlist::controls(
+                ui,
+                crate::settings::TabId::Sounds,
+                &mut prefs,
+                &[crate::settings::SortKey::Name, crate::settings::SortKey::Size],
+                &mut self.focus_search,
+                &self.theme.icons,
+            );
+            self.sounds.filter = prefs.query.clone();
+            if prefs != *self.settings.list_prefs(crate::settings::TabId::Sounds) {
+                self.settings.lists.insert(crate::settings::TabId::Sounds, prefs);
+                self.save_settings();
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             let current = self.sounds.zone.and_then(|z| self.sounds.zones.get(z)).map_or("Choose a zone…".to_string(), |z| z.0.clone());
             let mut pick = None;
@@ -390,12 +419,6 @@ impl App {
                 self.start_sound_load(i);
             }
             ui.weak(format!("{} sound sources", self.sounds.zones.len()));
-            ui.separator();
-            let r = ui.add(egui::TextEdit::singleline(&mut self.sounds.filter).hint_text("filter…  length:>2  rate:44100  !name").desired_width(260.0));
-            if self.focus_search {
-                self.focus_search = false;
-                r.request_focus();
-            }
             ui.separator();
             egui::ComboBox::from_id_salt("sound_export_fmt").width(68.0).selected_text(self.sounds.export_format.ext().to_uppercase()).show_ui(ui, |ui| {
                 for (fmt, label) in sound::AudioFormat::ALL {
@@ -462,7 +485,7 @@ impl App {
             .min_size(170.0)
             .max_size(460.0)
             .show(ui, |ui| super::fixed_panel_ui(ui, |ui| self.sound_player(ui)));
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        let row_h = crate::app::assetlist::row_height(ui);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, self.sounds.visible.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for k in range {
@@ -639,7 +662,7 @@ impl App {
             }
         });
         if let Some(e) = &self.sounds.audio.error {
-            ui.colored_label(Color32::from_rgb(220, 120, 80), e);
+            ui.colored_label(crate::app::extras::col(self.theme.colors.error), e);
         }
         let canvas_h = (ui.available_height() - 2.0).max(40.0);
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::click());
@@ -651,7 +674,7 @@ impl App {
         let axis_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), plot_rect.bottom()), egui::pos2(plot_rect.right(), rect.bottom()));
         let meter_rect = egui::Rect::from_min_max(egui::pos2(plot_rect.right(), rect.top()), rect.max);
 
-        let base = self.settings.accent;
+        let base = if self.settings.accent_override { self.settings.accent } else { let a = self.theme.colors.accent; [a[0], a[1], a[2]] };
         let t01 = self.sounds.audio.position().filter(|_| self.sounds.audio.playing()).and_then(|pos| s.seconds().filter(|l| *l > 0.0).map(|len| (pos.as_secs_f32() / len).clamp(0.0, 1.0)));
         let Some((vi, view, tex)) = self.sounds.view.clone() else {
             paint_studio_backdrop(&painter, &rect, &plot_rect, &axis_rect, &meter_rect, Color32::from_rgb(base[0], base[1], base[2]), 0.0);
@@ -757,7 +780,7 @@ impl App {
 
         match active_visual {
             SoundVisual::Waveform => {
-                paint_time_grid(&plot_painter, &painter, &plot_rect, &axis_rect, total_s);
+                paint_time_grid(&plot_painter, &painter, &plot_rect, &axis_rect, total_s, crate::app::extras::col(self.theme.colors.sound_axis_text));
                 let (mid, half) = (plot_rect.center().y, plot_rect.height() * 0.5 - 6.0);
                 // Subtle studio amplitude reference lines (0 dB, -6 dB, -12 dB, center).
                 for (amp, lbl) in [(0.5f32, "-6"), (0.25, "-12")] {
@@ -765,7 +788,7 @@ impl App {
                     let stroke = Stroke::new(1.0, Color32::from_white_alpha(9));
                     plot_painter.line_segment([egui::pos2(plot_rect.left(), mid - dy), egui::pos2(plot_rect.right(), mid - dy)], stroke);
                     plot_painter.line_segment([egui::pos2(plot_rect.left(), mid + dy), egui::pos2(plot_rect.right(), mid + dy)], stroke);
-                    plot_painter.text(egui::pos2(plot_rect.right() - 4.0, mid - dy), egui::Align2::RIGHT_CENTER, lbl, egui::FontId::monospace(8.5), Color32::from_white_alpha(55));
+                    plot_painter.text(egui::pos2(plot_rect.right() - 4.0, mid - dy), egui::Align2::RIGHT_CENTER, lbl, egui::FontId::monospace(8.5), crate::app::extras::col(self.theme.colors.sound_trace_dim));
                 }
                 plot_painter.line_segment([egui::pos2(plot_rect.left(), mid), egui::pos2(plot_rect.right(), mid)], Stroke::new(1.0, Color32::from_white_alpha(26)));
 
@@ -845,7 +868,7 @@ impl App {
                 if let Some(t) = &tex {
                     plot_painter.image(t.id(), plot_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 }
-                paint_time_grid(&plot_painter, &painter, &plot_rect, &axis_rect, total_s);
+                paint_time_grid(&plot_painter, &painter, &plot_rect, &axis_rect, total_s, crate::app::extras::col(self.theme.colors.sound_axis_text));
                 let nyq = view.rate as f32 / 2.0;
                 for f in [1000.0f32, 2000.0, 5000.0, 10000.0, 15000.0, 20000.0] {
                     if f < nyq {
@@ -875,8 +898,8 @@ impl App {
                 }
             }
             SoundVisual::Loudness => {
-                paint_db_grid(&plot_painter, &plot_rect, true);
-                paint_time_grid(&plot_painter, &painter, &plot_rect, &axis_rect, total_s);
+                paint_db_grid(&plot_painter, &plot_rect, true, crate::app::extras::col(self.theme.colors.sound_axis_text));
+                paint_time_grid(&plot_painter, &painter, &plot_rect, &axis_rect, total_s, crate::app::extras::col(self.theme.colors.sound_axis_text));
                 let n = view.envelope_db.len().max(2);
                 let y_of = |d: f32| plot_rect.top() + (d.clamp(soundview::FLOOR_DB, 0.0) / soundview::FLOOR_DB) * plot_rect.height();
 
@@ -893,7 +916,7 @@ impl App {
                         let ph = gal.size().y + 3.0;
                         let py = if ry - ph - 2.0 < plot_rect.top() + 2.0 { ry + 2.0 } else { ry - ph - 2.0 };
                         let pill = egui::Rect::from_min_size(egui::pos2(plot_rect.left() + 5.0, py), egui::vec2(pw, ph));
-                        plot_painter.rect_filled(pill, 3.0, Color32::from_rgba_unmultiplied(10, 10, 15, 200));
+                        plot_painter.rect_filled(pill, 3.0, crate::app::extras::col(self.theme.colors.sound_pill_bg));
                         plot_painter.galley(pill.min + egui::vec2(4.0, 1.5), gal, col);
                     }
                 }
@@ -980,7 +1003,7 @@ impl App {
             }
             SoundVisual::Spectrum | SoundVisual::Pro => {
                 let nyq = view.rate as f32 / 2.0;
-                paint_db_grid(&plot_painter, &plot_rect, true);
+                paint_db_grid(&plot_painter, &plot_rect, true, crate::app::extras::col(self.theme.colors.sound_axis_text));
                 paint_freq_grid(&plot_painter, &painter, &plot_rect, &axis_rect, nyq);
                 // Crisp warm gold 0 dB reference hairline along top edge of plot (Pro-Q signature detail).
                 plot_painter.line_segment(
@@ -1506,7 +1529,7 @@ fn paint_freq_grid(plot_painter: &egui::Painter, full_painter: &egui::Painter, p
 }
 
 /// Clean horizontal dB grid (`0` to `-90` every 10 dB) with Pro-Q style right-aligned grey dB numerals.
-fn paint_db_grid(plot_painter: &egui::Painter, plot: &egui::Rect, show_labels: bool) {
+fn paint_db_grid(plot_painter: &egui::Painter, plot: &egui::Rect, show_labels: bool, axis_color: Color32) {
     let major = Stroke::new(1.0, Color32::from_white_alpha(17));
     let minor = Stroke::new(1.0, Color32::from_white_alpha(8));
     for step in 1..9 {
@@ -1520,7 +1543,7 @@ fn paint_db_grid(plot_painter: &egui::Painter, plot: &egui::Rect, show_labels: b
                 egui::Align2::RIGHT_CENTER,
                 format!("{}", d as i32),
                 egui::FontId::monospace(8.5),
-                Color32::from_rgb(122, 122, 136),
+                axis_color,
             );
         }
     }
@@ -1530,7 +1553,7 @@ fn paint_db_grid(plot_painter: &egui::Painter, plot: &egui::Rect, show_labels: b
 }
 
 /// Clean time grid & bottom axis timestamps for time-domain plots (`Waveform`, `Spectrogram`, `Loudness`).
-fn paint_time_grid(plot_painter: &egui::Painter, full_painter: &egui::Painter, plot: &egui::Rect, axis: &egui::Rect, total_s: f32) {
+fn paint_time_grid(plot_painter: &egui::Painter, full_painter: &egui::Painter, plot: &egui::Rect, axis: &egui::Rect, total_s: f32, axis_color: Color32) {
     let divs = ((plot.width() / 110.0).round() as usize).clamp(3, 10);
     let minor = Stroke::new(1.0, Color32::from_white_alpha(12));
     for k in 0..=divs {
@@ -1549,7 +1572,7 @@ fn paint_time_grid(plot_painter: &egui::Painter, full_painter: &egui::Painter, p
         } else {
             (egui::Align2::CENTER_CENTER, x)
         };
-        full_painter.text(egui::pos2(lx, axis.center().y + 0.5), align, txt, egui::FontId::monospace(9.0), Color32::from_rgb(138, 138, 152));
+        full_painter.text(egui::pos2(lx, axis.center().y + 0.5), align, txt, egui::FontId::monospace(9.0), axis_color);
     }
 }
 

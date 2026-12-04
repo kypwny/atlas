@@ -9,8 +9,8 @@ use crate::modelindex::{MaterialState, SurfaceTextures};
 use crate::modeltex::{self, TexImage};
 use crate::viewer::{self, Atmosphere, Camera, Cull, LightClass, LightMarker, LightView, Shading, Viewer};
 use crate::zone::t6_world::T6Atmosphere;
-use crate::zone::mapscene;
-use crate::zone::mapsrc::MapSource;
+use crate::zone::mapscene::{self, Object};
+use crate::zone::mapedit::MapEdit;
 use crate::zone::world::{LightKind, MapLights};
 use crate::zone::{Zone, export as zexport, fastfile, stock, world};
 use anyhow::{Context, Result};
@@ -48,8 +48,8 @@ impl MapLoaded {
 }
 
 pub(super) type MapResult = Result<MapLoaded, String>;
-/// What the reading thread sends back: the map, and the collision brushes / static models / entities when the zone has them.
-pub(super) type MapMessage = (MapResult, Option<MapSource>, Option<mapscene::Layer>);
+/// What the reading thread sends back: the map, and the editable map source or collision layer when the zone has them.
+pub(super) type MapMessage = (MapResult, Option<MapEdit>, Option<mapscene::Layer>);
 
 /// Non-rendered utility/editor materials hidden by default so they do not obscure the map.
 fn is_utility_material(name: &str) -> bool {
@@ -73,10 +73,175 @@ enum Tex {
     Done,
 }
 
+/// One editor layer appended to the world model, with the object every run of it belongs to.
+struct LayerInfo {
+    name: &'static str,
+    /// Surface index in the displayed model.
+    surface: usize,
+    triangles: usize,
+    parts: Vec<mapscene::Part>,
+}
+
+/// What a gizmo drag does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransformMode {
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl TransformMode {
+    const ALL: [(TransformMode, &'static str); 3] = [(TransformMode::Move, "Move"), (TransformMode::Rotate, "Rotate"), (TransformMode::Scale, "Scale")];
+}
+
+/// A gizmo drag in progress: the object, the world axis, the placement at the start and the screen vector one gizmo length
+/// along that axis.
+#[derive(Clone, Copy)]
+struct DragState {
+    object: Object,
+    axis: usize,
+    mode: TransformMode,
+    origin: [f64; 3],
+    axis0: [[f64; 3]; 3],
+    scale0: f64,
+    screen: egui::Vec2,
+    world_len: f64,
+}
+
+/// One gizmo axis on screen: its end, the screen vector of one full gizmo length, and that length in world units.
+#[derive(Clone, Copy)]
+struct AxisHandle {
+    end: Pos2,
+    screen: egui::Vec2,
+    len: f64,
+}
+
+/// What the inspector asks the view to do.
+enum InspectorAction {
+    Undo,
+    Redo,
+    Save,
+    Duplicate,
+    Delete,
+    AddEntity,
+    SetKey(usize, usize, String),
+    RemoveKey(usize, usize),
+    AddKey(String, String),
+}
+
+/// `ATLAS_SELECTION=static:N`, `entity:N` or `brush:MODEL:INDEX`: preselect an object for screenshots.
+fn selection_from_spec(spec: &str, source: Option<&crate::zone::mapsrc::MapSource>) -> Option<Object> {
+    let source = source?;
+    let parts: Vec<&str> = spec.split(':').collect();
+    let index = |v: &str| v.parse::<usize>().ok();
+    match parts.as_slice() {
+        ["static", i] => index(i).filter(|i| *i < source.models.len()).map(Object::Static),
+        ["entity", i] => index(i).filter(|i| *i < source.entities.len()).map(Object::Entity),
+        ["brush", model, brush] => {
+            let (model, brush) = (index(model)?, index(brush)?);
+            let ok = if model == 0 { brush < source.world.len() } else { source.submodels.iter().any(|(id, b)| *id == model as u32 && brush < b.len()) };
+            ok.then_some(Object::Brush { model: model as u32, brush })
+        }
+        _ => None,
+    }
+}
+
+/// Three decimals, the precision a `.map` keeps.
+fn fmt3v(v: [f64; 3]) -> String {
+    format!("{:.3} {:.3} {:.3}", v[0], v[1], v[2])
+}
+
+fn ray_triangle(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<f32> {
+    let sub = |x: [f32; 3], y: [f32; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
+    let cross = |x: [f32; 3], y: [f32; 3]| [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    let dot = |x: [f32; 3], y: [f32; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    let (e1, e2) = (sub(b, a), sub(c, a));
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let t0 = sub(o, a);
+    let u = dot(t0, p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(t0, e1);
+    let v = dot(d, q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = dot(e2, q) * inv;
+    (t > 1e-4).then_some(t)
+}
+
+fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+/// The drag in pixels along the handle's screen direction (negative when dragged the other way).
+fn gizmo_screen_amount(screen: egui::Vec2, drag: egui::Vec2) -> f64 {
+    let length = screen.length();
+    if length < 1e-3 {
+        return 0.0;
+    }
+    (drag.dot(screen) / length) as f64
+}
+
+/// Rotates `rows` (the axis of a model) around world axis `axis` by `angle` radians.
+fn rotate_rows(axis: usize, angle: f64, rows: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut e = [0.0; 3];
+    e[axis] = 1.0;
+    let (s, c) = angle.sin_cos();
+    let cross = |v: [f64; 3]| [e[1] * v[2] - e[2] * v[1], e[2] * v[0] - e[0] * v[2], e[0] * v[1] - e[1] * v[0]];
+    let dot = |v: [f64; 3]| e[0] * v[0] + e[1] * v[1] + e[2] * v[2];
+    std::array::from_fn(|r| {
+        let v = rows[r];
+        let k = cross(v);
+        let d = dot(v);
+        std::array::from_fn(|i| v[i] * c + k[i] * s + e[i] * d * (1.0 - c))
+    })
+}
+
+/// The world distance a gizmo drag means: the drag projected on the axis's screen direction, rounded to `grid` when positive.
+fn gizmo_amount(screen: egui::Vec2, world_len: f64, drag: egui::Vec2, grid: f64) -> f64 {
+    let length = screen.length();
+    if length < 1e-3 {
+        return 0.0;
+    }
+    let mut amount = (drag.dot(screen) / (length * length)) as f64 * world_len;
+    if grid > 0.0 {
+        amount = (amount / grid).round() * grid;
+    }
+    amount
+}
+
+/// The gizmo axis nearest the pointer within 10 pixels.
+fn axis_hit(start: Pos2, axes: &[Option<AxisHandle>; 3], p: Pos2) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (axis, handle) in axes.iter().enumerate() {
+        let Some(handle) = handle else { continue };
+        let d = segment_distance(p, start, handle.end);
+        if d < 10.0 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, axis));
+        }
+    }
+    best.map(|(_, axis)| axis)
+}
+
 pub(super) struct MapView {
     pub(super) active: bool,
     title: String,
     viewer: Option<Viewer>,
+    /// The theme's marker colours (set by the app when the theme changes).
+    chrome: crate::theme::MarkerColors,
+    /// The theme's UI colours, for the inspector and overlay.
+    colors: crate::theme::ThemeColors,
+    /// The theme's icon glyphs.
+    icons: crate::theme::IconMap,
     camera: Camera,
     model: Option<Arc<Model>>,
     names: Vec<String>,
@@ -115,8 +280,30 @@ pub(super) struct MapView {
     tex_rx: Option<Receiver<(String, Result<TexImage, String>)>>,
     tex_tx: Option<std::sync::mpsc::Sender<(String, Result<TexImage, String>)>>,
     pub(super) rx: Option<Receiver<MapMessage>>,
-    /// The editor layers appended after the world's surfaces: (name, surface index, triangle count). `visible[index]` switches one.
-    layers: Vec<(&'static str, usize, usize)>,
+    /// The editable source of a CoDOL map (collision brushes, static models, entities) and its undo history, when the zone
+    /// has one. Kept across the view's lifetime so picking and the gizmo can address its objects.
+    doc: Option<MapEdit>,
+    /// The editor layers appended after the world's surfaces, with the object of each run.
+    layers: Vec<LayerInfo>,
+    /// How many surfaces of `model` are the zone's world, before the editor layers.
+    base_surfaces: usize,
+    /// The terrain collision layer, kept to rebuild the preview after an edit.
+    terrain: Option<mapscene::Layer>,
+    /// The selected editable object, the one under the pointer, and the gizmo drag in progress.
+    selection: Option<Object>,
+    hover_object: Option<Object>,
+    drag: Option<DragState>,
+    /// What the gizmo does (move, rotate or scale).
+    mode: TransformMode,
+    /// Snap step for gizmo drags in world units; 0 turns snapping off.
+    grid: f64,
+    /// Inspector state: the entity key being edited, its value, and a key/value to add.
+    key_choice: Option<usize>,
+    value_buf: String,
+    new_key: String,
+    new_value: String,
+    /// What the last edit or save did.
+    message: Option<String>,
     cursor_locked: bool,
     cursor_grab_applied: bool,
     skip_next_mouse_delta: bool,
@@ -137,9 +324,9 @@ impl MapView {
                 "wire" => self.wire = v == "1",
                 "layers" => {
                     // `layers=brush+static` switches the editor layers whose name contains one of the words on ("all", "none")
-                    for (name, idx, _) in &self.layers {
-                        if let Some(on) = self.visible.get_mut(*idx) {
-                            *on = v == "all" || (v != "none" && v.split('+').any(|t| name.contains(t)));
+                    for info in &self.layers {
+                        if let Some(on) = self.visible.get_mut(info.surface) {
+                            *on = v == "all" || (v != "none" && v.split('+').any(|t| info.name.contains(t)));
                         }
                     }
                 }
@@ -170,8 +357,511 @@ impl MapView {
         }
     }
 
+    /// Rebuilds the editor layers with the new colours (a live recolour while a map is open).
+    pub(super) fn refresh_colors(&mut self, theme: &crate::theme::Theme) {
+        self.set_theme(theme);
+        if self.doc.is_some() {
+            self.rebuild_layers();
+        }
+    }
+
+    /// The theme's colours; the viewer takes its render chrome from the same theme.
+    pub(super) fn set_theme(&mut self, theme: &crate::theme::Theme) {
+        self.chrome = theme.markers.clone();
+        self.colors = theme.colors.clone();
+        self.icons = theme.icons.clone();
+    }
+
     pub(super) fn release_cursor_lock(&mut self, ctx: &egui::Context) {
         self.set_cursor_locked(ctx, false);
+    }
+
+    /// The editable object at a viewport pixel (origin top left, `size` in pixels), from the editor layers only.
+    fn pick(&self, pixel: [f32; 2], size: (u32, u32)) -> Option<Object> {
+        let model = self.model.as_ref()?;
+        let (origin, dir) = self.camera.ray(pixel, size);
+        let (o, d) = (origin.to_array(), dir.to_array());
+        let mut best: Option<(f32, Object)> = None;
+        for info in &self.layers {
+            if info.parts.is_empty() || !self.visible.get(info.surface).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(surface) = model.surfaces.get(info.surface) else { continue };
+            for (triangle, ix) in surface.indices.chunks_exact(3).enumerate() {
+                let at = |k: u32| surface.vertices[k as usize].pos;
+                let Some(t) = ray_triangle(o, d, at(ix[0]), at(ix[1]), at(ix[2])) else { continue };
+                if best.as_ref().is_some_and(|(bt, _)| t >= *bt) {
+                    continue;
+                }
+                if let Some(part) = info.parts.iter().find(|p| p.triangles.contains(&triangle)) {
+                    best = Some((t, part.object));
+                }
+            }
+        }
+        best.map(|(_, object)| object)
+    }
+
+    /// The gizmo of the selection: its screen origin and one handle per world axis.
+    fn gizmo(&self, rect: Rect, size: (u32, u32)) -> Option<(Object, Pos2, [Option<AxisHandle>; 3])> {
+        let object = self.selection?;
+        let origin = mapscene::object_origin(self.doc.as_ref()?.source(), object, &self.chrome)?;
+        let length = (self.camera.dist as f64 * 0.12).max(4.0);
+        let project = |p: [f64; 3]| {
+            let q = self.camera.project([p[0] as f32, p[1] as f32, p[2] as f32], size)?;
+            Some(Pos2::new(rect.min.x + q[0], rect.min.y + q[1]))
+        };
+        let start = project(origin)?;
+        let mut axes = [None, None, None];
+        for (axis, handle) in axes.iter_mut().enumerate() {
+            let mut end = origin;
+            end[axis] += length;
+            if let Some(end) = project(end) {
+                *handle = Some(AxisHandle { end, screen: end - start, len: length });
+            }
+        }
+        Some((object, start, axes))
+    }
+
+    /// Writes one entity's moved marker into the displayed surface, updating only that surface's vertex range.
+    fn preview_entity(&mut self, index: usize) {
+        let (surface, layer_name) = {
+            let Some(doc) = self.doc.as_ref() else { return };
+            let Some(entity) = doc.source().entities.get(index) else { return };
+            let Some(surface) = mapscene::entity_marker_surface(entity, &self.chrome) else { return };
+            (surface, mapscene::entity_group(entity))
+        };
+        let (surface_index, range) = {
+            let Some(info) = self.layers.iter().find(|l| l.name == layer_name) else { return };
+            let Some(part) = info.parts.iter().find(|p| p.object == Object::Entity(index)) else { return };
+            (info.surface, part.vertices.clone())
+        };
+        if range.len() != surface.vertices.len() {
+            return;
+        }
+        let Some(model) = self.model.as_mut() else { return };
+        let model = std::sync::Arc::make_mut(model);
+        let Some(target) = model.surfaces.get_mut(surface_index) else { return };
+        target.vertices[range].clone_from_slice(&surface.vertices);
+        if let Some(viewer) = &mut self.viewer {
+            viewer.update_surface(surface_index, target);
+        }
+    }
+
+    /// Writes one static model's moved marker into the displayed surface, updating only that surface's vertex range.
+    fn preview_static(&mut self, index: usize) {
+        let boxed = {
+            let Some(doc) = self.doc.as_ref() else { return };
+            let Some(model) = doc.source().models.get(index) else { return };
+            mapscene::static_box_surface(model, &self.chrome)
+        };
+        let (surface_index, range) = {
+            let Some(info) = self.layers.iter().find(|l| l.name == "static models") else { return };
+            let Some(part) = info.parts.iter().find(|p| p.object == Object::Static(index)) else { return };
+            (info.surface, part.vertices.clone())
+        };
+        if range.len() != boxed.vertices.len() {
+            return;
+        }
+        let Some(model) = self.model.as_mut() else { return };
+        let model = std::sync::Arc::make_mut(model);
+        let Some(surface) = model.surfaces.get_mut(surface_index) else { return };
+        surface.vertices[range].clone_from_slice(&boxed.vertices);
+        if let Some(viewer) = &mut self.viewer {
+            viewer.update_surface(surface_index, surface);
+        }
+    }
+
+    /// Rebuilds the editor layers appended to the world after a structural edit or an undo: the surface count changed, so the
+    /// scene is uploaded again on the next frame.
+    fn rebuild_layers(&mut self) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        let mut fresh = mapscene::layers(doc.source(), &self.chrome);
+        if let Some(terrain) = &self.terrain {
+            fresh.push(terrain.clone());
+        }
+        let base = self.base_surfaces;
+        let Some(model) = self.model.as_mut() else { return };
+        let model = std::sync::Arc::make_mut(model);
+        model.surfaces.truncate(base);
+        self.names.truncate(base);
+        self.visible.truncate(base);
+        self.layers.clear();
+        for layer in fresh {
+            let triangles = layer.surface.indices.len() / 3;
+            if triangles == 0 {
+                continue;
+            }
+            let on = layer.name.starts_with("entities") && layer.name != "entities: path nodes" || layer.name == "static models";
+            self.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts });
+            self.names.push(format!("[{}]", layer.name));
+            self.visible.push(on);
+            model.surfaces.push(layer.surface);
+        }
+        self.uploaded = false;
+        if let (Some(selection), Some(doc)) = (self.selection, self.doc.as_ref()) {
+            let alive = match selection {
+                Object::Static(i) => i < doc.source().models.len(),
+                Object::Entity(i) => i < doc.source().entities.len(),
+                Object::Brush { model: 0, brush } => brush < doc.source().world.len(),
+                Object::Brush { model, brush } => doc.source().submodels.iter().any(|(id, b)| *id == model && brush < b.len()),
+            };
+            if !alive {
+                self.selection = None;
+                self.key_choice = None;
+            }
+        }
+    }
+
+    /// Moves the selected object to `origin` in the working source. Static models update their marker live; entities and
+    /// brushes are rebuilt when the drag ends.
+    fn apply_origin(&mut self, object: Object, origin: [f64; 3]) {
+        let Some(doc) = self.doc.as_mut() else { return };
+        match object {
+            Object::Static(index) => {
+                if let Some(model) = doc.source_mut().models.get_mut(index) {
+                    model.origin = origin;
+                }
+                self.preview_static(index);
+            }
+            Object::Entity(index) => {
+                let Some(entity) = doc.source_mut().entities.get_mut(index) else { return };
+                let text = fmt3v(origin);
+                match entity.keys.iter_mut().find(|(k, _)| k == "origin") {
+                    Some((_, value)) => *value = text,
+                    None => entity.keys.push(("origin".to_string(), text)),
+                }
+                self.preview_entity(index);
+            }
+            Object::Brush { .. } => {}
+        }
+    }
+
+    /// Turns a static model around a world axis through its origin.
+    fn apply_rotation(&mut self, object: Object, axis: usize, angle: f64, rows: [[f64; 3]; 3]) {
+        let Some(Object::Static(index)) = matches!(object, Object::Static(_)).then_some(object) else { return };
+        let Some(doc) = self.doc.as_mut() else { return };
+        let Some(model) = doc.source_mut().models.get_mut(index) else { return };
+        let turned = rotate_rows(axis, angle, rows);
+        model.axis = turned;
+        model.angles = crate::zone::mapsrc::axis_to_angles(&turned);
+        self.preview_static(index);
+    }
+
+    /// Scales a static model uniformly.
+    fn apply_scale(&mut self, object: Object, scale: f64) {
+        let Some(Object::Static(index)) = matches!(object, Object::Static(_)).then_some(object) else { return };
+        let Some(doc) = self.doc.as_mut() else { return };
+        let Some(model) = doc.source_mut().models.get_mut(index) else { return };
+        model.scale = scale.clamp(0.01, 1000.0);
+        self.preview_static(index);
+    }
+
+    /// The inspector's rows for an object: a title, display rows, and an entity's key names.
+    fn selection_rows(&self, object: Object) -> Option<(String, Vec<(String, String)>, Vec<String>)> {
+        let source = self.doc.as_ref()?.source();
+        Some(match object {
+            Object::Static(index) => {
+                let model = source.models.get(index)?;
+                let angles = crate::zone::mapsrc::axis_to_angles(&model.axis);
+                (
+                    format!("Static model {index}"),
+                    vec![
+                        ("name".to_string(), model.name.clone()),
+                        ("origin".to_string(), fmt3v(model.origin)),
+                        ("angles".to_string(), format!("{:.1} {:.1} {:.1}", angles[0], angles[1], angles[2])),
+                        ("scale".to_string(), format!("{:.3}", model.scale)),
+                    ],
+                    Vec::new(),
+                )
+            }
+            Object::Entity(index) => {
+                let entity = source.entities.get(index)?;
+                let keys = entity.keys.iter().map(|(k, _)| k.clone()).collect();
+                let rows = entity.keys.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                (format!("Entity {index}: {}", entity.get("classname").unwrap_or("?")), rows, keys)
+            }
+            Object::Brush { model, brush } => {
+                let b = if model == 0 {
+                    source.world.get(brush)?
+                } else {
+                    source.submodels.iter().find(|(id, _)| *id == model)?.1.get(brush)?
+                };
+                let materials: std::collections::BTreeSet<&str> = b.sides.iter().map(|s| s.material.as_str()).collect();
+                (
+                    format!("Brush (model {model}, brush {brush})"),
+                    vec![
+                        ("sides".to_string(), b.sides.len().to_string()),
+                        ("contents".to_string(), format!("0x{:x}", b.contents)),
+                        ("materials".to_string(), materials.into_iter().take(8).collect::<Vec<_>>().join(", ")),
+                    ],
+                    Vec::new(),
+                )
+            }
+        })
+    }
+
+    /// The right-hand editor panel: undo/redo, snap, the selection's values and the structure buttons.
+    fn inspector_ui(&mut self, ui: &mut egui::Ui) -> Option<InspectorAction> {
+        self.doc.as_ref()?;
+        let icons = self.icons.clone();
+        let mut action = None;
+        egui::Panel::right("map_edit_inspector").resizable(true).default_size(310.0).show(ui, |ui| {
+            let (dirty, can_undo, can_redo) = self.doc.as_ref().map_or((false, false, false), |d| (d.is_dirty(), d.can_undo(), d.can_redo()));
+            ui.horizontal(|ui| {
+                ui.heading("Map edit");
+                if dirty {
+                    ui.colored_label(crate::app::extras::col(self.colors.warning), "modified");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(can_undo, egui::Button::new(crate::app::extras::icon_label_text(crate::theme::Icon::Undo, "Undo", &icons))).on_hover_text("Ctrl+Z").clicked() {
+                    action = Some(InspectorAction::Undo);
+                }
+                if ui.add_enabled(can_redo, egui::Button::new(crate::app::extras::icon_label_text(crate::theme::Icon::Redo, "Redo", &icons))).on_hover_text("Ctrl+Y").clicked() {
+                    action = Some(InspectorAction::Redo);
+                }
+                if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Save, "Save zone…", &icons)).on_hover_text("Write the edited zone (unsigned) and re-read it as the new baseline").clicked() {
+                    action = Some(InspectorAction::Save);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Snap");
+                ui.add(egui::DragValue::new(&mut self.grid).range(0.0..=1024.0).speed(1.0).suffix(" u"));
+                ui.weak("Shift: free");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Gizmo");
+                for (mode, label) in TransformMode::ALL {
+                    let enabled = mode == TransformMode::Move || matches!(self.selection, Some(Object::Static(_)));
+                    let icon = match mode {
+                        TransformMode::Move => crate::theme::Icon::Move,
+                        TransformMode::Rotate => crate::theme::Icon::Rotate,
+                        TransformMode::Scale => crate::theme::Icon::Scale,
+                    };
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.selectable_value(&mut self.mode, mode, crate::app::extras::icon_label_text(icon, label, &icons));
+                    });
+                }
+            });
+            ui.separator();
+            let Some(object) = self.selection else {
+                if let Some(doc) = self.doc.as_ref() {
+                    let source = doc.source();
+                    let brushes = source.world.len() + source.submodels.iter().map(|(_, b)| b.len()).sum::<usize>();
+                    ui.weak(format!("{} entities · {} static models · {brushes} brushes", source.entities.len(), source.models.len()));
+                }
+                ui.weak("Click a static model, entity or brush in the view to select it.");
+                if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Add, "Add entity here", &icons)).on_hover_text("A script_origin at the camera's target").clicked() {
+                    action = Some(InspectorAction::AddEntity);
+                }
+                if let Some(message) = &self.message {
+                    ui.separator();
+                    ui.label(message);
+                }
+                return;
+            };
+            let Some((title, rows, keys)) = self.selection_rows(object) else {
+                self.selection = None;
+                return;
+            };
+            ui.strong(title);
+            egui::Grid::new("map_selection_grid").num_columns(2).striped(true).show(ui, |ui| {
+                for (key, value) in &rows {
+                    ui.weak(key);
+                    ui.label(value);
+                    ui.end_row();
+                }
+            });
+            match object {
+                Object::Static(_) => {
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Add, "Duplicate (+64 X)", &icons)).clicked() {
+                            action = Some(InspectorAction::Duplicate);
+                        }
+                        if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Delete, "Delete", &icons)).clicked() {
+                            action = Some(InspectorAction::Delete);
+                        }
+                    });
+                }
+                Object::Entity(entity) => {
+                    ui.separator();
+                    ui.label("Edit a key");
+                    let mut choice = self.key_choice.filter(|i| *i < keys.len());
+                    egui::ComboBox::from_id_salt("map_entity_key")
+                        .selected_text(choice.map(|i| keys[i].clone()).unwrap_or_else(|| "key…".to_string()))
+                        .show_ui(ui, |ui| {
+                            for (i, key) in keys.iter().enumerate() {
+                                if ui.selectable_label(choice == Some(i), key).clicked() {
+                                    choice = Some(i);
+                                    self.value_buf = self
+                                        .doc
+                                        .as_ref()
+                                        .and_then(|d| d.source().entities.get(entity))
+                                        .and_then(|e| e.keys.get(i))
+                                        .map(|(_, v)| v.clone())
+                                        .unwrap_or_default();
+                                }
+                            }
+                        });
+                    self.key_choice = choice;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.value_buf).desired_width(150.0));
+                        if ui.button("Apply").clicked() {
+                            if let Some(i) = self.key_choice {
+                                action = Some(InspectorAction::SetKey(entity, i, self.value_buf.clone()));
+                            }
+                        }
+                        if ui.button("Remove").clicked() {
+                            if let Some(i) = self.key_choice {
+                                action = Some(InspectorAction::RemoveKey(entity, i));
+                                self.key_choice = None;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.new_key).hint_text("key").desired_width(90.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.new_value).hint_text("value").desired_width(110.0));
+                        if ui.button("Add").clicked() {
+                            action = Some(InspectorAction::AddKey(self.new_key.clone(), self.new_value.clone()));
+                        }
+                    });
+                    if ui.button("Delete entity").clicked() {
+                        action = Some(InspectorAction::Delete);
+                    }
+                }
+                Object::Brush { .. } => {
+                    ui.weak("Brush shape editing is not supported yet; move static models and entities.");
+                }
+            }
+            if let Some(message) = &self.message {
+                ui.separator();
+                ui.label(message);
+            }
+        });
+        action
+    }
+
+    /// Runs an inspector action: undo/redo, save, and the structure edits (all undoable except save).
+    fn apply_action(&mut self, action: InspectorAction) {
+        match action {
+            InspectorAction::Undo => {
+                if let Some(doc) = self.doc.as_mut() {
+                    if doc.undo() {
+                        self.message = Some("undo".to_string());
+                    }
+                }
+                self.rebuild_layers();
+            }
+            InspectorAction::Redo => {
+                if let Some(doc) = self.doc.as_mut() {
+                    if doc.redo() {
+                        self.message = Some("redo".to_string());
+                    }
+                }
+                self.rebuild_layers();
+            }
+            InspectorAction::Save => {
+                let Some(doc) = self.doc.as_mut() else { return };
+                let file = format!("{}.ff", doc.name());
+                let Some(path) = rfd::FileDialog::new().set_file_name(&file).add_filter("fastfile", &["ff"]).save_file() else { return };
+                let result = doc.save(&path);
+                self.message = Some(match result {
+                    Ok(plan) => format!("saved {}: {} models, {} with collision, entities {}", path.display(), plan.models_changed, plan.collision_changed, plan.entities_changed),
+                    Err(e) => format!("save failed: {e:#}"),
+                });
+                self.rebuild_layers();
+            }
+            InspectorAction::AddEntity => {
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                let at = self.camera.target;
+                let source = doc.source_mut();
+                source.entities.push(crate::zone::mapsrc::Entity {
+                    keys: vec![
+                        ("classname".to_string(), "script_origin".to_string()),
+                        ("targetname".to_string(), "atlas_entity".to_string()),
+                        ("origin".to_string(), fmt3v([at.x as f64, at.y as f64, at.z as f64])),
+                    ],
+                });
+                self.selection = Some(Object::Entity(source.entities.len() - 1));
+                self.key_choice = None;
+                self.rebuild_layers();
+                self.message = Some("entity added".to_string());
+            }
+            InspectorAction::Duplicate => {
+                let Some(Object::Static(index)) = self.selection else { return };
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                let source = doc.source_mut();
+                let Some(clone) = source.models.get(index).cloned() else { return };
+                let mut moved = clone;
+                moved.origin[0] += 64.0;
+                source.models.push(moved);
+                let added = source.models.len() - 1;
+                self.selection = Some(Object::Static(added));
+                self.rebuild_layers();
+                self.message = Some(format!("static model {added} added (copy of {index})"));
+            }
+            InspectorAction::Delete => match self.selection {
+                Some(Object::Static(index)) => {
+                    let Some(doc) = self.doc.as_mut() else { return };
+                    doc.checkpoint();
+                    let source = doc.source_mut();
+                    if index < source.models.len() {
+                        source.models.remove(index);
+                    }
+                    self.selection = None;
+                    self.rebuild_layers();
+                    self.message = Some("static model deleted".to_string());
+                }
+                Some(Object::Entity(index)) => {
+                    let Some(doc) = self.doc.as_mut() else { return };
+                    doc.checkpoint();
+                    let source = doc.source_mut();
+                    if index < source.entities.len() {
+                        source.entities.remove(index);
+                    }
+                    self.selection = None;
+                    self.key_choice = None;
+                    self.rebuild_layers();
+                    self.message = Some("entity deleted".to_string());
+                }
+                _ => {}
+            },
+            InspectorAction::SetKey(entity, key, value) => {
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                if let Some(e) = doc.source_mut().entities.get_mut(entity) {
+                    if let Some((_, v)) = e.keys.get_mut(key) {
+                        *v = value;
+                    }
+                }
+            }
+            InspectorAction::RemoveKey(entity, key) => {
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                if let Some(e) = doc.source_mut().entities.get_mut(entity) {
+                    if key < e.keys.len() {
+                        e.keys.remove(key);
+                    }
+                }
+                self.key_choice = None;
+            }
+            InspectorAction::AddKey(key, value) => {
+                let Some(Object::Entity(entity)) = self.selection else { return };
+                if key.trim().is_empty() {
+                    self.message = Some("a key needs a name".to_string());
+                    return;
+                }
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                if let Some(e) = doc.source_mut().entities.get_mut(entity) {
+                    e.keys.push((key, value));
+                }
+                self.new_key.clear();
+                self.new_value.clear();
+            }
+        }
     }
 }
 
@@ -181,6 +871,9 @@ impl Default for MapView {
             active: false,
             title: String::new(),
             viewer: None,
+            chrome: Default::default(),
+            colors: Default::default(),
+            icons: Default::default(),
             camera: Camera::default(),
             model: None,
             names: Vec::new(),
@@ -216,7 +909,20 @@ impl Default for MapView {
             tex_rx: None,
             tex_tx: None,
             rx: None,
+            doc: None,
             layers: Vec::new(),
+            base_surfaces: 0,
+            terrain: None,
+            selection: None,
+            hover_object: None,
+            drag: None,
+            mode: TransformMode::Move,
+            grid: 16.0,
+            key_choice: None,
+            value_buf: String::new(),
+            new_key: String::new(),
+            new_value: String::new(),
+            message: None,
             cursor_locked: false,
             cursor_grab_applied: false,
             skip_next_mouse_delta: false,
@@ -389,16 +1095,15 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
 }
 
 /// The editable source of a map (collision brushes, static models, entities) when the zone is a CoDOL QA / 3.19 one.
-fn load_source(path: &std::path::Path, root: &std::path::Path) -> (Option<MapSource>, Option<mapscene::Layer>) {
+fn load_source(path: &std::path::Path, root: &std::path::Path, terrain_base: [u8; 3]) -> (Option<MapEdit>, Option<mapscene::Layer>) {
     let Ok(peek) = fastfile::peek(path) else { return (None, None) };
     if peek.version != fastfile::VERSION_QA && peek.version != fastfile::VERSION_319 {
         return (None, None);
     }
     let Ok(key) = zexport::find_key(root) else { return (None, None) };
-    let Ok(zone) = Zone::open_shared(path, &key) else { return (None, None) };
-    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let terrain = crate::zone::terrain::read(&zone).ok().map(|t| mapscene::terrain_layer(&t));
-    (crate::zone::mapsrc::read(&zone, &name).ok(), terrain)
+    let Ok(document) = MapEdit::open(path, &key) else { return (None, None) };
+    let terrain = crate::zone::terrain::read(document.zone()).ok().map(|t| mapscene::terrain_layer(&t, terrain_base));
+    (Some(document), terrain)
 }
 
 impl App {
@@ -417,18 +1122,44 @@ impl App {
         self.mapview.lights = MapLights::default();
         self.mapview.light_pin = None;
         self.mapview.rx = Some(rx);
+        self.mapview.doc = None;
         log::log(format!("reading the map of {name}"));
+        let terrain_base = self.mapview.chrome.terrain_base;
         std::thread::spawn(move || {
-            let r = load_map(&path, &root).map_err(|e| format!("{e:#}"));
-            let (source, terrain) = if r.is_ok() { load_source(&path, &root) } else { (None, None) };
-            let _ = tx.send((r, source, terrain));
+            // A panic in a reader must not leave the view waiting on a channel nobody sends to: deliver it as the result.
+            let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = load_map(&path, &root).map_err(|e| format!("{e:#}"));
+                let (source, terrain) = if r.is_ok() { load_source(&path, &root, terrain_base) } else { (None, None) };
+                (r, source, terrain)
+            }))
+            .unwrap_or_else(|payload| {
+                let why = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("no panic message");
+                (Err(format!("the map reader crashed: {why}")), None, None)
+            });
+            let _ = tx.send(message);
             ctx.request_repaint();
         });
     }
 
     fn poll_mapview(&mut self) {
-        let Some(rx) = &self.mapview.rx else { return };
-        let Ok((result, source, terrain)) = rx.try_recv() else { return };
+        let message = {
+            let Some(rx) = &self.mapview.rx else { return };
+            rx.try_recv()
+        };
+        let (result, document, terrain) = match message {
+            Ok(message) => message,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.mapview.rx = None;
+                log::log(format!("map {}: the reader thread ended without a result", self.mapview.title));
+                self.mapview.title = format!("{}: the map reader stopped", self.mapview.title);
+                return;
+            }
+        };
         self.mapview.rx = None;
         match result {
             Ok(loaded) => {
@@ -487,19 +1218,33 @@ impl App {
                 let mut visible = visible;
                 // the editor layers go behind the world's surfaces (after the framing above, which only looks at the world); the point
                 // entities and static models start on, the collision solids off (they lie on top of the drawn world)
-                if let Some(src) = &source {
-                    for layer in mapscene::layers(src).into_iter().chain(terrain) {
+                if let Some(doc) = &document {
+                    let mut source_layers = mapscene::layers(doc.source(), &self.mapview.chrome);
+                    if let Some(t) = terrain {
+                        source_layers.push(t);
+                    }
+                    self.mapview.terrain = source_layers.iter().find(|l| l.name == "collision: terrain").cloned();
+                    for layer in source_layers {
                         let triangles = layer.surface.indices.len() / 3;
                         if triangles == 0 {
                             continue;
                         }
                         let on = layer.name.starts_with("entities") && layer.name != "entities: path nodes" || layer.name == "static models";
-                        self.mapview.layers.push((layer.name, model.surfaces.len(), triangles));
+                        self.mapview.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts });
                         names.push(format!("[{}]", layer.name));
                         visible.push(on);
                         model.surfaces.push(layer.surface);
                     }
+                    let src = doc.source();
                     log::log(format!("map {}: {} collision brushes, {} brush models, {} static models, {} entities", self.mapview.title, src.world.len(), src.submodels.len(), src.models.len(), src.entities.len()));
+                }
+                self.mapview.doc = document;
+                self.mapview.base_surfaces = self.mapview.layers.first().map_or(model.surfaces.len(), |l| l.surface);
+                self.mapview.selection = None;
+                self.mapview.hover_object = None;
+                self.mapview.drag = None;
+                if let Ok(spec) = crate::config::env_var("SELECTION") {
+                    self.mapview.selection = selection_from_spec(&spec, self.mapview.doc.as_ref().map(|d| d.source()));
                 }
                 self.mapview.visible = visible;
                 self.mapview.names = names;
@@ -605,6 +1350,9 @@ impl App {
         self.poll_mapview();
         self.request_map_textures();
         self.poll_map_textures();
+        if let Some(action) = self.mapview.inspector_ui(ui) {
+            self.mapview.apply_action(action);
+        }
         if !self.mapview.uploaded {
             if let Some(v) = &mut self.mapview.viewer {
                 v.set_model(self.mapview.model.as_deref(), &self.mapview.surface_tex, &self.mapview.surface_states, &self.mapview.surface_env);
@@ -621,6 +1369,13 @@ impl App {
                 let triangles: usize = m.surfaces.iter().zip(&mv.visible).filter(|&(_, &on)| on).map(|(s, _)| s.indices.len() / 3).sum();
                 let (done, total) = (mv.tex_state.values().filter(|s| matches!(s, Tex::Done)).count(), mv.tex_state.len());
                 ui.weak(format!("{} materials, {triangles} tris, {}/{done} ({total}) images", mv.names.len(), mv.tex_ok));
+            }
+            if let Some(doc) = &mv.doc {
+                let s = doc.source();
+                let brushes = s.world.len() + s.submodels.iter().map(|(_, b)| b.len()).sum::<usize>();
+                let state = if doc.is_dirty() { "edited" } else { "editable" };
+                ui.weak(format!("{state}: {} entities, {} static models, {brushes} brushes", s.entities.len(), s.models.len()))
+                    .on_hover_text("The map's edit source: the collision brushes, static models and entities read from this zone.");
             }
             egui::ComboBox::from_id_salt("map_shading").selected_text(Shading::ALL.iter().find(|(s, _)| *s == mv.shading).map_or("", |x| x.1)).show_ui(ui, |ui| {
                 for (s, name) in Shading::ALL {
@@ -672,9 +1427,9 @@ impl App {
                     }
                 }
             }
-            for (name, idx, triangles) in &mv.layers {
-                if let Some(on) = mv.visible.get_mut(*idx) {
-                    ui.checkbox(on, format!("{name} ({triangles})")).on_hover_text("An editor layer: what the map is made of for an editor, drawn as flat coloured solids and markers.");
+            for info in &mv.layers {
+                if let Some(on) = mv.visible.get_mut(info.surface) {
+                    ui.checkbox(on, format!("{} ({})", info.name, info.triangles)).on_hover_text("An editor layer: what the map is made of for an editor, drawn as flat coloured solids and markers.");
                 }
             }
             if ui.button("Reset view").clicked() {
@@ -694,9 +1449,15 @@ impl App {
                 mv.release_cursor_lock(ui.ctx());
                 mv.active = false;
                 mv.model = None;
+                mv.doc = None;
+                mv.selection = None;
+                mv.hover_object = None;
+                mv.drag = None;
+                mv.layers.clear();
+                mv.terrain = None;
                 mv.viewer = None;
             }
-            ui.weak(format!("{} · Click or F: fly · WASD/Space/Ctrl · Esc: unlock", self.settings.camera_style.hint()));
+            ui.weak(format!("{} · Click: select · Drag: orbit · F: fly · Esc: clear", self.settings.camera_style.hint()));
         });
         let ctx = ui.ctx().clone();
         if mv.cursor_locked && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !ctx.input(|i| i.focused)) {
@@ -704,8 +1465,92 @@ impl App {
         }
         let (resp, size) = viewer::viewport_rect(ui);
         let rect = resp.rect;
-        if !mv.cursor_locked && (resp.clicked() || (!ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F)))) {
+        if !mv.cursor_locked && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             mv.set_cursor_locked(&ctx, true);
+        }
+        if !mv.cursor_locked {
+            let gizmo = mv.gizmo(rect, size);
+            let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+            let hover_axis = match (&gizmo, pointer) {
+                (Some((_, start, axes)), Some(p)) if resp.hovered() => axis_hit(*start, axes, p),
+                _ => None,
+            };
+            if mv.drag.is_none() && hover_axis.is_some() && resp.drag_started_by(egui::PointerButton::Primary) {
+                if let (Some((object, _, axes)), Some(axis)) = (&gizmo, hover_axis) {
+                    if let Some(handle) = axes[axis] {
+                        if let Some(doc) = mv.doc.as_mut() {
+                            doc.checkpoint();
+                            let source = doc.source();
+                            let (axis0, scale0) = match object {
+                                Object::Static(i) => source.models.get(*i).map_or(([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 1.0), |m| (m.axis, m.scale)),
+                                _ => ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 1.0),
+                            };
+                            if let Some(origin) = mapscene::object_origin(source, *object, &mv.chrome) {
+                                mv.drag = Some(DragState { object: *object, axis, mode: mv.mode, origin, axis0, scale0, screen: handle.screen, world_len: handle.len });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(drag) = mv.drag {
+                if resp.dragged_by(egui::PointerButton::Primary) {
+                    let grid = if ctx.input(|i| i.modifiers.shift) { 0.0 } else { mv.grid };
+                    let pixels = gizmo_screen_amount(drag.screen, resp.drag_delta());
+                    match drag.mode {
+                        TransformMode::Move => {
+                            let amount = gizmo_amount(drag.screen, drag.world_len, resp.drag_delta(), grid);
+                            let mut origin = drag.origin;
+                            origin[drag.axis] += amount;
+                            mv.apply_origin(drag.object, origin);
+                        }
+                        TransformMode::Rotate => {
+                            let mut angle = pixels / drag.world_len.max(1e-6);
+                            if grid > 0.0 {
+                                let step = std::f64::consts::PI / 12.0; // 15 degrees
+                                angle = (angle / step).round() * step;
+                            }
+                            mv.apply_rotation(drag.object, drag.axis, angle, drag.axis0);
+                        }
+                        TransformMode::Scale => {
+                            let mut factor = (pixels / drag.world_len.max(1e-6)).exp();
+                            if grid > 0.0 {
+                                factor = (factor / 0.05).round() * 0.05;
+                            }
+                            mv.apply_scale(drag.object, drag.scale0 * factor);
+                        }
+                    }
+                }
+                if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    mv.drag = None;
+                    mv.rebuild_layers();
+                }
+            } else if resp.clicked_by(egui::PointerButton::Primary) && hover_axis.is_none() {
+                let ppp = ctx.pixels_per_point();
+                if let Some(p) = pointer {
+                    mv.selection = mv.pick([(p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp], size);
+                    mv.key_choice = None;
+                }
+            }
+            if mv.drag.is_none() && resp.hovered() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                let ppp = ctx.pixels_per_point();
+                if let Some(p) = pointer {
+                    mv.hover_object = mv.pick([(p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp], size);
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                mv.selection = None;
+                mv.drag = None;
+                mv.key_choice = None;
+            }
+            if !ctx.egui_wants_keyboard_input() && mv.doc.is_some() {
+                let undo = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift);
+                let redo = ctx.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))));
+                if undo {
+                    mv.apply_action(InspectorAction::Undo);
+                } else if redo {
+                    mv.apply_action(InspectorAction::Redo);
+                }
+            }
         }
         if mv.cursor_locked {
             let delta = ctx.input(|i| {
@@ -727,7 +1572,7 @@ impl App {
                 mv.fly_speed = (mv.fly_speed * (scroll * 0.003).exp()).clamp(20.0, 20_000.0);
             }
             ctx.request_repaint();
-        } else {
+        } else if mv.drag.is_none() {
             // in the default style holding Shift slows every movement to a fifth, for fine positioning
             let fine = if self.settings.camera_style == viewer::CameraStyle::Default && ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
             viewer::camera_input(ui, &resp, rect.height(), &mut mv.camera, self.settings.camera_style, fine);
@@ -779,6 +1624,32 @@ impl App {
         match tex {
             Some(id) => {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                if !mv.cursor_locked {
+                    let project = |p: [f32; 3]| mv.camera.project(p, size).map(|q| Pos2::new(rect.min.x + q[0], rect.min.y + q[1]));
+                    let markers = &self.theme.markers;
+                    if let Some(selection) = mv.selection {
+                        if let Some((lo, hi)) = mv.doc.as_ref().and_then(|d| mapscene::object_bounds(d.source(), selection, &mv.chrome)) {
+                            object_outline(ui.painter(), lo, hi, &project, crate::app::extras::rgb(markers.selection), 1.5);
+                        }
+                    }
+                    // what a click would select, outlined while the pointer is over it (hidden during a drag)
+                    if mv.drag.is_none() {
+                        if let Some(hover) = mv.hover_object.filter(|h| Some(*h) != mv.selection) {
+                            if let Some((lo, hi)) = mv.doc.as_ref().and_then(|d| mapscene::object_bounds(d.source(), hover, &mv.chrome)) {
+                                object_outline(ui.painter(), lo, hi, &project, crate::app::extras::rgb(markers.hover), 1.0);
+                            }
+                        }
+                    }
+                    if let Some((_, start, axes)) = mv.gizmo(rect, size) {
+                        let painter = ui.painter();
+                        let colors = [crate::app::extras::rgb(markers.gizmo_x), crate::app::extras::rgb(markers.gizmo_y), crate::app::extras::rgb(markers.gizmo_z)];
+                        for (axis, handle) in axes.iter().enumerate() {
+                            let Some(handle) = handle else { continue };
+                            painter.line_segment([start, handle.end], egui::Stroke::new(3.0, colors[axis]));
+                            painter.circle_filled(handle.end, 5.0, colors[axis]);
+                        }
+                    }
+                }
                 if let (true, Some(text)) = (mv.show_lights, highlight.and_then(|i| mv.marker_info.get(i))) {
                     let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::monospace(12.0), Color32::WHITE);
                     let at = rect.left_bottom() + egui::vec2(8.0, -8.0 - galley.size().y);
@@ -802,10 +1673,105 @@ impl App {
                 }
             }
             None => {
-                ui.painter().rect_filled(rect, 0.0, Color32::from_gray(23));
+                let colors = &self.theme.colors;
+                ui.painter().rect_filled(rect, 0.0, crate::app::extras::rgb(self.theme.markers.viewport_bg));
                 let msg = if mv.viewer.is_none() { "The GPU renderer is not available" } else if mv.rx.is_some() { "reading the map…" } else { "no map" };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(16.0), Color32::GRAY);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(16.0), crate::app::extras::col(colors.weak_text));
             }
         }
+    }
+}
+
+/// The 12 edges of an axis-aligned box in `EDGES` index order: corner bit 0 = x, 1 = y, 2 = z.
+const EDGES: [(usize, usize); 12] = [(0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
+
+/// Draws the outline of a world-space box through the viewport's projection.
+fn object_outline(painter: &egui::Painter, lo: [f64; 3], hi: [f64; 3], project: &impl Fn([f32; 3]) -> Option<Pos2>, color: Color32, width: f32) {
+    let corners: [[f32; 3]; 8] = std::array::from_fn(|i| {
+        let pick = |k: usize| if i & (1 << k) == 0 { lo[k] } else { hi[k] } as f32;
+        [pick(0), pick(1), pick(2)]
+    });
+    let points: Vec<Option<Pos2>> = corners.iter().map(|c| project(*c)).collect();
+    for (a, b) in EDGES {
+        if let (Some(x), Some(y)) = (points[a], points[b]) {
+            painter.line_segment([x, y], egui::Stroke::new(width, color));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zone::mapsrc::{Brush, Entity, MapSource, NO_ID};
+
+    #[test]
+    fn a_ray_through_a_triangle_hits_it() {
+        let a = [-1.0, -1.0, 10.0];
+        let b = [1.0, -1.0, 10.0];
+        let c = [0.0, 1.0, 10.0];
+        let t = ray_triangle([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], a, b, c).expect("straight through the middle");
+        assert!((t - 10.0).abs() < 1e-4, "distance {t}");
+        assert!(ray_triangle([5.0, 5.0, 0.0], [0.0, 0.0, 1.0], a, b, c).is_none(), "outside the triangle");
+        assert!(ray_triangle([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], a, b, c).is_none(), "pointing away");
+    }
+
+    #[test]
+    fn the_nearer_gizmo_handle_wins() {
+        let start = Pos2::new(10.0, 10.0);
+        let axes = [
+            Some(AxisHandle { end: Pos2::new(110.0, 10.0), screen: egui::vec2(100.0, 0.0), len: 100.0 }),
+            Some(AxisHandle { end: Pos2::new(10.0, 110.0), screen: egui::vec2(0.0, 100.0), len: 100.0 }),
+            None,
+        ];
+        assert_eq!(axis_hit(start, &axes, Pos2::new(105.0, 13.0)), Some(0));
+        assert_eq!(axis_hit(start, &axes, Pos2::new(13.0, 105.0)), Some(1));
+        assert_eq!(axis_hit(start, &axes, Pos2::new(60.0, 60.0)), None, "away from both");
+    }
+
+    #[test]
+    fn rotation_turns_the_axis_rows() {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let around_z = rotate_rows(2, quarter, identity);
+        // x -> y, y -> -x
+        assert!((around_z[0][0]).abs() < 1e-9 && (around_z[0][1] - 1.0).abs() < 1e-9);
+        assert!((around_z[1][0] + 1.0).abs() < 1e-9 && (around_z[1][1]).abs() < 1e-9);
+        assert!((around_z[2][2] - 1.0).abs() < 1e-9);
+        let back = rotate_rows(2, -quarter, around_z);
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((back[r][c] - identity[r][c]).abs() < 1e-9, "row {r} col {c}: {}", back[r][c]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_gizmo_drag_projects_and_snaps() {
+        let screen = egui::vec2(100.0, 0.0);
+        assert!((gizmo_amount(screen, 100.0, egui::vec2(50.0, 0.0), 0.0) - 50.0).abs() < 1e-6);
+        assert!((gizmo_amount(screen, 100.0, egui::vec2(50.0, 40.0), 0.0) - 50.0).abs() < 1e-6, "only the axis component counts");
+        assert!((gizmo_amount(screen, 100.0, egui::vec2(250.0, 0.0), 16.0) - 256.0).abs() < 1e-6, "snapped to the grid");
+        assert_eq!(gizmo_amount(egui::Vec2::ZERO, 100.0, egui::vec2(50.0, 0.0), 16.0), 0.0);
+        assert!((gizmo_amount(screen, 100.0, egui::vec2(-20.0, 0.0), 16.0) + 16.0).abs() < 1e-6, "backwards");
+    }
+
+    #[test]
+    fn selection_specs_address_existing_objects() {
+        let side = |n: [f64; 3], d: f64| crate::zone::mapsrc::Side { normal: n, dist: d, material: "x".into() };
+        let brush = Brush { sides: vec![side([-1.0, 0.0, 0.0], 0.0), side([1.0, 0.0, 0.0], 64.0), side([0.0, -1.0, 0.0], 0.0), side([0.0, 1.0, 0.0], 64.0), side([0.0, 0.0, -1.0], 0.0), side([0.0, 0.0, 1.0], 64.0)], contents: 1, id: NO_ID };
+        let source = MapSource {
+            entities: vec![Entity { keys: vec![("classname".into(), "script_origin".into()), ("origin".into(), "1 2 3".into())] }],
+            world: vec![brush.clone()],
+            submodels: vec![(1, vec![brush])],
+            models: vec![crate::zone::mapsrc::StaticModel { name: "x".into(), origin: [0.0; 3], axis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], angles: [0.0; 3], scale: 1.0 }],
+            ..Default::default()
+        };
+        assert_eq!(selection_from_spec("static:0", Some(&source)), Some(Object::Static(0)));
+        assert_eq!(selection_from_spec("entity:0", Some(&source)), Some(Object::Entity(0)));
+        assert_eq!(selection_from_spec("brush:0:0", Some(&source)), Some(Object::Brush { model: 0, brush: 0 }));
+        assert_eq!(selection_from_spec("brush:1:0", Some(&source)), Some(Object::Brush { model: 1, brush: 0 }));
+        assert_eq!(selection_from_spec("static:9", Some(&source)), None);
+        assert_eq!(selection_from_spec("brush:1:4", Some(&source)), None);
+        assert_eq!(selection_from_spec("nonsense", Some(&source)), None);
     }
 }

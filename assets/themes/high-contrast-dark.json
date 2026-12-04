@@ -1,0 +1,41 @@
+{
+  "name": "High contrast (dark)",
+  "appearance": "dark",
+  "high_contrast": true,
+  "colors": {
+    "accent": [120, 200, 255, 255],
+    "text": [255, 255, 255, 255],
+    "weak_text": [215, 215, 215, 255],
+    "faint_text": [175, 175, 175, 255],
+    "window_fill": [0, 0, 0, 255],
+    "panel_fill": [0, 0, 0, 255],
+    "extreme_bg": [0, 0, 0, 255],
+    "selection": [120, 200, 255, 190],
+    "hyperlink": [140, 210, 255, 255],
+    "hover_stroke": [120, 200, 255, 255],
+    "muted": [200, 200, 200, 255],
+    "canvas_bg": [0, 0, 0, 255],
+    "canvas_text": [255, 255, 255, 255],
+    "placeholder": [200, 200, 200, 255],
+    "checker_a": [40, 40, 40, 255],
+    "checker_b": [95, 95, 95, 255],
+    "grid_well_dark": [20, 20, 20, 255],
+    "grid_well_light": [140, 140, 140, 255],
+    "sound_axis_text": [255, 255, 255, 255],
+    "sound_trace_dim": [185, 185, 185, 255],
+    "sound_pill_bg": [20, 20, 20, 255]
+  },
+  "markers": {
+    "viewport_bg": [0, 0, 0],
+    "brush_world": [90, 175, 255, 255],
+    "brush_mover": [255, 160, 50, 255],
+    "terrain_base": [170, 140, 90],
+    "static_model": [70, 255, 130, 255],
+    "entity_spawn": [80, 240, 250, 255],
+    "entity_path": [150, 170, 255, 255],
+    "entity_script": [255, 240, 80, 255],
+    "selection": [255, 210, 60],
+    "hover": [200, 230, 255],
+    "light_outline": [255, 255, 255, 255]
+  }
+}

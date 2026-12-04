@@ -6,7 +6,7 @@
 //! straight into a non-sRGB target, i.e. gamma space with no conversion, the
 //! way Direct3D 9 renders without the sRGB write state.
 
-use crate::model::Model;
+use crate::model::{Model, Surface};
 use crate::modelindex::{MaterialState, SurfaceTextures};
 use crate::modeltex::{MipLevel, TexImage};
 use bytemuck::{Pod, Zeroable};
@@ -268,6 +268,19 @@ impl Camera {
         Some([(x * 0.5 + 0.5) * size.0 as f32, (0.5 - y * 0.5) * size.1 as f32])
     }
 
+    /// A view ray through a viewport pixel (origin top left, `size` in pixels): a point on the near plane and a unit
+    /// direction into the scene.
+    pub fn ray(&self, p: [f32; 2], size: (u32, u32)) -> (Vec3, Vec3) {
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let inv = self.matrices(w / h).0.inverse();
+        let at = |z: f32| {
+            let c = inv * Vec4::new(2.0 * p[0] / w - 1.0, 1.0 - 2.0 * p[1] / h, z, 1.0);
+            c.truncate() / c.w
+        };
+        let (near, far) = (at(0.0), at(1.0));
+        (near, (far - near).normalize_or_zero())
+    }
+
     fn matrices(&self, aspect: f32) -> (Mat4, Vec3, Vec3) {
         let (dir, right, up) = self.axes();
         let eye = self.target + dir * self.dist;
@@ -355,6 +368,38 @@ struct Target {
     size: (u32, u32),
 }
 
+/// The colours the renderer takes from the theme: the viewport clear colour, the light markers' ink and outline, and
+/// the palette the multi-surface tints cycle through.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderChrome {
+    pub viewport_bg: [u8; 3],
+    pub ink: [u8; 4],
+    pub highlight: [u8; 4],
+    pub surface_palette: Vec<[u8; 3]>,
+}
+
+impl Default for RenderChrome {
+    fn default() -> Self {
+        RenderChrome {
+            viewport_bg: [23, 23, 26],
+            ink: [5, 5, 8, 255],
+            highlight: [255, 255, 255, 255],
+            surface_palette: PALETTE.to_vec(),
+        }
+    }
+}
+
+impl RenderChrome {
+    pub fn from_theme(theme: &crate::theme::Theme) -> Self {
+        RenderChrome {
+            viewport_bg: theme.markers.viewport_bg,
+            ink: [theme.markers.viewport_bg[0] / 8, theme.markers.viewport_bg[1] / 8, theme.markers.viewport_bg[2] / 8, 255],
+            highlight: theme.markers.light_outline,
+            surface_palette: theme.markers.surface_palette.clone(),
+        }
+    }
+}
+
 pub struct Viewer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -386,6 +431,8 @@ pub struct Viewer {
     fx_pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
     fx: Option<FxDraws>,
     fx_models: Option<FxModelDraws>,
+    /// The theme's render colours; `set_chrome` from the UI, the built-in dark look when headless.
+    chrome: RenderChrome,
 }
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -805,12 +852,12 @@ fn push_ring(lines: &mut Vec<LightVertex>, centre: Vec3, u: Vec3, v: Vec3, r: f3
 }
 
 /// The triangles and lines that draw `lights` for `camera` in a viewport of `size` pixels. Markers keep their size on screen.
-fn light_geometry(lights: &[LightMarker], view: &LightView, camera: &Camera, size: (u32, u32)) -> (Vec<LightVertex>, Vec<LightVertex>) {
+fn light_geometry(lights: &[LightMarker], view: &LightView, camera: &Camera, size: (u32, u32), chrome: &RenderChrome) -> (Vec<LightVertex>, Vec<LightVertex>) {
     let (mut tris, mut lines): (Vec<LightVertex>, Vec<LightVertex>) = (Vec::new(), Vec::new());
     let (_, right, up) = camera.axes();
     let (_, eye, _) = camera.matrices(size.0.max(1) as f32 / size.1.max(1) as f32);
     let per_pixel = 2.0 * (FOV_Y * 0.5).tan() / size.1.max(1) as f32;
-    let ink = [0.02, 0.02, 0.03, 1.0];
+    let ink = chrome.ink.map(|c| c as f32 / 255.0);
     let fill = |tris: &mut Vec<LightVertex>, corners: [Vec3; 4], color: [f32; 4]| {
         for v in [corners[0], corners[1], corners[2], corners[0], corners[2], corners[3]] {
             tris.push(LightVertex { pos: v.to_array(), color });
@@ -887,7 +934,7 @@ fn light_geometry(lights: &[LightMarker], view: &LightView, camera: &Camera, siz
             }
             // a white outline around the marker
             let o = h * 1.6;
-            outline(&mut lines, [centre + up * o, centre + right * o, centre - up * o, centre - right * o], [1.0, 1.0, 1.0, 1.0]);
+            outline(&mut lines, [centre + up * o, centre + right * o, centre - up * o, centre - right * o], chrome.highlight.map(|c| c as f32 / 255.0));
         }
     }
     (tris, lines)
@@ -984,6 +1031,19 @@ impl Viewer {
         Ok(Self::build(device, queue, None))
     }
 
+    /// The theme's colours for this renderer. Cheap to call every frame: the palette is only cloned when it changes.
+    pub fn set_chrome(&mut self, chrome: &RenderChrome) {
+        if &self.chrome != chrome {
+            self.chrome = chrome.clone();
+        }
+    }
+
+    /// The tint of surface `i` in the current palette (for the legend the GUI draws).
+    pub fn surface_tint(&self, i: usize) -> [u8; 3] {
+        let palette = &self.chrome.surface_palette;
+        palette[i % palette.len()]
+    }
+
     fn build(device: wgpu::Device, queue: wgpu::Queue, renderer: Option<Arc<RwLock<egui_wgpu::Renderer>>>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("model_shader"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1039,7 +1099,7 @@ impl Viewer {
         let samplers = make_samplers(&device);
         let mut textures = HashMap::new();
         textures.insert(SOFT_SPOT.to_string(), create_gpu_texture(&device, &queue, &soft_spot()));
-        Self { device, queue, renderer, layout, tex_layout, textures, groups: HashMap::new(), samplers, white, flat_normal, black, features: 3, module, pipeline_layout, pipelines: HashMap::new(), lines, light_pipes, sky_pipe, lights: Vec::new(), light_view: LightView::default(), atmosphere: None, uniforms, bind_group, target: None, scene: None, fx_pipelines: HashMap::new(), fx: None, fx_models: None }
+        Self { device, queue, renderer, layout, tex_layout, textures, groups: HashMap::new(), samplers, white, flat_normal, black, features: 3, module, pipeline_layout, pipelines: HashMap::new(), lines, light_pipes, sky_pipe, lights: Vec::new(), light_view: LightView::default(), atmosphere: None, uniforms, bind_group, target: None, scene: None, fx_pipelines: HashMap::new(), fx: None, fx_models: None, chrome: RenderChrome::default() }
     }
 
     /// Uploads a model, replacing the previous one. Returns one entry per surface.
@@ -1067,7 +1127,8 @@ impl Viewer {
             }
             let vbuf = vertex_bufs.len();
             let base = vertices.len() as u32;
-            let tint = PALETTE[si % PALETTE.len()];
+            let palette = &self.chrome.surface_palette;
+            let tint = palette[si % palette.len()];
             let state = states.get(si).copied().flatten();
             let flags = state.map_or([0u8; 4], |st| [st.alpha_test, st.premultiplied() as u8, st.blended() as u8, (st.blended() && st.dst == 2) as u8]);
             let params = env.get(si).copied().flatten().unwrap_or([0.0; 4]);
@@ -1149,6 +1210,26 @@ impl Viewer {
                 self.queue.write_buffer(&scene.vertices[i], 0, bytemuck::cast_slice(chunk));
             }
         }
+    }
+
+    /// Replaces one surface's vertices (positions and normals) after an edit, writing only that surface's range.
+    /// `set_model` must have uploaded the scene with the same surface count and topology.
+    pub fn update_surface(&mut self, index: usize, surface: &Surface) {
+        let Some(scene) = &mut self.scene else { return };
+        let Scene { cpu, vertices, draws, .. } = scene;
+        let Some(d) = draws.get(index) else { return };
+        let (vbuf, base) = (d.vbuf, d.base as usize);
+        let Some(chunk) = cpu.get_mut(vbuf) else { return };
+        if base + surface.vertices.len() > chunk.len() {
+            return;
+        }
+        for (g, v) in chunk[base..base + surface.vertices.len()].iter_mut().zip(&surface.vertices) {
+            g.pos = v.pos;
+            g.normal = v.normal;
+        }
+        let bytes = bytemuck::cast_slice(&chunk[base..base + surface.vertices.len()]);
+        let offset = (base * std::mem::size_of::<GpuVertex>()) as u64;
+        self.queue.write_buffer(&vertices[vbuf], offset, bytes);
     }
     pub fn set_fx_models(&mut self, models: &[FxModel]) {
         use wgpu::util::DeviceExt;
@@ -1446,13 +1527,13 @@ impl Viewer {
         }
         let light_bufs = if self.light_view.show && !self.lights.is_empty() {
             use wgpu::util::DeviceExt;
-            let (tris, lines) = light_geometry(&self.lights, &self.light_view, camera, size);
+            let (tris, lines) = light_geometry(&self.lights, &self.light_view, camera, size, &self.chrome);
             let buf = |data: &[LightVertex]| (!data.is_empty()).then(|| self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("light_vertices"), contents: bytemuck::cast_slice(data), usage: wgpu::BufferUsages::VERTEX }));
             Some((buf(&tris), tris.len() as u32, buf(&lines), lines.len() as u32))
         } else {
             None
         };
-        let target = self.target.as_ref().unwrap();
+        let Some(target) = self.target.as_ref() else { return None };
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("model_encoder") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1460,7 +1541,7 @@ impl Viewer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.view,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.09, g: 0.09, b: 0.10, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: self.chrome.viewport_bg[0] as f64 / 255.0, g: self.chrome.viewport_bg[1] as f64 / 255.0, b: self.chrome.viewport_bg[2] as f64 / 255.0, a: 1.0 }), store: wgpu::StoreOp::Store },
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {

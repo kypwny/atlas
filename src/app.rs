@@ -12,13 +12,14 @@ use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew, wgpu};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use crate::query::Query;
-use crate::settings::{GridBackground, Settings};
+use crate::settings::{GridBackground, Settings, TabId};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 mod animtab;
+pub(crate) mod assetlist;
 mod datatab;
-mod extras;
+pub(crate) mod extras;
 mod effecttab;
 mod mapview;
 mod materialtab;
@@ -66,7 +67,15 @@ fn launch(root: Option<PathBuf>, vulkan_only: bool) -> Result<()> {
     if vulkan_only && std::env::var_os("WGPU_BACKEND").is_none() {
         setup.instance_descriptor.backends = wgpu::Backends::VULKAN;
     }
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1360.0, 840.0]).with_title("Atlas - Call of Duty Asset Workbench");
+    let mut size = [1360.0, 840.0];
+    if let Ok(spec) = crate::config::env_var("SIZE") {
+        if let Some((w, h)) = spec.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                size = [w, h];
+            }
+        }
+    }
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size(size).with_title("Atlas - Call of Duty Asset Workbench");
     // the logo (assets/logo) as the window and taskbar icon
     if let Ok(img) = image::load_from_memory(include_bytes!("../assets/logo/icon-256.png")) {
         let rgba = img.to_rgba8();
@@ -116,13 +125,13 @@ struct JobQueue {
 
 impl JobQueue {
     fn replace(&self, jobs: Vec<Job>) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         s.stack = jobs.into_iter().filter(|j| !s.inflight.contains(&j.entry)).collect();
         self.cv.notify_all();
     }
 
     fn pop(&self) -> Option<Job> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if s.stop {
                 return None;
@@ -136,12 +145,18 @@ impl JobQueue {
     }
 
     fn finish(&self, entry: usize) {
-        self.state.lock().unwrap().inflight.remove(&entry);
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).inflight.remove(&entry);
     }
 
     fn stop(&self) {
-        self.state.lock().unwrap().stop = true;
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).stop = true;
         self.cv.notify_all();
+    }
+
+    /// No queued work and nothing being made right now.
+    fn idle(&self) -> bool {
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.stack.is_empty() && s.inflight.is_empty()
     }
 }
 
@@ -308,6 +323,11 @@ impl Preview {
     }
 }
 
+/// The face index clamped into a level's faces; an empty list keeps zero (the texture is then left alone).
+fn clamp_face(face: usize, faces: usize) -> usize {
+    face.min(faces.saturating_sub(1))
+}
+
 fn mode_id(m: Mode) -> u8 {
     m as u8
 }
@@ -330,21 +350,39 @@ struct Capture {
     models_started: bool,
 }
 
+/// The icon of a tab in the tab bar.
+fn tab_icon(tab: TabId) -> crate::theme::Icon {
+    match tab {
+        TabId::Images => crate::theme::Icon::TabImages,
+        TabId::Models => crate::theme::Icon::TabModels,
+        TabId::Animations => crate::theme::Icon::TabAnims,
+        TabId::Weapons => crate::theme::Icon::TabWeapons,
+        TabId::Maps => crate::theme::Icon::TabMaps,
+        TabId::Materials => crate::theme::Icon::TabMaterials,
+        TabId::Sounds => crate::theme::Icon::TabSounds,
+        TabId::Effects => crate::theme::Icon::TabEffects,
+        TabId::Data => crate::theme::Icon::TabData,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Images,
-    Models,
-    Animations,
-    Weapons,
-    Maps,
-    Materials,
-    Sounds,
-    Effects,
-    Data,
+enum ToastKind {
+    Ok,
+    Warn,
+    Error,
+}
+
+/// A short message shown above the status bar; Ok and Warn expire, errors stay until dismissed.
+struct Toast {
+    msg: String,
+    kind: ToastKind,
+    born: std::time::Instant,
 }
 
 struct App {
-    tab: Tab,
+    tab: TabId,
+    /// The tab being dragged in the tab bar, if any.
+    drag_tab: Option<TabId>,
     models: ModelTab,
     wgpu_state: Option<eframe::egui_wgpu::RenderState>,
     capture: Option<Capture>,
@@ -353,7 +391,7 @@ struct App {
     catalog: Option<Arc<Catalog>>,
     status: String,
     filters: Filters,
-    applied: Option<Filters>,
+    applied: Option<(Filters, crate::settings::SortKey, crate::settings::SortDir)>,
     visible: Vec<usize>,
     formats_seen: Vec<Format>,
     selected: Option<usize>,
@@ -367,6 +405,21 @@ struct App {
     /// IWI versions found in the catalogue: (version, files).
     versions: Vec<(u8, usize)>,
     settings: Settings,
+    /// The active theme (built-in or user file) with the INI overrides merged.
+    theme: crate::theme::Theme,
+    /// The theme's colours for the 3D renderers, rebuilt with the theme.
+    render_chrome: crate::viewer::RenderChrome,
+    /// What loading the active theme reported; sent to the Log window and shown as a toast.
+    theme_warnings: Vec<String>,
+    toasts: Vec<Toast>,
+    /// The name typed in "Save current look as theme…".
+    save_theme_name: String,
+    /// A classname being added to the per-class marker overrides.
+    marker_class_name: String,
+    /// A panel was resized this frame: save when the pointer is released.
+    layout_edited: bool,
+    /// Thumbnail jobs the grid still needs (for the capture's "everything is drawn" test).
+    thumb_pending: usize,
     settings_open: bool,
     help_open: bool,
     /// Images selected with Ctrl/Shift-click (the plain selection is `selected`).
@@ -423,12 +476,8 @@ impl App {
             models_started: false,
         });
         let mut app = Self {
-            tab: match crate::config::env_var("TAB").ok().as_deref() {
-                Some("models") => Tab::Models,
-                Some("animations" | "anims") => Tab::Animations,
-                Some("weapons") => Tab::Weapons,
-                _ => Tab::Images,
-            },
+            tab: TabId::Images,
+            drag_tab: None,
             models: ModelTab::new(),
             wgpu_state: cc.wgpu_render_state.clone(),
             capture,
@@ -450,6 +499,14 @@ impl App {
             iwd: IwdTool::default(),
             versions: Vec::new(),
             settings: Settings::default(),
+            theme: Default::default(),
+            render_chrome: Default::default(),
+            theme_warnings: Vec::new(),
+            toasts: Vec::new(),
+            save_theme_name: String::new(),
+            marker_class_name: String::new(),
+            layout_edited: false,
+            thumb_pending: 0,
             settings_open: false,
             help_open: false,
             multi: BTreeSet::new(),
@@ -484,31 +541,56 @@ impl App {
             }
             app.games.load_cache();
         }
+        // the last tab, then the TAB hook (for screenshots), then ATLAS_UI below
+        app.tab = app.settings.last_tab;
+        // a capture uses the defaults, but ATLAS_THEME can still name a built-in or a file in the themes folder
+        if app.capture.is_some() {
+            if let Ok(name) = crate::config::env_var("THEME") {
+                app.settings.theme = name;
+            }
+            if let Ok(scale) = crate::config::env_var("SCALE") {
+                if let Ok(scale) = scale.parse::<f32>() {
+                    app.settings.ui_scale = scale.clamp(crate::settings::SCALE_RANGE.0, crate::settings::SCALE_RANGE.1);
+                }
+            }
+        }
+        if let Ok(t) = crate::config::env_var("TAB") {
+            if let Some(tab) = TabId::from_code(&t) {
+                app.tab = tab;
+            }
+        }
         if let Ok(ui) = crate::config::env_var("UI") {
             for part in ui.split(',') {
                 match part {
-                    "light" => app.settings.dark = false,
+                    "light" => app.settings.theme = "light".into(),
                     "settings" => app.settings_open = true,
                     "help" => app.help_open = true,
                     "big" => app.settings.thumb = 192,
                     "checker" => app.settings.grid_bg = GridBackground::Checker,
-                    "green" => app.settings.accent = crate::settings::ACCENTS[1].0,
+                    "green" => {
+                        app.settings.accent = crate::settings::ACCENTS[1].0;
+                        app.settings.accent_override = true;
+                    }
                     "demo" => app.ui_demo = true,
                     "games" => app.games_open = true,
                     "log" => app.log_open = true,
-                    "maps" => app.tab = Tab::Maps,
-                    "animations" | "anims" => app.tab = Tab::Animations,
-                    "weapons" => app.tab = Tab::Weapons,
-                    "data" => app.tab = Tab::Data,
-                    "sounds" => app.tab = Tab::Sounds,
-                    "effects" => app.tab = Tab::Effects,
-                    "materials" => app.tab = Tab::Materials,
-                    _ => {}
+                    _ => {
+                        if let Some(tab) = TabId::from_code(part) {
+                            app.tab = tab;
+                        }
+                    }
                 }
             }
         }
         THUMB_PX.store(app.settings.thumb, Ordering::Relaxed);
-        app.restyle();
+        // the icon font is a fallback of both families, so a glyph renders inline in any label
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("atlas-icons".to_owned(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/atlas-icons.ttf"))));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("atlas-icons".to_owned());
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        app.refresh_theme();
         // Development aid: open the Pack IWD window with a folder already added (for screenshots).
         if let Some(dir) = crate::config::env_var_os("PACK").map(PathBuf::from) {
             if let Ok(e) = iwd::add_dir(&dir, &iwd::AddOptions::default()) {
@@ -546,6 +628,7 @@ impl App {
         self.queue.replace(Vec::new());
         if providers.is_empty() {
             self.status = format!("No image folders or IWD archives found under {}", root.display());
+            self.toast(ToastKind::Warn, self.status.clone());
             self.root = Some(root);
             self.scan = None;
             return;
@@ -584,7 +667,10 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
-            Err(_) => self.scan = None,
+            Err(_) => {
+                self.scan = None;
+                self.toast(ToastKind::Error, "the scan stopped before it finished");
+            }
         }
     }
 
@@ -605,7 +691,8 @@ impl App {
 
     fn refilter(&mut self) {
         let Some(cat) = self.catalog.clone() else { return };
-        if self.applied.as_ref() == Some(&self.filters) {
+        let prefs = self.settings.list_prefs(TabId::Images).clone();
+        if self.applied.as_ref().is_some_and(|(f, s, d)| f == &self.filters && *s == prefs.sort && *d == prefs.dir) {
             return;
         }
         let f = &self.filters;
@@ -661,7 +748,17 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect();
-        self.applied = Some(f.clone());
+        let sort = prefs.sort;
+        crate::app::assetlist::sort_indices(
+            &mut self.visible,
+            |i| match sort {
+                crate::settings::SortKey::Size => crate::app::assetlist::SortVal::Bytes(cat.entries[i].variants.iter().map(|v| v.size).max().unwrap_or(0)),
+                crate::settings::SortKey::Format => crate::app::assetlist::SortVal::Format(cat.entries[i].header().and_then(|h| h.format()).map_or(255, |f| f.code())),
+                _ => crate::app::assetlist::SortVal::Name(cat.entries[i].name.to_lowercase()),
+            },
+            &prefs,
+        );
+        self.applied = Some((f.clone(), prefs.sort, prefs.dir));
     }
 
     // ---- selection / preview ------------------------------------------------
@@ -725,7 +822,7 @@ impl App {
             }
             match m.level {
                 Ok(l) => {
-                    self.preview.face = self.preview.face.min(l.faces.len() - 1);
+                    self.preview.face = clamp_face(self.preview.face, l.faces.len());
                     self.preview.level = Some(l);
                     self.preview.error = None;
                 }
@@ -749,7 +846,11 @@ impl App {
             p.texture = None;
             return;
         };
-        let px = apply_mode(&l.faces[p.face], p.mode);
+        let Some(face) = l.faces.get(p.face) else {
+            p.texture = None;
+            return;
+        };
+        let px = apply_mode(face, p.mode);
         let img = ColorImage::from_rgba_unmultiplied([l.width as usize, l.height as usize], &px);
         let opts = TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Linear, ..Default::default() };
         match &mut p.texture {
@@ -762,50 +863,95 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Images, "Images");
-            ui.selectable_value(&mut self.tab, Tab::Models, "Models");
-            ui.selectable_value(&mut self.tab, Tab::Animations, "Animations");
-            ui.selectable_value(&mut self.tab, Tab::Weapons, "Weapons");
-            ui.selectable_value(&mut self.tab, Tab::Maps, "Maps");
-            ui.selectable_value(&mut self.tab, Tab::Materials, "Materials");
-            ui.selectable_value(&mut self.tab, Tab::Sounds, "Sounds");
-            ui.selectable_value(&mut self.tab, Tab::Effects, "Effects");
-            ui.selectable_value(&mut self.tab, Tab::Data, "Data");
+            // the tab bar follows the user's order; a tab can be dragged onto another's place
+            let order = self.settings.tab_order.clone();
+            for &tab in &order {
+                let text = extras::icon_label_text(tab_icon(tab), tab.label(), &self.theme.icons);
+                let resp = ui.add(egui::Button::new(text).selected(self.tab == tab).sense(Sense::click_and_drag()));
+                if resp.clicked() && self.tab != tab {
+                    self.tab = tab;
+                    self.settings.last_tab = tab;
+                    self.save_settings();
+                }
+                if resp.drag_started() {
+                    self.drag_tab = Some(tab);
+                }
+                if let (Some(dragging), Some(pointer)) = (self.drag_tab, ui.input(|i| i.pointer.interact_pos())) {
+                    if dragging != tab && resp.rect.contains(pointer) {
+                        if let Some(from) = self.settings.tab_order.iter().position(|t| *t == dragging) {
+                            self.settings.tab_order.remove(from);
+                            let to = self.settings.tab_order.iter().position(|t| *t == tab).unwrap_or(self.settings.tab_order.len().saturating_sub(1));
+                            self.settings.tab_order.insert(to, dragging);
+                        }
+                    }
+                    if resp.rect.contains(pointer) {
+                        ui.painter().line_segment([resp.rect.left_bottom(), resp.rect.right_bottom()], egui::Stroke::new(2.0, extras::col3(self.theme.colors.accent)));
+                    }
+                }
+            }
+            if self.drag_tab.is_some() && ui.input(|i| i.pointer.any_released()) {
+                self.drag_tab = None;
+                self.save_settings();
+            }
             ui.separator();
-            if ui.button("Open game folder…").clicked() {
+            if self.tab == TabId::Images && ui.selectable_label(self.settings.layout.details_open, "Details").on_hover_text("Show the details panel").clicked() {
+                self.settings.layout.details_open = !self.settings.layout.details_open;
+                self.save_settings();
+            }
+            if self.tab == TabId::Maps && self.mapview.active && ui.selectable_label(self.settings.layout.map_zones_open, "Zones").on_hover_text("Show the zone list").clicked() {
+                self.settings.layout.map_zones_open = !self.settings.layout.map_zones_open;
+                self.save_settings();
+            }
+            if extras::icon_button(ui, crate::theme::Icon::FolderOpen, "Open game folder…", &self.theme.icons).clicked() {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Game folder").pick_folder() {
                     self.open_root(dir);
                 }
             }
-            if ui.add_enabled(self.root.is_some(), egui::Button::new("Rescan")).clicked() {
+            if ui.add_enabled(self.root.is_some(), egui::Button::new(extras::icon_label_text(crate::theme::Icon::Refresh, "Rescan", &self.theme.icons))).clicked() {
                 if let Some(r) = self.root.clone() {
                     self.open_root(r);
                 }
             }
-            if ui.button("DDS to IWI…").clicked() {
+            if extras::icon_button(ui, crate::theme::Icon::Convert, "DDS to IWI…", &self.theme.icons).clicked() {
                 self.convert.open = true;
             }
-            if ui.button("Pack IWD…").clicked() {
+            if extras::icon_button(ui, crate::theme::Icon::Pack, "Pack IWD…", &self.theme.icons).clicked() {
                 self.iwd.open = true;
             }
             self.recent_ui(ui);
-            if ui.button("Settings").on_hover_text("Ctrl+,").clicked() {
+            if extras::icon_button(ui, crate::theme::Icon::Settings, "Settings", &self.theme.icons).on_hover_text("Ctrl+,").clicked() {
                 self.settings_open = true;
             }
-            if ui.button("?").on_hover_text("Keyboard shortcuts (F1)").clicked() {
+            if extras::icon_button(ui, crate::theme::Icon::Help, "", &self.theme.icons).on_hover_text("Keyboard shortcuts (F1)").clicked() {
                 self.help_open = true;
             }
         });
-        if self.tab != Tab::Images {
+        if self.tab != TabId::Images {
             return;
         }
         let Some(cat) = self.catalog.clone() else { return };
-        ui.horizontal_wrapped(|ui| {
-            let search = ui.add(egui::TextEdit::singleline(&mut self.filters.text).id_salt("search_box").hint_text("search names…  (Ctrl+F)").desired_width(220.0));
-            if self.focus_search {
-                search.request_focus();
-                self.focus_search = false;
+        {
+            let mut prefs = self.settings.list_prefs(TabId::Images).clone();
+            prefs.query = std::mem::take(&mut self.filters.text);
+            let before = prefs.query.clone();
+            crate::app::assetlist::controls(
+                ui,
+                TabId::Images,
+                &mut prefs,
+                &[crate::settings::SortKey::Name, crate::settings::SortKey::Size, crate::settings::SortKey::Format],
+                &mut self.focus_search,
+                &self.theme.icons,
+            );
+            self.filters.text = prefs.query.clone();
+            if prefs.query != before {
+                self.applied = None;
             }
+            if prefs != *self.settings.list_prefs(TabId::Images) {
+                self.settings.lists.insert(TabId::Images, prefs);
+                self.save_settings();
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("fmt")
                 .selected_text(self.filters.format.map_or("Any format", |f| f.name()))
                 .show_ui(ui, |ui| {
@@ -860,10 +1006,10 @@ impl App {
             ui.set_height(bar_h);
             // right side first: buttons, the engine, the folder
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Log").on_hover_text("What the long jobs report").clicked() {
+                if ui.small_button(extras::icon_label_text(crate::theme::Icon::Log, "Log", &self.theme.icons)).on_hover_text("What the long jobs report").clicked() {
                     self.log_open = true;
                 }
-                if ui.small_button("Games").on_hover_text("The folders you have opened and whether each is ready").clicked() {
+                if ui.small_button(extras::icon_label_text(crate::theme::Icon::Games, "Games", &self.theme.icons)).on_hover_text("The folders you have opened and whether each is ready").clicked() {
                     self.games_open = true;
                 }
                 if let Some(r) = &self.root {
@@ -898,20 +1044,20 @@ This version's layout is not yet checked against real files here." }
                         }
                     }
                     let message: Option<String> = match self.tab {
-                        Tab::Images => self.batch_message.clone().or_else(|| Some(self.status.clone())),
-                        Tab::Animations => self.anims.message.clone(),
-                        Tab::Weapons => self.weapons.message.clone(),
-                        Tab::Maps => self.maps.message.clone(),
-                        Tab::Materials => self.materials.message.clone(),
-                        Tab::Sounds => self.sounds.message.clone(),
-                        Tab::Effects => self.effects.message.clone(),
-                        Tab::Data => self.data.message.clone(),
-                        Tab::Models => None,
+                        TabId::Images => self.batch_message.clone().or_else(|| Some(self.status.clone())),
+                        TabId::Animations => self.anims.message.clone(),
+                        TabId::Weapons => self.weapons.message.clone(),
+                        TabId::Maps => self.maps.message.clone(),
+                        TabId::Materials => self.materials.message.clone(),
+                        TabId::Sounds => self.sounds.message.clone(),
+                        TabId::Effects => self.effects.message.clone(),
+                        TabId::Data => self.data.message.clone(),
+                        TabId::Models => None,
                     };
                     if let Some(m) = message.filter(|m| !m.is_empty()) {
                         ui.label(m);
                     }
-                    if self.tab == Tab::Images {
+                    if self.tab == TabId::Images {
                         if let Some(cat) = &self.catalog {
                             ui.weak(format!("· {} of {} shown", self.visible.len(), cat.entries.len()));
                         }
@@ -968,22 +1114,23 @@ This version's layout is not yet checked against real files here." }
                             painter.rect_filled(rect.shrink(2.0), 4.0, ui.visuals().widgets.hovered.bg_fill);
                         }
                         let img_rect = Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::splat(thumb));
+                        let colors = &self.theme.colors;
                         match self.settings.grid_bg {
                             GridBackground::Dark => {
-                                painter.rect_filled(img_rect, 2.0, Color32::from_gray(28));
+                                painter.rect_filled(img_rect, 2.0, extras::col(colors.grid_well_dark));
                             }
                             GridBackground::Light => {
-                                painter.rect_filled(img_rect, 2.0, Color32::from_gray(205));
+                                painter.rect_filled(img_rect, 2.0, extras::col(colors.grid_well_light));
                             }
                             GridBackground::Checker => {
-                                painter.rect_filled(img_rect, 2.0, Color32::from_gray(70));
+                                painter.rect_filled(img_rect, 2.0, extras::col(colors.checker_a));
                                 let step = 10.0;
                                 let n = (thumb / step).ceil() as i32;
                                 for y in 0..n {
                                     for x in 0..n {
                                         if (x + y) % 2 == 0 {
                                             let cell = Rect::from_min_size(img_rect.min + Vec2::new(x as f32 * step, y as f32 * step), Vec2::splat(step)).intersect(img_rect);
-                                            painter.rect_filled(cell, 0.0, Color32::from_gray(95));
+                                            painter.rect_filled(cell, 0.0, extras::col(colors.checker_b));
                                         }
                                     }
                                 }
@@ -997,25 +1144,20 @@ This version's layout is not yet checked against real files here." }
                                 painter.image(t.id(), fit, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                             }
                             Some(Thumb::Failed) => {
-                                painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(28.0), Color32::from_gray(120));
+                                painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(28.0), extras::col(colors.placeholder));
                             }
                             None => {
-                                if let Some(v) = entry.variants.iter().find(|v| v.header.is_some()) {
-                                    want.push(Job {
-                                        entry: ei,
-                                        provider: Arc::clone(&cat.providers[v.provider]),
-                                        key: v.key.clone(),
-                                        header: v.header.clone().unwrap(),
-                                    });
+                                if let Some((v, header)) = entry.variants.iter().find_map(|v| v.header.clone().map(|h| (v, h))) {
+                                    want.push(Job { entry: ei, provider: Arc::clone(&cat.providers[v.provider]), key: v.key.clone(), header });
                                 } else {
-                                    painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(28.0), Color32::from_gray(120));
+                                    painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(28.0), extras::col(colors.placeholder));
                                 }
                             }
                         }
                         if let Some(&ok) = self.image_marks.get(&entry.name) {
                             let at = Pos2::new(img_rect.min.x + 9.0, img_rect.max.y - 9.0);
-                            painter.circle_filled(at, 5.0, Color32::from_black_alpha(150));
-                            painter.circle_filled(at, 3.5, if ok { Color32::from_rgb(90, 200, 120) } else { Color32::from_rgb(230, 90, 90) });
+                            painter.circle_filled(at, 5.0, extras::col(colors.badge_disc));
+                            painter.circle_filled(at, 3.5, extras::col(if ok { colors.badge_ok } else { colors.badge_fail }));
                             if resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.distance(at) < 8.0) {
                                 egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), resp.id.with("mark"), egui::PopupAnchor::Pointer).show(|ui| {
                                     ui.label(if ok { "Exported" } else { "Export failed" });
@@ -1029,9 +1171,10 @@ This version's layout is not yet checked against real files here." }
                         let fav = self.settings.is_favourite(&entry.name);
                         let star = Rect::from_min_size(Pos2::new(img_rect.max.x - 22.0, img_rect.min.y + 2.0), Vec2::splat(20.0));
                         if fav || resp.hovered() {
-                            let colour = if fav { Color32::from_rgb(255, 205, 60) } else { Color32::from_gray(150) };
-                            painter.circle_filled(star.center(), 10.0, Color32::from_black_alpha(120));
-                            extras::draw_star(&painter, star.center(), 7.5, colour, fav);
+                            let colour = if fav { extras::col(colors.favourite) } else { extras::col(colors.muted) };
+                            painter.circle_filled(star.center(), 10.0, extras::col(colors.badge_disc));
+                            let icon = if fav { crate::theme::Icon::Star } else { crate::theme::Icon::StarOutline };
+                            painter.text(star.center(), egui::Align2::CENTER_CENTER, icon.ch(&self.theme.icons), egui::FontId::proportional(13.0), colour);
                         }
                         let star_resp = ui.interact(star, resp.id.with("star"), Sense::click());
                         if star_resp.clicked() {
@@ -1046,6 +1189,7 @@ This version's layout is not yet checked against real files here." }
         self.grid_view = (out.state.clamped_offset().y, out.inner_rect.height());
         // Last pushed = first popped: queue the top-left items last so they load first.
         want.reverse();
+        self.thumb_pending = want.len();
         self.queue.replace(want);
         if let Some((ei, m)) = clicked {
             self.click_entry(ei, m);
@@ -1070,7 +1214,8 @@ This version's layout is not yet checked against real files here." }
                 ui.ctx().copy_text(entry.name.clone());
             }
             let fav = self.settings.is_favourite(&entry.name);
-            if ui.button(if fav { "Unfavourite" } else { "Favourite" }).on_hover_text("F").clicked() {
+            let star = extras::icon_label_text(if fav { crate::theme::Icon::Star } else { crate::theme::Icon::StarOutline }, if fav { "Unfavourite" } else { "Favourite" }, &self.theme.icons);
+            if ui.button(star).on_hover_text("F").clicked() {
                 self.settings.toggle_favourite(&entry.name);
                 self.after_favourites_changed();
             }
@@ -1181,6 +1326,7 @@ This version's layout is not yet checked against real files here." }
                         });
                         if let Err(e) = result {
                             self.status = format!("DDS export failed: {e:#}");
+                            self.toast(ToastKind::Error, self.status.clone());
                         }
                     }
                 }
@@ -1190,6 +1336,7 @@ This version's layout is not yet checked against real files here." }
                     {
                         if let Err(e) = std::fs::write(&path, d.as_slice()) {
                             self.status = format!("Saving failed: {e}");
+                            self.toast(ToastKind::Error, self.status.clone());
                         }
                     }
                 }
@@ -1227,6 +1374,7 @@ This version's layout is not yet checked against real files here." }
         })();
         if let Err(e) = result {
             self.status = format!("Export failed: {e}");
+            self.toast(ToastKind::Error, self.status.clone());
         }
     }
 
@@ -1234,13 +1382,13 @@ This version's layout is not yet checked against real files here." }
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_gray(20));
+        painter.rect_filled(rect, 0.0, extras::col(self.theme.colors.canvas_bg));
         if self.preview.loading && self.preview.level.is_none() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "loading…", egui::FontId::proportional(16.0), Color32::GRAY);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "loading…", egui::FontId::proportional(16.0), extras::col(self.theme.colors.weak_text));
             return;
         }
         if let Some(e) = &self.preview.error {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(14.0), Color32::LIGHT_RED);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(14.0), extras::col(self.theme.colors.error));
             return;
         }
         let (Some(tex), Some(level)) = (&self.preview.texture, &self.preview.level) else { return };
@@ -1270,7 +1418,7 @@ This version's layout is not yet checked against real files here." }
         let vis = img.intersect(rect);
         if vis.is_positive() {
             let tile = 12.0;
-            let (a, b) = (Color32::from_gray(52), Color32::from_gray(76));
+            let (a, b) = (extras::col(self.theme.colors.checker_a), extras::col(self.theme.colors.checker_b));
             painter.rect_filled(vis, 0.0, a);
             let x0 = ((vis.min.x - img.min.x) / tile).floor() as i32;
             let y0 = ((vis.min.y - img.min.y) / tile).floor() as i32;
@@ -1293,7 +1441,7 @@ This version's layout is not yet checked against real files here." }
             egui::Align2::LEFT_BOTTOM,
             format!("{}×{}  {:.0}%", level.width, level.height, zoom * 100.0),
             egui::FontId::monospace(12.0),
-            Color32::from_gray(180),
+            extras::col(self.theme.colors.canvas_text),
         );
     }
 }
@@ -1306,7 +1454,7 @@ impl App {
             eprintln!("capture timed out");
             std::process::exit(2);
         }
-        let models_tab = self.tab == Tab::Models;
+        let models_tab = self.tab == TabId::Models;
         if models_tab && !c.models_started {
             c.models_started = true;
             if let Ok(o) = crate::config::env_var("VIEW") {
@@ -1329,25 +1477,27 @@ impl App {
                 return;
             }
         }
-        let c = self.capture.as_mut().unwrap();
+        let Some(c) = self.capture.as_mut() else { return };
         let busy = if models_tab {
             self.models.is_busy() || self.scan.is_some() || !self.models.has_model()
-        } else if self.tab == Tab::Animations {
+        } else if self.tab == TabId::Animations {
             self.anims.is_busy()
-        } else if self.tab == Tab::Weapons {
+        } else if self.tab == TabId::Weapons {
             self.weapons.is_busy()
-        } else if self.tab == Tab::Maps {
+        } else if self.tab == TabId::Maps {
             self.scan.is_some() || self.mapview.is_busy()
-        } else if self.tab == Tab::Data {
+        } else if self.tab == TabId::Data {
             self.data.rx.is_some()
-        } else if self.tab == Tab::Sounds {
+        } else if self.tab == TabId::Sounds {
             self.sounds.is_busy()
-        } else if self.tab == Tab::Effects {
+        } else if self.tab == TabId::Effects {
             self.effects.is_busy() || self.scan.is_some()
-        } else if self.tab == Tab::Materials {
+        } else if self.tab == TabId::Materials {
             self.materials.is_busy()
         } else {
-            self.preview.loading || self.queue.state.lock().unwrap().inflight.len() > 0 || self.thumbs.len() < self.visible.len().min(12)
+            self.preview.loading
+                || self.queue.state.lock().unwrap_or_else(|p| p.into_inner()).inflight.len() > 0
+                || (self.thumb_pending > 0 && !self.visible.is_empty())
         };
         if busy {
             c.ready_since = None;
@@ -1376,11 +1526,13 @@ struct ConvertTool {
     flags: String,
     genmips: bool,
     message: Option<(bool, String)>,
+    /// The message has been shown as a toast.
+    reported: bool,
 }
 
 impl Default for ConvertTool {
     fn default() -> Self {
-        Self { open: false, dds: None, info: String::new(), usage: 0, flags: String::new(), genmips: false, message: None }
+        Self { open: false, dds: None, info: String::new(), usage: 0, flags: String::new(), genmips: false, message: None, reported: false }
     }
 }
 
@@ -1393,9 +1545,9 @@ const USAGES: [(&str, &str); 5] = [
 ];
 
 impl ConvertTool {
-    fn show(&mut self, ctx: &egui::Context) {
+    fn show(&mut self, ctx: &egui::Context, colors: &crate::theme::ThemeColors) -> Option<(bool, String)> {
         let mut open = self.open;
-        egui::Window::new("DDS to IWI").open(&mut open).default_width(420.0).show(ctx, |ui| {
+        extras::floater(ctx, "DDS to IWI", &mut open).default_width(420.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Choose DDS…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("DDS", &["dds"]).pick_file() {
@@ -1431,12 +1583,16 @@ impl ConvertTool {
                     Ok(m) => m.map(|m| (true, m)),
                     Err(e) => Some((false, format!("{e:#}"))),
                 };
+                self.reported = false;
             }
             if let Some((ok, m)) = &self.message {
-                ui.colored_label(if *ok { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED }, m);
+                ui.colored_label(if *ok { extras::col(colors.success) } else { extras::col(colors.error) }, m);
             }
         });
         self.open = open;
+        let fresh = if self.message.is_some() && !self.reported { self.message.clone() } else { None };
+        self.reported = self.message.is_some();
+        fresh
     }
 
     fn convert(&self) -> Result<Option<String>> {
@@ -1483,7 +1639,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.tab == Tab::Effects && self.effects.animating() {
+        if self.tab == TabId::Effects && self.effects.animating() {
             ctx.request_repaint();
         }
     }
@@ -1498,6 +1654,9 @@ impl eframe::App for App {
         self.poll_scan();
         self.poll_thumbs();
         self.poll_preview();
+        if self.status == "Regenerating thumbnails…" && self.queue.idle() {
+            self.status = "Thumbnails ready".to_string();
+        }
         self.refilter();
         if self.ui_demo && self.visible.len() > 6 {
             self.ui_demo = false;
@@ -1515,52 +1674,100 @@ impl eframe::App for App {
         self.drive_capture(ui.ctx());
         self.poll_batch();
         self.handle_shortcuts(ui.ctx());
-        self.convert.show(ui.ctx());
+        if let Some((ok, m)) = self.convert.show(ui.ctx(), &self.theme.colors) {
+            self.toast(if ok { ToastKind::Ok } else { ToastKind::Error }, m);
+        }
         self.iwd.show(ui.ctx());
         self.settings_window(ui.ctx());
         self.help_window(ui.ctx());
         self.games_window(ui.ctx());
         self.log_window(ui.ctx());
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        let layout = self.settings.layout.clone();
+        if layout.tab_strip == crate::settings::TabStrip::Top {
+            egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        if self.tab != Tab::Maps || !self.mapview.active {
+        if layout.tab_strip == crate::settings::TabStrip::Bottom {
+            egui::Panel::bottom("tabs").show(ui, |ui| self.top_bar(ui));
+        }
+        if self.tab != TabId::Maps || !self.mapview.active {
             self.mapview.release_cursor_lock(ui.ctx());
         }
+        let dragging = ui.input(|i| i.pointer.any_released());
         match self.tab {
-            Tab::Images => {
-                egui::Panel::right("details").resizable(true).default_size(460.0).show(ui, |ui| fixed_panel_ui(ui, |ui| self.details(ui)));
+            TabId::Images => {
+                if layout.details_open {
+                    let panel = if layout.details_side == crate::settings::Side::Left { egui::Panel::left("details") } else { egui::Panel::right("details") };
+                    let shown = panel.resizable(true).default_size(layout.details_width).show(ui, |ui| fixed_panel_ui(ui, |ui| self.details(ui)));
+                    let width = shown.response.rect.width();
+                    if (width - self.settings.layout.details_width).abs() > 0.5 {
+                        self.settings.layout.details_width = width.clamp(crate::settings::DETAILS_WIDTH_RANGE.0, crate::settings::DETAILS_WIDTH_RANGE.1);
+                        self.layout_edited = true;
+                    }
+                }
                 egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
             }
-            Tab::Models => {
+            TabId::Models => {
                 self.models.camera_style = self.settings.camera_style;
+                self.models.list = self.settings.list_prefs(TabId::Models).clone();
+                self.models.focus_search = std::mem::take(&mut self.focus_search);
                 let state = self.wgpu_state.clone();
                 self.models.ui(ui, state.as_ref());
+                if self.models.list != *self.settings.list_prefs(TabId::Models) {
+                    let list = self.models.list.clone();
+                    self.settings.lists.insert(TabId::Models, list);
+                    self.save_settings();
+                }
             }
-            Tab::Animations => {
+            TabId::Animations => {
                 egui::CentralPanel::default().show(ui, |ui| self.anims_ui(ui));
             }
-            Tab::Weapons => {
+            TabId::Weapons => {
                 egui::CentralPanel::default().show(ui, |ui| self.weapons_ui(ui));
             }
-            Tab::Maps => {
+            TabId::Maps => {
                 if self.mapview.active {
-                    egui::Panel::left("map_zones").resizable(true).default_size(380.0).show(ui, |ui| fixed_panel_ui(ui, |ui| self.maps_ui(ui)));
+                    if layout.map_zones_open {
+                        let shown = egui::Panel::left("map_zones").resizable(true).default_size(layout.map_zones_width).show(ui, |ui| fixed_panel_ui(ui, |ui| self.maps_ui(ui)));
+                        let width = shown.response.rect.width();
+                        if (width - self.settings.layout.map_zones_width).abs() > 0.5 {
+                            self.settings.layout.map_zones_width = width.clamp(crate::settings::ZONES_WIDTH_RANGE.0, crate::settings::ZONES_WIDTH_RANGE.1);
+                            self.layout_edited = true;
+                        }
+                    }
                     egui::CentralPanel::default().show(ui, |ui| self.mapview_ui(ui));
                 } else {
                     egui::CentralPanel::default().show(ui, |ui| self.maps_ui(ui));
                 }
             }
-            Tab::Materials => {
+            TabId::Materials => {
                 egui::CentralPanel::default().show(ui, |ui| self.materials_ui(ui));
             }
-            Tab::Sounds => {
+            TabId::Sounds => {
                 egui::CentralPanel::default().show(ui, |ui| self.sounds_ui(ui));
             }
-            Tab::Effects => self.effects_ui(ui),
-            Tab::Data => {
+            TabId::Effects => self.effects_ui(ui),
+            TabId::Data => {
                 egui::CentralPanel::default().show(ui, |ui| self.data_ui(ui));
             }
         }
+        if dragging && self.layout_edited {
+            self.layout_edited = false;
+            self.save_settings();
+        }
+        self.toasts_ui(ui.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_face_index_is_clamped_and_an_empty_level_keeps_zero() {
+        assert_eq!(clamp_face(2, 0), 0);
+        assert_eq!(clamp_face(5, 3), 2);
+        assert_eq!(clamp_face(1, 3), 1);
     }
 }

@@ -25,6 +25,7 @@ property of their owners. Not affiliated with Tencent, Activision or Treyarch.
 - **Greyhound** (Scobalula) and **WraithXArchon** (DTZxPorter), both GPL-3.0: the loaded sound record and the WAV, FLAC and ADPCM header values used by `src/sound.rs`.
 - **Black Ops II Sound Studio** by master131 (MIT): the Black Ops II sound bank layout (not read yet).
 - **Saluki** by echo000 and dest1yo (https://github.com/echo000/saluki-releases): the feature set that the search words, image export options, material export, model units and bake, export marks and camera controls follow. Its README and guide were read only.
+- **IW4 Studio / IW4 Radiant** by Jacob Schroeder (MIT, https://github.com/jacob-schroeder/IW4Studio): the interaction design of the map editor — one undo step per gesture, screen-space picking of placed objects, translate handles, and the staged save. No code copied.
 - **phil81334**'s WaW tool family (GPL-3.0): the idea and feature set of the image browser. No code copied.
 - Tom_Bmx XmodelUtils (closed): its strings were read to cross-check the XMODEL_EXPORT layout. It was never run.
 
@@ -32,6 +33,11 @@ property of their owners. Not affiliated with Tencent, Activision or Treyarch.
 
 The Modern Warfare 3 corrections in `tools/gen_zone_schema.py` were read from the game's own loader functions by static analysis of the
 installed executable (never run). Every CoDOL-side value in the zone converters was measured on real QA zones.
+
+## Icon font
+
+- **Tabler Icons** (https://github.com/tabler/tabler-icons, MIT): `assets/fonts/atlas-icons.ttf` is a subset of its webfont
+  (only the glyphs the interface uses, remapped into the private-use area). The glyph map is in `src/theme.rs`.
 
 ## Built with
 

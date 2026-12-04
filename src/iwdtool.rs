@@ -127,7 +127,7 @@ impl IwdTool {
             return;
         }
         let mut open = self.open;
-        egui::Window::new("Pack IWD").open(&mut open).default_width(760.0).default_height(520.0).show(ctx, |ui| {
+        crate::app::extras::floater(ctx, "Pack IWD", &mut open).default_width(760.0).default_height(520.0).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open IWD…").on_hover_text("Load an existing archive to edit; untouched files are copied without recompression").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("IWD", &["iwd"]).pick_file() {

@@ -22,7 +22,7 @@ const PROPS: &[&str] = &["textures", "images"];
 #[derive(Default)]
 pub(super) struct MaterialState {
     filter: String,
-    applied: Option<(String, usize)>,
+    applied: Option<(String, crate::settings::SortKey, crate::settings::SortDir, usize)>,
     visible: Vec<usize>,
     selected: Option<String>,
     pub(super) message: Option<String>,
@@ -230,18 +230,27 @@ impl App {
             self.materials.applied = None;
         }
         let ftext = self.materials.filter.clone();
-        if self.materials.applied.as_ref().map(|a| &a.0) != Some(&ftext) {
+        let prefs = self.settings.list_prefs(crate::settings::TabId::Materials).clone();
+        let key = (ftext.clone(), prefs.sort, prefs.dir, 0);
+        if self.materials.applied.as_ref() != Some(&key) {
             let q = Query::parse(&ftext, PROPS);
-            self.materials.visible = (0..all.len()).filter(|&i| q.matches(&all[i].name.to_lowercase(), |p| prop(all[i], p))).collect();
-            self.materials.applied = Some((ftext, 0));
+            let mut visible: Vec<usize> = (0..all.len()).filter(|&i| q.matches(&all[i].name.to_lowercase(), |p| prop(all[i], p))).collect();
+            crate::app::assetlist::sort_indices(&mut visible, |i| crate::app::assetlist::SortVal::Name(all[i].name.to_lowercase()), &prefs);
+            self.materials.visible = visible;
+            self.materials.applied = Some(key);
+        }
+        {
+            let mut prefs = self.settings.list_prefs(crate::settings::TabId::Materials).clone();
+            prefs.query = std::mem::take(&mut self.materials.filter);
+            crate::app::assetlist::controls(ui, crate::settings::TabId::Materials, &mut prefs, &[crate::settings::SortKey::Name], &mut self.focus_search, &self.theme.icons);
+            self.materials.filter = prefs.query.clone();
+            if prefs != *self.settings.list_prefs(crate::settings::TabId::Materials) {
+                self.settings.lists.insert(crate::settings::TabId::Materials, prefs);
+                self.save_settings();
+            }
         }
         ui.horizontal_wrapped(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.materials.filter).hint_text("filter…  images:>2  !decal").desired_width(260.0));
-            if self.focus_search {
-                self.focus_search = false;
-                r.request_focus();
-            }
-            ui.weak(format!("{} of {} materials", self.materials.visible.len(), all.len()));
+            crate::app::assetlist::count_label(ui, self.materials.visible.len(), all.len(), "materials");
             ui.separator();
             let (format, fix) = (self.settings.image_format, self.settings.normal_fix);
             let sel = self.materials.selected.as_ref().and_then(|n| all.iter().find(|m| &m.name == n).copied());
@@ -288,7 +297,7 @@ impl App {
                                 if ui.link(img).on_hover_text("Show in the Images tab").clicked() {
                                     self.filters.text = img.clone();
                                     self.applied = None;
-                                    self.tab = super::Tab::Images;
+                                    self.tab = crate::settings::TabId::Images;
                                 }
                             }
                             None => {
@@ -305,7 +314,7 @@ impl App {
                 }
             }
         }));
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        let row_h = crate::app::assetlist::row_height(ui);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, self.materials.visible.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for k in range {
