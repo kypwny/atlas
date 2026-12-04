@@ -334,6 +334,11 @@ fn rule_for(name: &str) -> Option<Rule> {
 
 /// Converts the assets of a stock zone to QA fragments (not yet laid out).
 pub fn convert_frags(stock: &ZoneImage) -> Result<(Vec<Frag>, BTreeMap<u32, TypeStat>)> {
+    convert_frags_with_ncs(stock, None)
+}
+
+/// [`convert_frags`] with the source zone's NetConstStrings pools: a 319 target merges them into its `ncs_*` lists.
+pub fn convert_frags_with_ncs(stock: &ZoneImage, ncs: Option<&super::ncs::Ncs>) -> Result<(Vec<Frag>, BTreeMap<u32, TypeStat>)> {
     let mut frags: Vec<Frag> = Vec::new();
     let mut stats: BTreeMap<u32, TypeStat> = BTreeMap::new();
     super::convert_model::reset();
@@ -398,12 +403,17 @@ pub fn convert_frags(stock: &ZoneImage) -> Result<(Vec<Frag>, BTreeMap<u32, Type
     // with its 51 entity and destructible models). Without them a CoD4 map's script models (cars, barrels, objectives) and
     // effects have no number, so the server cannot name them to the client and they are not drawn. Category 0 = models,
     // 3 = effects (layout at 0xDA9808: 1024 / 400 slots, the shared zones use about 350 / 220).
+    if target_319()
+        && let Some(ncs) = ncs
+        && ncs.unresolved > 0
+    {
+        WARNINGS.with(|w| *w.borrow_mut().entry(format!("source NetConstStrings left {} names unresolved; the asset names still number the lists", ncs.unresolved)).or_default() += 1);
+    }
     if target_319() && !frags.iter().any(|f| f.ty == 44) {
         for (cat, ty, label) in [(0u32, 4u32, "mdl"), (3, 30, "vfx")] {
             let mut names: Vec<String> =
                 frags.iter().filter(|f| f.ty == ty && !f.name.is_empty() && !f.name.starts_with(',')).map(|f| f.name.clone()).collect();
-            names.sort();
-            names.dedup();
+            merge_pool_names(&mut names, ncs, cat as usize);
             if names.is_empty() {
                 continue;
             }
@@ -430,8 +440,23 @@ pub fn convert_frags(stock: &ZoneImage) -> Result<(Vec<Frag>, BTreeMap<u32, Type
 
 /// Converts a stock zone image (already inflated) to a QA zone image.
 pub fn convert_image(stock: &ZoneImage) -> Result<Converted> {
-    let (frags, stats) = convert_frags(stock)?;
+    convert_image_with_ncs(stock, None)
+}
+
+/// [`convert_image`] with the source zone's NetConstStrings pools, when it had any: the 319 target's `ncs_*` lists then keep
+/// the source numbering (union with the names the converted assets carry).
+pub fn convert_image_with_ncs(stock: &ZoneImage, ncs: Option<&super::ncs::Ncs>) -> Result<Converted> {
+    let (frags, stats) = convert_frags_with_ncs(stock, ncs)?;
     assemble(stock, frags, stats)
+}
+
+/// Adds the source pool's names for `category` to `names`, then sorts and de-duplicates case-insensitively (the client compares
+/// names without regard to case, so a case variant would take a slot without naming anything new).
+fn merge_pool_names(names: &mut Vec<String>, ncs: Option<&super::ncs::Ncs>, category: usize) {
+    let Some(ncs) = ncs else { return };
+    names.extend(ncs.category(category).names().map(str::to_string));
+    names.sort_by_key(|n| n.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 }
 
 /// Prefix of a zone image up to the asset list: header, script strings.
@@ -859,4 +884,26 @@ pub fn oracle(stock_zone: &Path, qa_tsv: &Path, kind: &str) -> Result<()> {
         println!("  +{:3}: {eq} equal, {ne} differ   (mine -> QA) {}", 4 * i, shown.join("  "));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zone::ncs::{Entry, Ncs};
+
+    #[test]
+    fn source_pool_names_join_the_asset_names_sorted_and_case_insensitively() {
+        let mut ncs = Ncs::new();
+        ncs.categories[0].entries.push(Entry { reference: u32::MAX, name: Some("Alpha".into()) });
+        ncs.categories[0].entries.push(Entry { reference: u32::MAX, name: Some("gamma".into()) });
+        let mut names = vec!["beta".to_string(), "ALPHA".to_string()];
+        merge_pool_names(&mut names, Some(&ncs), 0);
+        assert_eq!(names, vec!["ALPHA", "beta", "gamma"], "one slot per name without regard to case");
+        // a category the pool does not have contributes nothing, and no pool leaves the list untouched
+        let mut only_assets = vec!["x".to_string()];
+        merge_pool_names(&mut only_assets, Some(&ncs), 3);
+        assert_eq!(only_assets, vec!["x"]);
+        merge_pool_names(&mut only_assets, None, 0);
+        assert_eq!(only_assets, vec!["x"]);
+    }
 }

@@ -10,7 +10,7 @@ property of their owners. Not affiliated with Tencent, Activision or Treyarch.
   - The Black Ops II fastfile container (`src/zone/t6*.rs`) follows its zone loading and writing code, and `SALSA20_KEY` is the constant it publishes. atlas does not make Treyarch's RSA signatures.
   - The zone walker (`src/zone/schema_walk.rs`, `src/zone/schema/*.json`) uses its structure definitions and loading rules, in compact generated form.
   - The model, animation and IWI layouts in `src/export/`, `src/anim.rs` and `src/iwi.rs` were checked against its code. The writers are our own.
-- **The project owner's own server code** (codol-qa-server): `src/zone/fastfile.rs`, `src/zone/replay*.rs` and `src/model.rs` are ports of it, licensed GPL-3.0 here.
+- **The project owner's own server code** (codol-qa-server, r1xo-server): `src/zone/fastfile.rs`, `src/zone/replay*.rs` and `src/model.rs` are ports of it, licensed GPL-3.0 here. The 3.19 NetConstStrings category table and parser in `src/zone/ncs.rs` were measured against its `v461_ncs.c`, the type-42 addon map-entities record in `src/zone/addon.rs` against its `codol_map_entities.c` / `codol_assets.h`, and the type-45 MarketplaceData header size in `src/zone/replay_more.rs` against its `v461_attach.c`.
 
 ## Formats and layouts learned from other projects (no code copied)
 

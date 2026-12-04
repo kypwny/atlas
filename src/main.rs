@@ -252,6 +252,11 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("--zoneaudit") => {
+            // atlas --zoneaudit GAME_FOLDER: walks every zone and reports the first asset each one cannot read, by type and extent
+            zone::audit::run_cli(&args[1..])?;
+            Ok(())
+        }
         Some("--terrain2obj") => {
             // atlas --terrain2obj GAME_FOLDER ZONE.ff OUT.obj: the terrain collision of a CoDOL map as a Wavefront OBJ
             let (root, zone_name, out) = (path_arg(&args, 1)?, args.get(2).context("zone file")?, path_arg(&args, 3)?);
@@ -344,7 +349,8 @@ fn main() -> Result<()> {
                 if !zone::fastfile::peek(&f).ok().is_some_and(|p| atlas::sound::can_read_zone(&p)) {
                     continue;
                 }
-                match atlas::sound::read_zone(&f) {
+                let root = input.is_dir().then_some(input.as_path());
+                match atlas::sound::read_zone_with_root(&f, root) {
                     Ok(list) => {
                         zones += 1;
                         let keep: Vec<&atlas::sound::Sound> = list.iter().filter(|s| q.matches(&s.name.to_lowercase(), |p| atlas::sound::property(s, p))).collect();

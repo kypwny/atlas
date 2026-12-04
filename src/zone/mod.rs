@@ -1,5 +1,7 @@
 //! CoDOL zone images: the container (`fastfile`), the directory (this file) and the stream replay.
 
+pub mod addon;
+pub mod audit;
 pub mod convert;
 pub mod convert_basic;
 pub mod convert_cli;
@@ -39,6 +41,7 @@ pub mod s2;
 pub mod export_map;
 pub mod mapsrc;
 pub mod mapscene;
+pub mod ncs;
 pub mod mapwrite;
 pub mod mapedit;
 pub mod colltree;

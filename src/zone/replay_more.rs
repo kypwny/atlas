@@ -751,6 +751,20 @@ impl<'a> Replay<'a> {
         self.pop()
     }
 
+
+    /// 3.19 MarketplaceData (type 45, `mp/coMarketplaceItems.csv` in `code_post_gfx_mp.ff`): an opaque 0x30EC-byte header
+    /// followed by string and array data. The reference server parses it outside its zone replay and the client has no load
+    /// operation for it, so browsing steps over the whole extent (the directory extent is authoritative). The header size is
+    /// checked so a truncated record is reported rather than silently accepted.
+    pub(super) fn marketplace_data(&mut self) -> Res {
+        const HEADER: usize = 0x30EC;
+        if self.remaining() < HEADER {
+            return Err(self.fail("marketplace data shorter than its header"));
+        }
+        self.skip_rest();
+        Ok(())
+    }
+
     #[allow(dead_code)]
     fn unsupported(&self) -> Fail {
         self.fail("unsupported")

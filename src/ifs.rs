@@ -190,6 +190,160 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The last `_V<major>[.<minor>]` in an `.ifs` archive name (`ff_init_common_mp_V111.ifs` -> `(111, 0)`). Zone archives
+/// are versioned this way and the highest version of a zone wins.
+pub fn ifs_version(name: &str) -> Option<(u32, u32)> {
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let bytes = stem.as_bytes();
+    let mut found = None;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] != b'_' && bytes[i] != b'.' || !bytes[i + 1].eq_ignore_ascii_case(&b'V') {
+            i += 1;
+            continue;
+        }
+        let start = i + 2;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == start {
+            i += 1;
+            continue;
+        }
+        let Ok(major) = stem[start..end].parse::<u32>() else {
+            i = end;
+            continue;
+        };
+        let mut minor = 0u32;
+        let mut after = end;
+        if after < bytes.len() && bytes[after] == b'.' {
+            let mstart = after + 1;
+            let mut mend = mstart;
+            while mend < bytes.len() && bytes[mend].is_ascii_digit() {
+                mend += 1;
+            }
+            if mend > mstart {
+                if let Ok(m) = stem[mstart..mend].parse::<u32>() {
+                    minor = m;
+                    after = mend;
+                }
+            }
+        }
+        found = Some((major, minor));
+        i = after.max(i + 1);
+    }
+    found
+}
+
+/// The zone name of a member path (`client_shipretail\chinese\common_mp.ff` -> `common_mp`), lowercased.
+fn zone_name_of(member: &str) -> Option<String> {
+    let base = member.rsplit(['\\', '/']).next().unwrap_or(member);
+    let lower = base.to_ascii_lowercase();
+    let zone = lower.strip_suffix(".ff")?;
+    (!zone.is_empty()).then(|| zone.to_string())
+}
+
+/// A safe zone key: no folders, no drive, no `..`, `.ff` stripped, lowercased.
+fn zone_key(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let key = lower.strip_suffix(".ff").unwrap_or(&lower).to_string();
+    let ok = !key.is_empty() && !key.contains(['/', '\\', ':']) && !key.contains("..");
+    ok.then_some(key)
+}
+
+fn archive_version(archives: &[PathBuf], index: usize) -> (u32, u32) {
+    archives.get(index).and_then(|p| p.file_name()).and_then(|n| n.to_str()).and_then(ifs_version).unwrap_or((0, 0))
+}
+
+/// Zone name -> `(archive index, member)` for the whole archive set, choosing the highest-version archive per zone;
+/// ties go by archive file name, then member path, so the choice is deterministic.
+fn build_zone_index(entries: &[(usize, String)], archives: &[PathBuf]) -> std::collections::BTreeMap<String, (usize, String)> {
+    let mut map: std::collections::BTreeMap<String, (usize, String)> = std::collections::BTreeMap::new();
+    for (archive, member) in entries {
+        let Some(zone) = zone_name_of(member) else { continue };
+        let better = match map.get(&zone) {
+            None => true,
+            Some((kept_archive, kept_member)) => {
+                let (new_v, kept_v) = (archive_version(archives, *archive), archive_version(archives, *kept_archive));
+                new_v > kept_v
+                    || (new_v == kept_v
+                        && (archives.get(*archive).and_then(|p| p.file_name()), member) < (archives.get(*kept_archive).and_then(|p| p.file_name()), kept_member))
+            }
+        };
+        if better {
+            map.insert(zone, (*archive, member.clone()));
+        }
+    }
+    map
+}
+
+/// Rows of `codol-zones/index.tsv`: which archive a materialised zone came from and the archive's fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ZoneRecord {
+    archive: String,
+    resident: u64,
+    fingerprint: Fingerprint,
+}
+
+fn parse_zone_index(text: &str) -> std::collections::BTreeMap<String, ZoneRecord> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let (Some(name), Some(archive), Some(resident), Some(fp)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(resident) = resident.parse::<u64>() else { continue };
+        let mut f = fp.split(':');
+        let (Some(size), Some(secs), Some(nanos)) = (f.next(), f.next(), f.next()) else { continue };
+        let (Ok(size), Ok(secs), Ok(nanos)) = (size.parse::<u64>(), secs.parse::<i64>(), nanos.parse::<u32>()) else { continue };
+        out.insert(name.to_string(), ZoneRecord { archive: archive.to_string(), resident, fingerprint: Fingerprint { size, secs, nanos } });
+    }
+    out
+}
+
+fn zone_index_text(rows: &std::collections::BTreeMap<String, ZoneRecord>) -> String {
+    let mut out = String::new();
+    for (name, rec) in rows {
+        let f = rec.fingerprint;
+        out.push_str(&format!("{name}\t{}\t{}\t{}:{}:{}\n", rec.archive, rec.resident, f.size, f.secs, f.nanos));
+    }
+    out
+}
+
+fn zone_record_current(rec: &ZoneRecord, archive: &str, fingerprint: Fingerprint, resident: u64) -> bool {
+    rec.archive == archive && rec.fingerprint == fingerprint && rec.resident == resident
+}
+
+fn write_zone_index(path: &Path, rows: &std::collections::BTreeMap<String, ZoneRecord>) -> std::io::Result<()> {
+    let tmp = path.with_extension("tsv.tmp");
+    std::fs::write(&tmp, zone_index_text(rows))?;
+    std::fs::rename(tmp, path)
+}
+
+/// `<cache>/codol-zones`: materialised `.ff` zones and their index.
+fn zone_cache_dir() -> Option<PathBuf> {
+    crate::config::env_var_os("CACHE")
+        .map(PathBuf::from)
+        .or_else(crate::config::cache_dir)
+        .map(|d| d.join("codol-zones"))
+}
+
+/// Loose files win over archive members with the same file name; the result is sorted and de-duplicated.
+pub(crate) fn merge_loose_and_ifs(loose: Vec<PathBuf>, mut from_ifs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let seen: std::collections::BTreeSet<String> = loose
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    from_ifs.retain(|p| p.file_name().map(|n| !seen.contains(&n.to_string_lossy().to_ascii_lowercase())).unwrap_or(false));
+    let mut out = loose;
+    out.extend(from_ifs);
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Archives opened by one helper process before it is replaced: the DLL keeps memory for every archive it opens, and the
 /// 32-bit process runs out of address space (and the DLL throws) after a few hundred.
 const OPENS_PER_PROCESS: usize = 40;
@@ -395,6 +549,8 @@ pub struct IfsStore {
     archives: Vec<PathBuf>,
     /// (archive index, entry path with backslashes as stored)
     entries: Vec<(usize, String)>,
+    /// Zone name -> `(archive, member)`, newest archive first, built once from `entries`.
+    zones: std::collections::BTreeMap<String, (usize, String)>,
     /// Where the scan is cached, each archive's fingerprint (None when it could not be listed, so it is never cached), and
     /// the image headers read so far ("archive|entry" -> first bytes).
     cache_path: Option<PathBuf>,
@@ -554,6 +710,8 @@ impl IfsStore {
                 }
             }
         }
+        let zone_count = entries.iter().filter(|(_, n)| zone_name_of(n).is_some()).count();
+        crate::log::log(format!("IFS: {zone_count} zones in ff_*.ifs archives"));
         let key = LooseKey::find(root);
         if key.is_none() {
             crate::log::log(format!(
@@ -566,11 +724,13 @@ impl IfsStore {
             archives.len(),
             entries.len()
         ));
+        let zones = build_zone_index(&entries, &archives);
         let store = Arc::new(IfsStore {
             helper: Mutex::new(helper),
             key,
             archives,
             entries,
+            zones,
             cache_path,
             fingerprints,
             head_cache: Mutex::new(head_cache),
@@ -730,7 +890,98 @@ impl IfsStore {
             .collect()
     }
 
-    /// File name of archive `index`, for labels.
+    /// Every `.ff` member of the archives: `(archive index, member path, lowercased zone name)`.
+    pub fn zone_entries(&self) -> Vec<(usize, String, String)> {
+        self.zones.iter().map(|(zone, (archive, member))| (*archive, member.clone(), zone.clone())).collect()
+    }
+
+    /// The archive and member of a zone, newest `_V` archive first.
+    pub fn resolve_zone(&self, name: &str) -> Option<(usize, String)> {
+        self.zones.get(&zone_key(name)?).cloned()
+    }
+
+    /// The stored `.ff` bytes of a zone from its archive (the container still needs the client key).
+    pub fn zone_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        let (archive, member) = self.resolve_zone(name)?;
+        self.read(archive, &member).ok()
+    }
+
+    /// A local `.ff` for a zone, extracted from `ff_*.ifs` on first use and re-extracted when the archive changes.
+    /// The file lives in `<cache>/codol-zones/<name>.ff`; `index.tsv` next to it records the source archive and its
+    /// fingerprint, so an unchanged zone is never read through the helper again.
+    pub fn ensure_zone_file(&self, name: &str) -> Option<PathBuf> {
+        let dir = zone_cache_dir()?;
+        let index_path = dir.join("index.tsv");
+        let mut index = std::fs::read_to_string(&index_path).map(|t| parse_zone_index(&t)).unwrap_or_default();
+        let (path, changed) = self.ensure_zone_in(name, &dir, &mut index)?;
+        if changed
+            && let Err(e) = write_zone_index(&index_path, &index)
+        {
+            crate::log::log(format!("IIPS: could not save the zone index: {e}"));
+        }
+        Some(path)
+    }
+
+    /// [`ensure_zone_file`](Self::ensure_zone_file) for many zones: the index is read once and written once, so listing
+    /// a whole installation does not rewrite it per zone.
+    pub fn ensure_zone_files(&self, names: &[String]) -> Vec<PathBuf> {
+        let Some(dir) = zone_cache_dir() else { return Vec::new() };
+        let index_path = dir.join("index.tsv");
+        let mut index = std::fs::read_to_string(&index_path).map(|t| parse_zone_index(&t)).unwrap_or_default();
+        let mut changed = false;
+        let mut out = Vec::new();
+        for name in names {
+            if let Some((path, fresh)) = self.ensure_zone_in(name, &dir, &mut index) {
+                out.push(path);
+                changed |= fresh;
+            }
+        }
+        if changed
+            && let Err(e) = write_zone_index(&index_path, &index)
+        {
+            crate::log::log(format!("IIPS: could not save the zone index: {e}"));
+        }
+        out
+    }
+
+    /// The shared body of the two materialisers: fast path from `index`, else read the archive member, write the file
+    /// atomically and record it. Returns the cache path and whether `index` gained a row.
+    fn ensure_zone_in(&self, name: &str, dir: &Path, index: &mut std::collections::BTreeMap<String, ZoneRecord>) -> Option<(PathBuf, bool)> {
+        let key = zone_key(name)?;
+        let (archive, member) = self.resolve_zone(&key)?;
+        let archive_path = self.archives.get(archive)?;
+        let archive_name = archive_path.file_name()?.to_string_lossy().into_owned();
+        let fingerprint = self.fingerprints.get(archive).copied().flatten().or_else(|| ifs_cache::fingerprint(archive_path))?;
+        let path = dir.join(format!("{key}.ff"));
+        if let Ok(meta) = std::fs::metadata(&path)
+            && let Some(rec) = index.get(&key)
+            && zone_record_current(rec, &archive_name, fingerprint, meta.len())
+        {
+            return Some((path, false));
+        }
+        let data = match self.read(archive, &member) {
+            Ok(d) => d,
+            Err(e) => {
+                crate::log::log(format!("IIPS: {key}.ff: {e:#}"));
+                return None;
+            }
+        };
+        std::fs::create_dir_all(dir).ok()?;
+        let tmp = dir.join(format!("{key}.ff.tmp"));
+        if std::fs::write(&tmp, &data).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        index.insert(key.clone(), ZoneRecord { archive: archive_name.clone(), resident: data.len() as u64, fingerprint });
+        crate::log::log(format!("IIPS: {key}.ff from {archive_name}"));
+        Some((path, true))
+    }
+
+    /// File name of archive `index`, for labels.    /// File name of archive `index`, for labels.
     pub fn archive_name(&self, index: usize) -> String {
         self.archives
             .get(index)
@@ -922,6 +1173,75 @@ mod tests {
             &two_blocks[16..],
             &ctr_be(&key.cipher, second, &[0u8; 16])[..]
         );
+    }
+
+    #[test]
+    fn archive_versions_are_read_from_the_last_v_suffix() {
+        assert_eq!(ifs_version("ff_init_common_mp_V111.ifs"), Some((111, 0)));
+        assert_eq!(ifs_version("ff_mp_coliseum_V7.2.ifs"), Some((7, 2)));
+        assert_eq!(ifs_version("lf_init_mp_raid_V3.ifs"), Some((3, 0)));
+        assert_eq!(ifs_version("ff_a_V1_V9.ifs"), Some((9, 0)), "the last suffix wins");
+        assert_eq!(ifs_version("ff_plain.ifs"), None);
+        assert_eq!(ifs_version("ff_bad_V.ifs"), None);
+    }
+
+    #[test]
+    fn the_newest_archives_zone_wins_and_ties_are_deterministic() {
+        let archives = vec![
+            PathBuf::from("ff_zone_V7.ifs"),
+            PathBuf::from("ff_zone_V111.ifs"),
+            PathBuf::from("ff_zone_V111.2.ifs"),
+            PathBuf::from("ff_zone_V111.2_patch.ifs"),
+        ];
+        let member = "client_shipretail\\chinese\\common_mp.ff".to_string();
+        let entries: Vec<(usize, String)> = (0..archives.len()).map(|i| (i, member.clone())).collect();
+        let zones = build_zone_index(&entries, &archives);
+        assert_eq!(zones.get("common_mp"), Some(&(2, member.clone())), "the plain V111.2 sorts before the patch");
+        assert_eq!(zones.get(&zone_key("COMMON_MP.FF").unwrap()), Some(&(2, member.clone())), "names are case-insensitive");
+        assert_eq!(zone_key("../common_mp"), None, "paths are not zone names");
+        assert_eq!(zones.get("missing"), None);
+
+        // same version: the archive file name decides, then the member path
+        let tie = vec![PathBuf::from("ff_b_V5.ifs"), PathBuf::from("ff_a_V5.ifs")];
+        let entries = vec![(0, "client_shipretail\\english\\x.ff".to_string()), (1, "client_shipretail\\chinese\\x.ff".to_string())];
+        assert_eq!(build_zone_index(&entries, &tie).get("x"), Some(&(1, "client_shipretail\\chinese\\x.ff".to_string())), "archive a wins");
+        let members = vec![(0, "z\\x.ff".to_string()), (0, "a\\x.ff".to_string())];
+        assert_eq!(build_zone_index(&members, &[PathBuf::from("ff_a_V5.ifs")]).get("x"), Some(&(0, "a\\x.ff".to_string())));
+    }
+
+    #[test]
+    fn zone_names_survive_both_separators_and_lose_their_extension() {
+        assert_eq!(zone_name_of("client_shipretail\\chinese\\Common_MP.ff").as_deref(), Some("common_mp"));
+        assert_eq!(zone_name_of("client_shipretail/chinese/mp_x.ff").as_deref(), Some("mp_x"));
+        assert_eq!(zone_name_of("common_mp.ff"), Some("common_mp".to_string()));
+        assert_eq!(zone_name_of("common_mp.ffx"), None);
+        assert_eq!(zone_key("Common_MP.ff").as_deref(), Some("common_mp"));
+        assert_eq!(zone_key("a/b"), None);
+        assert_eq!(zone_key(".."), None);
+    }
+
+    #[test]
+    fn the_zone_index_round_trips_and_a_changed_fingerprint_invalidates() {
+        let fp = Fingerprint { size: 10, secs: 20, nanos: 30 };
+        let mut rows = std::collections::BTreeMap::new();
+        rows.insert("common_mp".to_string(), ZoneRecord { archive: "ff_zone_V7.ifs".into(), resident: 4096, fingerprint: fp });
+        let parsed = parse_zone_index(&zone_index_text(&rows));
+        assert_eq!(parsed, rows);
+        let rec = &parsed["common_mp"];
+        assert!(zone_record_current(rec, "ff_zone_V7.ifs", fp, 4096));
+        assert!(!zone_record_current(rec, "ff_zone_V8.ifs", fp, 4096));
+        assert!(!zone_record_current(rec, "ff_zone_V7.ifs", Fingerprint { size: 11, ..fp }, 4096));
+        assert!(!zone_record_current(rec, "ff_zone_V7.ifs", fp, 4097));
+        // a damaged line is skipped, not fatal
+        assert!(parse_zone_index("bad line\ncommon_mp\tff_x_V1.ifs\t1\t1:2\n").is_empty());
+    }
+
+    #[test]
+    fn loose_zones_win_over_archive_members_with_the_same_name() {
+        let loose = vec![PathBuf::from("game/client_shipRetail/chinese/common_mp.ff")];
+        let ifs = vec![PathBuf::from("cache/codol-zones/common_mp.ff"), PathBuf::from("cache/codol-zones/mp_x.ff")];
+        let merged = merge_loose_and_ifs(loose, ifs);
+        assert_eq!(merged, vec![PathBuf::from("cache/codol-zones/mp_x.ff"), PathBuf::from("game/client_shipRetail/chinese/common_mp.ff")]);
     }
 
     /// A helper that greets and then never answers: the reply times out instead of blocking, and after the second timeout the

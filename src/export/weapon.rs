@@ -918,7 +918,7 @@ pub fn export_weapon(
     if !matched_aliases.is_empty() || !wanted_aliases.is_empty() {
         let mut sound_index: HashMap<String, Sound> = HashMap::new();
         for zf in zone_paths(root) {
-            if let Ok(list) = sound::read_zone(&zf) {
+            if let Ok(list) = sound::read_zone_with_root(&zf, Some(root)) {
                 for s in list {
                     sound_index.entry(s.name.replace('\\', "/").to_ascii_lowercase()).or_insert(s);
                 }

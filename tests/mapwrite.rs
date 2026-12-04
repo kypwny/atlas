@@ -525,3 +525,23 @@ fn a_structural_edit_and_an_entity_edit_save_together() {
     assert!(!after.entities.iter().any(|e| e.get("targetname") == Some("atlas_combined")));
     let _ = std::fs::remove_file(&out);
 }
+
+/// A zone materialised from `ff_*.ifs` edits and saves like a loose one: the cache file is read, never rewritten.
+#[test]
+fn editing_an_ifs_zone_leaves_the_cached_zone_untouched() {
+    let Some(root) = std::env::var_os("CODOL_IIPS").map(PathBuf::from) else { return };
+    let Some(store) = atlas::ifs::IfsStore::shared(&root) else { return };
+    let Some(path) = store.ensure_zone_file("common_mp") else { return };
+    let before = std::fs::read(&path).unwrap();
+    let key = export::find_key(&root).unwrap();
+    let Ok(mut edit) = mapedit::MapEdit::open(&path, &key) else { return };
+    if edit.source().models.is_empty() {
+        return;
+    }
+    edit.checkpoint();
+    edit.source_mut().models[0].origin[0] += 1.0;
+    let out = std::env::temp_dir().join(format!("atlas_ifs_save_{}.ff", std::process::id()));
+    edit.save(&out).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before, "the cached zone is only read");
+    let _ = std::fs::remove_file(&out);
+}

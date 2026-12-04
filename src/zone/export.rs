@@ -462,6 +462,15 @@ pub fn zone_files(root: &Path) -> Vec<PathBuf> {
             scan(&l);
         }
     }
+    // Zones that exist only in the installation's IIPS archives: extract each once into the cache and list that local
+    // file, so every reader keeps working with paths. Loose files win over archive members with the same name.
+    if let Some(store) = crate::ifs::IfsStore::shared(root) {
+        let mut names: Vec<String> = store.zone_entries().into_iter().map(|(_, _, zone)| zone).collect();
+        names.sort();
+        names.dedup();
+        let from_ifs = store.ensure_zone_files(&names);
+        out = crate::ifs::merge_loose_and_ifs(out, from_ifs);
+    }
     out.sort();
     out
 }

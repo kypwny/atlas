@@ -122,6 +122,29 @@ pub fn rules_with(canon: bool) -> Rules {
     r
 }
 
+/// A Call of Duty Online zone at another fastfile version: through the stock layout (the only converter that exists) and back,
+/// keeping the source's NetConstStrings numbering when the target is 3.19. The target version decides the layouts; the same
+/// version still runs the conversion, so a zone can be re-emitted (assets the converter has no rule for are left out).
+pub fn codol_retarget(input: &Input) -> Result<HopOut> {
+    let zone = Zone::from_image(input.version, input.image.clone())?;
+    let pools = super::ncs::read(&zone).ok();
+    let first = codol_to_iw4(input)?;
+    let iw4 = Input { fmt: Fmt::Iw4, version: 276, name: input.name.clone(), image: first.image };
+    let mut out = super::convert_cli::iw4_to_codol_with_pools(&iw4, pools.as_ref())?;
+    for (ty, st) in first.stats {
+        let merged = out.stats.entry(ty).or_default();
+        merged.converted += st.converted;
+        for (why, n) in st.left_out {
+            *merged.left_out.entry(why).or_default() += n;
+        }
+    }
+    for (warning, n) in first.warnings {
+        *out.warnings.entry(warning).or_default() += n;
+    }
+    out.nulled += first.nulled;
+    Ok(out)
+}
+
 pub fn codol_to_iw4(input: &Input) -> Result<HopOut> {
     codol_to_iw4_with(input, false)
 }

@@ -606,7 +606,8 @@ impl MapView {
         let icons = self.icons.clone();
         let mut action = None;
         egui::Panel::right("map_edit_inspector").resizable(true).default_size(310.0).show(ui, |ui| {
-            let (dirty, can_undo, can_redo) = self.doc.as_ref().map_or((false, false, false), |d| (d.is_dirty(), d.can_undo(), d.can_redo()));
+            let (dirty, can_undo, can_redo, read_only) =
+                self.doc.as_ref().map_or((false, false, false, false), |d| (d.is_dirty(), d.can_undo(), d.can_redo(), d.read_only()));
             ui.horizontal(|ui| {
                 ui.heading("Map edit");
                 if dirty {
@@ -620,10 +621,21 @@ impl MapView {
                 if ui.add_enabled(can_redo, egui::Button::new(crate::app::extras::icon_label_text(crate::theme::Icon::Redo, "Redo", &icons))).on_hover_text("Ctrl+Y").clicked() {
                     action = Some(InspectorAction::Redo);
                 }
-                if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Save, "Save zone…", &icons)).on_hover_text("Write the edited zone (unsigned) and re-read it as the new baseline").clicked() {
+                if ui
+                    .add_enabled(!read_only, egui::Button::new(crate::app::extras::icon_label_text(crate::theme::Icon::Save, "Save zone…", &icons)))
+                    .on_hover_text(if read_only {
+                        "This zone holds only a type-42 addon map-entities record; writing is not supported yet"
+                    } else {
+                        "Write the edited zone (unsigned) and re-read it as the new baseline"
+                    })
+                    .clicked()
+                {
                     action = Some(InspectorAction::Save);
                 }
             });
+            if read_only {
+                ui.weak("Read-only: this zone holds only a type-42 addon map-entities record (entities, no collision map).");
+            }
             ui.horizontal(|ui| {
                 ui.label("Snap");
                 ui.add(egui::DragValue::new(&mut self.grid).range(0.0..=1024.0).speed(1.0).suffix(" u"));

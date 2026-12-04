@@ -5,6 +5,7 @@
 //! `numsides` stored sides whose planes the zone keeps elsewhere. Render geometry (terrain, decals, patches) is not in a
 //! collision brush, so this is the collision shell of the map, not its drawn world.
 
+use super::addon;
 use super::replay::{ClipRec, Replay};
 use super::Zone;
 use anyhow::{bail, Result};
@@ -84,6 +85,9 @@ pub struct MapSource {
     pub submodels: Vec<(u32, Vec<Brush>)>,
     pub models: Vec<StaticModel>,
     pub report: Vec<String>,
+    /// Whether the zone carries a collision map. False for a type-42 addon zone that has only entity text; such a zone is
+    /// shown and edited in memory, but the writer refuses to emit it.
+    pub collision: bool,
 }
 
 fn f32_at(d: &[u8], o: usize) -> f64 {
@@ -392,10 +396,41 @@ pub fn read(zone: &Zone, name: &str) -> Result<MapSource> {
         let _ = r.replay_asset(zone, i);
     }
     if r.rec.clips.is_empty() {
-        bail!("this zone has no collision map in the QA / 3.19 layout");
+        // Co-op zones ship no collision map at all: one type-42 addon record carries the entity text. Show its entities and
+        // answer `collision == false` so the editor stays read-only for them.
+        let mut out = MapSource { name: name.to_string(), ..Default::default() };
+        let mut best: Option<String> = None;
+        for asset in &zone.assets {
+            if asset.asset_type != addon::TYPE {
+                continue;
+            }
+            let Some(bytes) = zone.data.get(asset.start..asset.start + asset.extent) else { continue };
+            match addon::read(bytes) {
+                Ok(rec) => {
+                    out.report.push(format!(
+                        "type 42 addon map ents at {}: name {}, {} models, {} hulls, {} slabs, {} entity chars",
+                        asset.start,
+                        rec.name.as_deref().unwrap_or("<pooled>"),
+                        rec.models,
+                        rec.hulls,
+                        rec.slabs,
+                        rec.text.len()
+                    ));
+                    if rec.text.contains("\"classname\"") && best.as_ref().map_or(true, |b| rec.text.len() > b.len()) {
+                        best = Some(rec.text);
+                    }
+                }
+                Err(e) => out.report.push(format!("type 42 asset at {} does not parse: {e:#}", asset.start)),
+            }
+        }
+        let Some(text) = best else {
+            bail!("this zone has no collision map and no readable type-42 addon map-entities record");
+        };
+        out.entities = parse_entities(&text);
+        return Ok(out);
     }
     let resolver = Resolver::new(std::mem::take(&mut r.rec.addrs));
-    let mut out = MapSource { name: name.to_string(), ..Default::default() };
+    let mut out = MapSource { name: name.to_string(), collision: true, ..Default::default() };
 
     if let Some(c) = r.rec.clips.iter().find(|c| c.tag == 0) {
         let all = brushes_of(zone, c, &resolver, &mut out.report);
@@ -551,6 +586,75 @@ mod tests {
         // yaw 90: forward points along +y, left along -x
         let a = angles_to_axis(&[0.0, 90.0, 0.0]);
         assert!((a[0][1] - 1.0).abs() < 1e-12 && (a[1][0] + 1.0).abs() < 1e-12 && (a[2][2] - 1.0).abs() < 1e-12);
+    }
+
+    use crate::zone::fastfile;
+
+    /// A minimal CoDOL image whose directory is present and whose eight blocks have room for the walk.
+    fn image(assets: &[(u32, Vec<u8>)]) -> Zone {
+        let head = 0x38usize;
+        let table = head + 16 * assets.len();
+        let stream: usize = assets.iter().map(|(_, b)| b.len()).sum();
+        let size = table + stream;
+        let mut data = vec![0u8; size];
+        data[0..4].copy_from_slice(&((size - 0x28) as u32).to_le_bytes());
+        for i in 0..8 {
+            data[8 + 4 * i..12 + 4 * i].copy_from_slice(&0x10000u32.to_le_bytes());
+        }
+        data[0x30..0x34].copy_from_slice(&(assets.len() as u32).to_le_bytes());
+        data[44..48].copy_from_slice(&1u32.to_le_bytes());
+        data[52..56].copy_from_slice(&1u32.to_le_bytes());
+        let mut offset = (table - 0x28) as u32;
+        for (i, (ty, bytes)) in assets.iter().enumerate() {
+            let e = head + 16 * i;
+            data[e..e + 4].copy_from_slice(&ty.to_le_bytes());
+            data[e + 4..e + 8].copy_from_slice(&offset.to_le_bytes());
+            data[e + 8..e + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+            data[e + 12..e + 16].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            offset += bytes.len() as u32;
+        }
+        let mut at = table;
+        for (_, bytes) in assets {
+            data[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        }
+        Zone::from_image(fastfile::VERSION_319, data).unwrap()
+    }
+
+    /// A 36-byte addon record with an inline name and entity text.
+    fn addon_asset(text: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 36];
+        b[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[8..12].copy_from_slice(&((text.len() + 1) as u32).to_le_bytes());
+        b.extend_from_slice(b"so_coop\0");
+        b.extend_from_slice(text.as_bytes());
+        b.push(0);
+        b
+    }
+
+    #[test]
+    fn a_zone_with_only_an_addon_record_lists_its_entities_and_cannot_be_written() {
+        let text = "{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"script_origin\"\n\"origin\" \"1 2 3\"\n}\n";
+        let zone = image(&[(addon::TYPE, addon_asset(text))]);
+        let m = read(&zone, "so_coop").unwrap();
+        assert!(!m.collision);
+        assert!(m.world.is_empty() && m.models.is_empty());
+        assert_eq!(m.entities.len(), 2);
+        assert_eq!(m.entities[1].get("origin"), Some("1 2 3"));
+        assert!(m.report.iter().any(|r| r.contains("type 42 addon map ents")));
+        let err = crate::zone::mapwrite::plan(&zone, &m, &m).unwrap_err();
+        assert!(err.to_string().contains("type-42"), "{err:#}");
+        // the marker layers are what selection and hover address, so an addon zone's entities must appear there
+        let layers = crate::zone::mapscene::layers(&m, &crate::theme::MarkerColors::default());
+        assert!(layers.iter().any(|l| l.name.starts_with("entities") && l.parts.iter().any(|p| matches!(p.object, crate::zone::mapscene::Object::Entity(_)))));
+    }
+
+    #[test]
+    fn a_zone_without_collision_or_a_readable_addon_still_fails_cleanly() {
+        let zone = image(&[(4, vec![0u8; 8])]);
+        let err = read(&zone, "empty").unwrap_err();
+        assert!(err.to_string().contains("no collision map"), "{err:#}");
     }
 }
 

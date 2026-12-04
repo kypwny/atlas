@@ -122,6 +122,9 @@ pub fn plan(zone: &Zone, orig: &MapSource, edited: &MapSource) -> Result<Plan> {
 
 /// [`plan`] with options for the collision rewrite.
 pub fn plan_with(zone: &Zone, orig: &MapSource, edited: &MapSource, opts: super::clipwrite::Options) -> Result<Plan> {
+    if !orig.collision {
+        bail!("this zone holds only a type-42 addon map-entities record; writing it is not supported yet");
+    }
     let brush_edit = opts.rebuild_bsp || match brush_differences(orig, edited) {
         Ok(d) => !d.is_empty(),
         // a different number of brushes is an edit the rewrite handles; a changed set of brush models is not

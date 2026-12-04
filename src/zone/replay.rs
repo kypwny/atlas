@@ -617,6 +617,11 @@ impl<'a> Replay<'a> {
         self.alias_words.borrow().iter().filter(|w| seen.insert(w.at)).cloned().collect()
     }
 
+    /// Every string the walk placed in block 3: address -> its offset in the zone image.
+    pub fn block3_strings(&self) -> &HashMap<u32, usize> {
+        &self.strings
+    }
+
     /// Block-3 allocations in order: (asset index, address as the stream stores references to it, length).
     pub fn block3_allocations(&self) -> &[(usize, u32, usize)] {
         &self.allocs3
@@ -642,6 +647,17 @@ impl<'a> Replay<'a> {
     /// Bytes of the current asset not yet consumed.
     pub(super) fn remaining(&self) -> usize {
         self.end.saturating_sub(self.pos)
+    }
+
+    /// Where in the zone image the walk is; after the last asset of a complete walk this is the image length.
+    pub fn source_position(&self) -> usize {
+        self.pos
+    }
+
+    /// Advances to the end of the current asset without reading or allocating: for an asset whose layout is deliberately not
+    /// modeled, whose directory extent is authoritative.
+    pub(super) fn skip_rest(&mut self) {
+        self.pos = self.end;
     }
 
     pub(super) fn rd16(&self, o: usize) -> u32 {
@@ -2326,7 +2342,12 @@ impl<'a> Replay<'a> {
             let fields = self.bytes(count, 12, 4)?;
             for i in 0..count as usize {
                 let ty = self.rd8(fields + 12 * i);
-                let string = (ty < 16 && !(4..=9).contains(&ty)) || ty == 39 || ty == 42 || ty == 43;
+                // QA (423) marks 39/42/43 as strings; 3.19 inserted one type before them, so it is 40/41/43/44
+                let string = if self.v319() {
+                    (ty < 16 && !(4..=9).contains(&ty)) || matches!(ty, 40 | 41 | 43 | 44)
+                } else {
+                    (ty < 16 && !(4..=9).contains(&ty)) || matches!(ty, 39 | 42 | 43)
+                };
                 if string && self.ptr(fields + 12 * i + 8) == INLINE {
                     self.string()?;
                 }
@@ -2705,6 +2726,7 @@ impl<'a> Replay<'a> {
             41 => self.vehicle()?,
             43 => self.weapon_attachment()?,
             44 => self.net_const_strings()?,
+            45 if self.v319() => self.marketplace_data()?,
             17 if self.stock => self.stock_sp_game_world()?,
             18 if self.stock => self.stock_game_world()?,
             18 if self.version == super::fastfile::VERSION_C1 => self.c1_game_world()?,

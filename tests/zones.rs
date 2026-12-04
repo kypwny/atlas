@@ -334,3 +334,202 @@ fn stock_iw4_map_walks_completely() {
     let walked: usize = p.by_type.values().map(|v| v.0).sum();
     assert_eq!(walked, 2582);
 }
+
+/// The zones of a retail 3.19 install live in `IIPS/IIPSDownload/ff_*.ifs`; resolving one reads the archive member and
+/// the fastfile container without any extracted file. Fast (one archive), so it is the first gate before the full listing.
+#[test]
+fn iips_archives_resolve_and_open_a_zone() {
+    let Some(root) = std::env::var_os("CODOL_IIPS").map(PathBuf::from) else { return };
+    let Some(store) = atlas::ifs::IfsStore::shared(&root) else { return };
+    // the newest archive holding the zone wins, not the first one listed
+    let names: Vec<String> = store.zone_entries().iter().filter(|(_, _, z)| z == "common_mp").map(|(a, _, _)| store.archive_name(*a)).collect();
+    let newest = names.iter().filter_map(|n| atlas::ifs::ifs_version(n)).max().expect("a versioned archive");
+    let resolved = store.archive_name(store.resolve_zone("common_mp").expect("common_mp resolves").0);
+    assert_eq!(atlas::ifs::ifs_version(&resolved), Some(newest), "{names:?} -> {resolved}");
+    let bytes = store.zone_bytes("common_mp").expect("common_mp in the ff archives");
+    let key = export::find_key(&root).expect("archive key");
+    let opened = atlas::zone::fastfile::open_bytes(&bytes, &key).unwrap();
+    assert_eq!(opened.version, 461, "the archive holds a 3.19 zone");
+    assert!(!opened.image.is_empty());
+    let zone = Zone::from_image(opened.version, opened.image).unwrap();
+    assert!(!zone.assets.is_empty());
+}
+
+/// Discovery through `zone_files` materialises every archive zone into the cache. Enabled by `CODOL_IIPS`; the first run
+/// extracts the whole ff_*.ifs set (several GB), later runs only stat the archives.
+#[test]
+fn iips_archives_supply_zones_through_zone_files() {
+    let Some(root) = std::env::var_os("CODOL_IIPS").map(PathBuf::from) else { return };
+    let files = export::zone_files(&root);
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for p in &files {
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ff")) {
+            names.insert(p.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        }
+    }
+    assert!(names.contains("common_mp.ff"), "common_mp.ff is materialised");
+    // patch_* zones are absent from the retail build used here; the startup gfx zone is always present
+    assert!(names.contains("code_post_gfx_mp.ff"), "code_post_gfx_mp.ff is materialised");
+    assert!(names.len() >= 200, "{} zones listed", names.len());
+    let common = files.iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common_mp.ff"))).expect("common_mp.ff path");
+    assert!(common.to_string_lossy().contains("codol-zones"), "{}", common.display());
+    let key = export::find_key(&root).expect("archive key");
+    let zone = Zone::open(common, &key).unwrap();
+    assert_eq!(zone.version, 461);
+}
+
+/// Type-44 NetConstStrings of a real 3.19 zone: every pool reads, categories map to their measured slots, and the entry
+/// counts never exceed the pointer counts the assets declare.
+#[test]
+fn ncs_pools_of_a_real_319_zone_are_read() {
+    let root = std::env::var_os("CODOL_IIPS").map(PathBuf::from).or_else(|| std::env::var_os("CODOL_TEST_319").map(PathBuf::from));
+    let Some(root) = root else { return };
+    let key = export::find_key(&root).expect("archive key");
+    // map zones carry the per-level mdl/vfx pools; fall back to whatever zone has type-44 assets
+    let mut candidates: Vec<PathBuf> = ["mp_nuked", "mp_coliseum", "mp_raid", "common_mp", "code_post_gfx_mp"]
+        .iter()
+        .filter_map(|n| export::zone_files(&root).into_iter().find(|p| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(&format!("{n}.ff")))))
+        .collect();
+    if candidates.is_empty() {
+        candidates = export::zone_files(&root);
+    }
+    let mut checked = 0;
+    for path in candidates {
+        let Ok(zone) = Zone::open(&path, &key) else { continue };
+        let assets: Vec<(u32, usize, usize)> = zone
+            .assets
+            .iter()
+            .filter(|a| a.asset_type == atlas::zone::ncs::TYPE_NETCONSTSTRINGS)
+            .map(|a| (u32::from_le_bytes(zone.data[a.start + 4..a.start + 8].try_into().unwrap()), a.start, a.extent))
+            .collect();
+        if assets.is_empty() {
+            continue;
+        }
+        let ncs = atlas::zone::ncs::read(&zone).unwrap();
+        println!("{}: {} type-44 assets, {} pools, {} entries, {} unresolved, {} malformed", path.file_name().unwrap().to_string_lossy(), assets.len(), ncs.assets, ncs.total_entries(), ncs.unresolved, ncs.malformed);
+        assert_eq!(ncs.assets, assets.len(), "every well-formed asset read");
+        assert_eq!(ncs.malformed, 0);
+        let mut declared = [0usize; atlas::zone::ncs::LAYOUT.len()];
+        for (cat, start, extent) in &assets {
+            let count = u32::from_le_bytes(zone.data[*start + 12..*start + 16].try_into().unwrap()) as usize;
+            let strings_ptr = u32::from_le_bytes(zone.data[*start + 16..*start + 20].try_into().unwrap());
+            if strings_ptr == u32::MAX && (*extent as u32) >= 20 {
+                if let Some(d) = declared.get_mut(*cat as usize) {
+                    *d += count;
+                }
+            }
+        }
+        for (i, declared) in declared.iter().enumerate() {
+            assert!(ncs.category(i).entries.len() <= *declared, "category {i}: {} entries from {declared} pointers", ncs.category(i).entries.len());
+            for (pos, _) in ncs.category(i).names().enumerate() {
+                if let Some(slot) = ncs.configstring_index(i, pos) {
+                    assert!(slot < atlas::zone::ncs::CONFIGSTRING_COUNT);
+                }
+            }
+        }
+        assert!(ncs.categories.iter().any(|c| !c.entries.is_empty()), "the zone has names");
+        checked += 1;
+        break;
+    }
+    assert!(checked > 0, "no zone with type-44 assets among the candidates");
+}
+
+/// A 3.19 zone re-emitted through the converter keeps its NetConstStrings numbering: the names the source pools hold are in
+/// the target's `ncs_*` lists too, and the target pool reads without malformed assets. Gate: `CODOL_IIPS`.
+#[test]
+fn a_319_zone_retargets_with_its_netconst_names() {
+    use atlas::zone::convert_cli::{self, Fmt};
+    let Some(root) = std::env::var_os("CODOL_IIPS").map(PathBuf::from) else { return };
+    let Some(path) = export::zone_files(&root).into_iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mp_nuked.ff"))) else { return };
+    let key = export::find_key(&root).expect("archive key");
+    let source = Zone::open(&path, &key).unwrap();
+    let source_pools = atlas::zone::ncs::read(&source).unwrap();
+    let source_mdl: Vec<String> = source_pools.category(0).names().map(str::to_string).collect();
+    assert!(!source_mdl.is_empty(), "mp_nuked carries model pools");
+    let input = convert_cli::open_input(&path, Some(&root)).unwrap();
+    let previous = atlas::zone::convert_zone::target_version();
+    atlas::zone::convert_zone::set_target_version(atlas::zone::fastfile::VERSION_319);
+    let converted = convert_cli::convert(input, Fmt::Codol);
+    atlas::zone::convert_zone::set_target_version(previous);
+    let (out, steps) = converted.unwrap();
+    assert_eq!(steps.len(), 1, "one retarget hop");
+    assert_eq!(out.version, atlas::zone::fastfile::VERSION_319);
+    let target = Zone::from_image(out.version, out.image.clone()).unwrap();
+    let target_pools = atlas::zone::ncs::read(&target).unwrap();
+    assert_eq!(target_pools.malformed, 0);
+    let target_mdl: Vec<&str> = target_pools.category(0).names().collect();
+    let missing: Vec<&String> = source_mdl.iter().filter(|n| !target_mdl.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
+    assert!(missing.is_empty(), "{} source model names missing from the target pool, e.g. {:?}", missing.len(), &missing[..missing.len().min(3)]);
+}
+
+/// Type-42 addon map entities of a real co-op zone: the zone has no collision map, its entities come from the addon record,
+/// and there is no save path (the writer refuses it). Gate: `CODOL_IIPS`; prints a skip when the install ships no such zone.
+#[test]
+fn addon_map_entities_of_a_real_coop_zone_load_without_a_save_path() {
+    let Some(root) = std::env::var_os("CODOL_IIPS").map(PathBuf::from) else { return };
+    let Some(store) = atlas::ifs::IfsStore::shared(&root) else { return };
+    let key = export::find_key(&root).expect("archive key");
+    let coop: Vec<String> = store
+        .zone_entries()
+        .into_iter()
+        .map(|(_, _, zone)| zone)
+        .filter(|z| z.starts_with("coop_") && !z.ends_with("_const") && !z.ends_with("_load"))
+        .collect();
+    let mut entity_only = 0;
+    for name in &coop {
+        let Some(path) = store.ensure_zone_file(name) else { continue };
+        let Ok(zone) = Zone::open(&path, &key) else { continue };
+        if !zone.assets.iter().any(|a| a.asset_type == atlas::zone::addon::TYPE) {
+            continue;
+        }
+        let Ok(map) = atlas::zone::mapsrc::read(&zone, name) else { continue };
+        if map.collision {
+            continue;
+        }
+        entity_only += 1;
+        println!(
+            "{}: {} entities from {} type-42 record(s), collision map absent; reports {:?}",
+            path.file_name().unwrap().to_string_lossy(),
+            map.entities.len(),
+            zone.assets.iter().filter(|a| a.asset_type == atlas::zone::addon::TYPE).count(),
+            map.report
+        );
+        assert!(!map.entities.is_empty(), "{name}: an entity-only zone still lists its entities");
+        assert!(map.entities.iter().any(|e| e.get("classname").is_some()), "{name}: entities carry classnames");
+        assert!(map.world.is_empty() && map.models.is_empty(), "{name}: no collision content in an addon zone");
+        let mut edit = atlas::zone::mapedit::MapEdit::open(&path, &key).expect("the editor opens an addon zone");
+        assert!(edit.read_only(), "{name}: no save path");
+        let out = std::env::temp_dir().join(format!("atlas-addon-save-{}.ff", std::process::id()));
+        let err = edit.save(&out).unwrap_err();
+        assert!(err.to_string().contains("type-42"), "{name}: {err:#}");
+        assert!(!out.exists(), "{name}: a refused save writes nothing");
+        break;
+    }
+    if entity_only == 0 {
+        println!("skip: {} coop zones checked but none is an entity-only type-42 addon zone in this install", coop.len());
+    }
+}
+
+/// The gfx zone and a common zone replay to the end: `code_post_gfx_mp` carries the 3.19 MarketplaceData record (type 45,
+/// stepped over by its extent) and `common_mp` exercises the 3.19 weapon-attachment string types. Prints the end position so a
+/// loader regression shows where the walk stopped. Gate: `CODOL_IIPS`.
+#[test]
+fn iips_zones_replay_to_the_end_after_type_45_and_43() {
+    let Some(root) = std::env::var_os("CODOL_IIPS").map(PathBuf::from) else { return };
+    let key = export::find_key(&root).expect("archive key");
+    for name in ["code_post_gfx_mp.ff", "common_mp.ff", "mp_nuked.ff"] {
+        let Some(path) = export::zone_files(&root).into_iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name))) else {
+            println!("skip: {name} is not in this install");
+            continue;
+        };
+        let zone = Zone::open(&path, &key).unwrap();
+        let mut r = atlas::zone::replay::Replay::new(&zone).unwrap();
+        for (i, a) in zone.assets.iter().enumerate() {
+            if let Err(f) = r.replay_asset(&zone, i) {
+                panic!("{name}: asset {i} type {} extent {}: {} at {:#x}", a.asset_type, a.extent, f.what, f.at);
+            }
+        }
+        assert_eq!(r.source_position(), zone.data.len(), "{name}: the walk ends at the end of the image");
+        println!("{name}: {} assets, walk ends at {:#x}", zone.assets.len(), r.source_position());
+    }
+}

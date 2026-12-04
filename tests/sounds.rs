@@ -55,3 +55,27 @@ fn other_games_are_refused_with_a_reason() {
     assert!(e.contains("sabs") || e.contains("sounds are read"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Loaded sounds of materialised `.ifs` zones: the cache lives outside the game folder, so the install root has to supply the
+/// archive key. Gate: `CODOL_IIPS`.
+#[test]
+fn iips_zone_sounds_read_with_the_install_root() {
+    let Some(root) = std::env::var_os("CODOL_IIPS").map(PathBuf::from) else { return };
+    let Some(store) = atlas::ifs::IfsStore::shared(&root) else { return };
+    let mut seen = 0;
+    for name in ["mp_nuked", "common_mp", "mp_raid", "mp_coliseum"] {
+        let Some(path) = store.ensure_zone_file(name) else { continue };
+        let list = sound::read_zone_with_root(&path, Some(&root)).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        for s in list.iter().take(20) {
+            assert!(!s.name.is_empty(), "{name}: an unnamed loaded sound");
+            if let Some(pcm) = s.pcm16() {
+                assert!(!pcm.is_empty(), "{name}: {} does not decode", s.name);
+            }
+        }
+        seen += list.len();
+        if seen > 40 {
+            break;
+        }
+    }
+    println!("{seen} loaded sounds from IFS zones under {}", root.display());
+}

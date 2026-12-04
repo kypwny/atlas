@@ -221,7 +221,7 @@ impl App {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let r = match src {
-                SoundSource::Zone(path) => sound::read_zone(&path),
+                SoundSource::Zone(path) => sound::read_zone_with_root(&path, root.as_deref()),
                 SoundSource::Iwd(path) => sound::read_iwd(&path),
                 SoundSource::Sab(path) => sound::read_sab(&path, root.as_deref()),
                 SoundSource::Ifs(root) => sound::read_ifs(&root),

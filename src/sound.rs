@@ -260,6 +260,13 @@ pub fn can_read_zone_path(path: &Path) -> bool {
 
 /// Reads every loaded sound of a zone file (Call of Duty 4, Modern Warfare 2, Modern Warfare 3, Call of Duty Online, or NX1).
 pub fn read_zone(path: &Path) -> Result<Vec<Sound>> {
+    read_zone_with_root(path, None)
+}
+
+/// [`read_zone`] with the installation the zone belongs to. A CoDOL zone materialised into the cache
+/// (`codol-zones/<name>.ff`) is not under the game folder, so its archive key is looked up in `root` instead of next to the
+/// file; `None` keeps the search next to the zone for loose installations.
+pub fn read_zone_with_root(path: &Path, root: Option<&Path>) -> Result<Vec<Sound>> {
     let mut magic = [0u8; 4];
     if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && &magic == b"NXff" {
         return crate::zone::iw_assets::read_nx1_sounds(path);
@@ -273,9 +280,12 @@ pub fn read_zone(path: &Path) -> Result<Vec<Sound>> {
     }
     if peek.family == Family::Iw && matches!(peek.version, fastfile::VERSION_C1 | fastfile::VERSION_QA | fastfile::VERSION_319) {
         let dir = path.parent().unwrap_or(path);
-        let key = crate::zone::export::find_key(dir)
-            .or_else(|_| crate::zone::export::find_key(dir.parent().unwrap_or(dir)))
-            .or_else(|_| crate::zone::export::find_key(dir.parent().and_then(|p| p.parent()).unwrap_or(dir)))?;
+        let key = root
+            .and_then(|r| crate::zone::export::find_key(r).ok())
+            .or_else(|| crate::zone::export::find_key(dir).ok())
+            .or_else(|| crate::zone::export::find_key(dir.parent().unwrap_or(dir)).ok())
+            .or_else(|| crate::zone::export::find_key(dir.parent().and_then(|p| p.parent()).unwrap_or(dir)).ok())
+            .context("no executable or c1_keys.bin with the archive key was found for this zone")?;
         let z = crate::zone::Zone::open_shared(path, &key)?;
         let zone = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         return Ok(crate::zone::export::zone_loaded_sounds(&z, &zone));

@@ -78,7 +78,8 @@ pub struct MapEdit {
 }
 
 impl MapEdit {
-    /// Opens a zone's map source for editing. Fails when the zone has no collision map in the CoDOL layout.
+    /// Opens a zone's map source for editing. A zone without a collision map still opens when its type-42 addon record has
+    /// entity text; [`Self::read_only`] is then true and [`Self::save`] refuses it.
     pub fn open(path: &Path, key: &fastfile::ArchiveKey) -> Result<MapEdit> {
         let opened = fastfile::open(path, key)?;
         let zone = Zone::from_image(opened.version, opened.image)?;
@@ -98,6 +99,12 @@ impl MapEdit {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether this zone can be written back. A type-42 addon zone holds only entity text, so the editor shows it but
+    /// [`Self::save`] refuses it.
+    pub fn read_only(&self) -> bool {
+        !self.map.collision
     }
 
     pub fn zone(&self) -> &Zone {

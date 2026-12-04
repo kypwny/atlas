@@ -149,6 +149,7 @@ fn hop(from: Fmt, to: Fmt) -> Option<HopFn> {
     match (from, to) {
         (a, b) if a == b && a != Fmt::Codol => Some(same_game),
         (Fmt::Iw4, Fmt::Codol) => Some(iw4_to_codol),
+        (Fmt::Codol, Fmt::Codol) => Some(super::convert_from_codol::codol_retarget),
         (Fmt::Codol, Fmt::Iw4) => Some(super::convert_from_codol::codol_to_iw4),
         (Fmt::Iw3, Fmt::Iw4) => Some(super::convert_iw3::iw3_to_iw4),
         (Fmt::Iw4, Fmt::Iw3) => Some(super::convert_iw3::iw4_to_iw3),
@@ -160,9 +161,14 @@ fn hop(from: Fmt, to: Fmt) -> Option<HopFn> {
 }
 
 fn iw4_to_codol(input: &Input) -> Result<HopOut> {
+    iw4_to_codol_with_pools(input, None)
+}
+
+/// The IW4 -> Call of Duty Online hop, with the strings of the zone the chain started from (`ncs`) merged into the 319 lists.
+pub(crate) fn iw4_to_codol_with_pools(input: &Input, ncs: Option<&super::ncs::Ncs>) -> Result<HopOut> {
     let z = input.zone_image();
     let stock = super::convert_walk::ZoneImage { name: z.name, image: z.image, block_sizes: z.block_sizes };
-    let c = convert_zone::convert_image(&stock)?;
+    let c = convert_zone::convert_image_with_ncs(&stock, ncs)?;
     Ok(HopOut { image: c.image, stats: c.stats, nulled: c.nulled, warnings: c.warnings, assets: c.assets, canon: Vec::new() })
 }
 

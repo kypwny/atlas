@@ -66,6 +66,18 @@ rustup target add i686-pc-windows-msvc
 cd tools/ifs_helper && cargo build --release --target i686-pc-windows-msvc
 ```
 
+On a retail Call of Duty Online installation the zones, models, images and sounds live inside `IIPS/IIPSDownload/ff_*.ifs`.
+Atlas lists the zones through the helper and materialises each `.ff` into its cache (`codol-zones/`) the first time the zone list
+is built; later runs read the cached files and do not open the archives again. The maps tab, the command line and the map editor
+all take those cached files by zone name.
+
+Environment variables:
+
+- `CODOL_IIPS` — a retail 3.19 install whose zones are read from `ff_*.ifs` (the gated integration tests use this too).
+- `CODOL_TEST_GAME` — a QA 3.3.3.3 install for the gated zone tests.
+- `CODOL_TEST_319` — a 3.19 install for the gated zone, effect and map-editing tests.
+- `CODOL_IFS_HELPER` — path to `ifs_helper.exe` when it is not next to `atlas.exe`.
+
 > [!WARNING]
 > Call of Duty HQ needs `oo2core_8_win64.dll` from the game's own folder. atlas doesn't ship it.
 
