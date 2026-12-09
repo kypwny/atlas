@@ -1,12 +1,12 @@
 <div align="center">
 
+<img src="assets/logo/atlas.png" alt="atlas" width="180">
+
 # atlas
 
 Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com/dtzxporter/cast) for Blender, and edit zones.
 
-![the Monkey King amusement park map in the Maps tab](docs/images/preview.png)
-
-![an AK-47 viewmodel in the Models tab](docs/images/preview-model.png)
+![Atlas showcase gallery: Call of Duty Online 3.19 maps, map editor, models, images, effects and sounds](docs/images/showcase.gif)
 
 **Models, animations and maps export to [Cast](https://github.com/dtzxporter/cast) and import into Blender.**
 
