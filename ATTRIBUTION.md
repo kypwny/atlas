@@ -23,7 +23,7 @@ property of their owners. Not affiliated with Tencent, Activision or Treyarch.
 - **Cast** by dtzxporter (MIT, https://github.com/dtzxporter/cast): the Cast format description behind `src/export/cast.rs`; `tools/blender_cast_check.py` runs it headless.
 - **Hyde** by EthanC and **Jekyll** (MIT): what the data tables export (`src/data.rs`).
 - **Greyhound** (Scobalula) and **WraithXArchon** (DTZxPorter), both GPL-3.0: the loaded sound record and the WAV, FLAC and ADPCM header values used by `src/sound.rs`.
-- **Black Ops II Sound Studio** by master131 (MIT): the Black Ops II sound bank layout (not read yet).
+- **Black Ops II Sound Studio** by master131 (MIT): the Black Ops II `.sabs`/`.sabl` sound bank layout (`src/sab.rs`).
 - **Saluki** by echo000 and dest1yo (https://github.com/echo000/saluki-releases): the feature set that the search words, image export options, material export, model units and bake, export marks and camera controls follow. Its README and guide were read only.
 - **IW4 Studio / IW4 Radiant** by Jacob Schroeder (MIT, https://github.com/jacob-schroeder/IW4Studio): the interaction design of the map editor — one undo step per gesture, screen-space picking of placed objects, translate handles, and the staged save. No code copied.
 - **phil81334**'s WaW tool family (GPL-3.0): the idea and feature set of the image browser. No code copied.
@@ -41,4 +41,4 @@ installed executable (never run). Every CoDOL-side value in the zone converters 
 
 ## Built with
 
-egui/eframe, wgpu, rodio, glam, bytemuck, pollster, rsa, aes, sha2, flate2, `image`, `zip`, `rfd`, `dirs`, `anyhow` (MIT or Apache-2.0).
+egui/eframe, wgpu, rodio, glam, bytemuck, pollster, rsa, aes, sha2, flate2, lz4_flex, encoding_rs, serde_json, `image`, `zip`, `rfd`, `dirs`, `anyhow`, `claxon`, `flacenc`, `lewton`, `ogg`, `rusty_vorbis`, `opus-pure`, `winresource` (MIT, Apache-2.0, or BSD-3-Clause).

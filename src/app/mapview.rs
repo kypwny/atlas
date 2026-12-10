@@ -1,5 +1,5 @@
-//! The map view: the world geometry of a zone (CoD4, stock Modern Warfare 2, Modern Warfare 3,
-//! Call of Duty Online, Black Ops II or the NX1 build) in the 3D viewer, a surface per material.
+//! The map view: the world geometry of a zone (CoD4, WaW, Modern Warfare 2, Black Ops, Modern Warfare 3,
+//! Call of Duty Online, Black Ops II, NX1, Ghosts and Infinite Warfare) in the 3D viewer, a surface per material.
 
 use super::App;
 use crate::export::t6::ImageStore as T6ImageStore;

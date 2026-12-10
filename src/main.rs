@@ -14,7 +14,9 @@ atlas - the Call of Duty asset workbench
 usage:
   atlas [GAME_FOLDER]                     open the browser
   atlas --selftest GAME_FOLDER            decode every image, report problems
+  atlas --zone2map GAME_FOLDER ZONE.ff OUT.map             the collision brushes, brush entities, static models and entities of a CoDOL map as a Radiant .map
   atlas --map2zone GAME_FOLDER ZONE.ff EDITED.map OUT.ff   writes the edits of a .map made by --zone2map into the zone: entities, static model placement and added or deleted static models (a structural model change is staged before other edits; --rebuild-bsp builds the BSP again, terrain collision kept; --render-new-brushes also draws new and moved brushes as GfxWorld surfaces)
+  atlas --zoneaudit GAME_FOLDER                            walks every CoDOL zone and reports the first asset each one cannot read, by type and extent
   atlas --terrain2obj GAME_FOLDER ZONE.ff OUT.obj          the terrain collision of a CoDOL map as a Wavefront OBJ
   atlas --unzone GAME_FOLDER ZONE.ff OUT_DIR   every asset of a CoDOL zone as a file (map entities and raw files also as text)
   atlas --buildzone GAME_FOLDER DIR OUT.ff [--signed]   builds the zone again from those files: edited text replaces its asset, a deleted file removes it
@@ -47,7 +49,7 @@ usage:
   atlas --buildindex GAME_FOLDER OUT.tsv  find the key and zones in a game folder and write the model index
   atlas --dumpshaders KEY OUT_DIR ZONE.ff...  write every inline shader program as a file
   atlas --roundtrip GAME_FOLDER           read and rewrite every image, compare with the originals
-  atlas --convertzone SRC.ff --to iw3|iw4|iw5|codol [GAME_FOLDER] OUT.ff   convert a zone between games of the Infinity Ward family through stock IW4 (`check` instead of OUT.ff writes nothing)
+  atlas --convertzone SRC.ff --to iw3|iw4|iw5|codol [GAME_FOLDER] OUT.ff   convert a zone between games of the Infinity Ward family through stock IW4 (`--convertzone check SRC.ff --to GAME` writes nothing)
   atlas --convertzone MW2_ZONE.ff GAME_FOLDER OUT.ff   MW2 to Call of Duty Online (the original form)
   atlas --exportmap SRC.ff --to iw3|iw4|iw5|codol OUT_DIR [--name MAP] [--signed] [--game-folder FOLDER] [--no-const] [--dry-run] [--force]
                                                       convert a map zone to the game and write a package under OUT_DIR in the layout that game loads custom maps from,
@@ -66,6 +68,10 @@ usage:
   atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter TEXT] [--format wav|flac|ogg]   loaded zone sounds, plus streamed .iwd/.pk3/.sabs sounds for a folder (search words: length:>2 rate:44100 !name)
   atlas --sabinfo GAME_FOLDER|FILE.sabs   list sound bank entries (stream_key, codec, rate, size)
   atlas --iw6info FILE.ff...   open Call of Duty: Ghosts (v565) fastfiles, print image size, script strings and asset counts
+  atlas --iw7info FILE.ff...   open Call of Duty: Infinite Warfare fastfiles and summarise their containers
+  atlas --iw7dump FILE.ff OUT.bin   decompress an Infinite Warfare fastfile image to OUT.bin
+  atlas --s1info FILE.ff...    open Advanced Warfare / Modern Warfare Remastered (`S1ff0100`/`S1ffu100`) fastfiles
+  atlas --s1dump FILE.ff OUT.bin   decompress an S1/H1 fastfile image to OUT.bin
   atlas --exportmovies GAME_FOLDER OUT_DIR   discover and export .bik/.bk2 movies and movies.json manifest
   atlas --techset FILE.cso...   reflect DXBC shader blobs ($Globals constant buffer and texture bindings as JSON)
   atlas --hashpkg GAME_FOLDER [HASH|NAME...]   list hash_pkg/*.cdb databases and resolve hashes (BO7/MW19+/Vanguard/WZM name lookup)
@@ -73,7 +79,7 @@ usage:
   atlas --fxdump GAME_FOLDER ZONE.ff [NAME_PART]   the effects of a Call of Duty Online zone, element by element (spawn, life, velocity and visual samples)
   atlas --fxrender GAME_FOLDER ZONE.ff EFFECT OUT.png [--at MS,MS,...] [--size W,H] [--dist D] [--forward x|up] [--index MODEL_INDEX.tsv] [--no-images]
                                           play an effect without a window and write the frames at the given times side by side
-  atlas --t6export ZONE.ff|FOLDER OUT_DIR [--format cast|obj] [--lod N] [--name FILTER]   export every xmodel of a Black Ops II zone (LOD 0 by default)
+  atlas --t6export ZONE.ff|FOLDER OUT_DIR [--format cast|obj|sa] [--lod N] [--name FILTER] [--anims [FILTER]] [--images] [--ipak DIR]   export Black Ops II xmodels (LOD 0 by default), animations and IPAK textures
   atlas --t6unzone ZONE.ff OUT_DIR        a Black Ops II zone as files: raw files, script trees, localize entries, string tables (CSV)
   atlas --t6buildzone DIR OUT.ff [--keep-signature]   builds the zone from those files: changed files replace their asset, deleted files and rows remove it;
                                                       unsigned (the name of OUT is the cipher name), the stream is checked with the walker

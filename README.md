@@ -67,16 +67,17 @@ cd tools/ifs_helper && cargo build --release --target i686-pc-windows-msvc
 ```
 
 On a retail Call of Duty Online installation the zones, models, images and sounds live inside `IIPS/IIPSDownload/ff_*.ifs`.
-Atlas lists the zones through the helper and materialises each `.ff` into its cache (`codol-zones/`) the first time the zone list
+Atlas lists the zones through the helper and materialises each `.ff` into its user cache folder (`<cache>/atlas/codol-zones/`, overridable with `ATLAS_CACHE`) the first time the zone list
 is built; later runs read the cached files and do not open the archives again. The maps tab, the command line and the map editor
 all take those cached files by zone name.
 
 Environment variables:
 
-- `CODOL_IIPS` — a retail 3.19 install whose zones are read from `ff_*.ifs` (the gated integration tests use this too).
-- `CODOL_TEST_GAME` — a QA 3.3.3.3 install for the gated zone tests.
-- `CODOL_TEST_319` — a 3.19 install for the gated zone, effect and map-editing tests.
+- `ATLAS_CACHE` — overrides the user cache folder (used for `.ifs` scan and `codol-zones/` caches).
 - `CODOL_IFS_HELPER` — path to `ifs_helper.exe` when it is not next to `atlas.exe`.
+- `CODOL_TEST_GAME` — a QA 3.3.3.3 install for the gated zone tests.
+- `CODOL_TEST_319` — a 3.19 install for the gated zone, effect, `.ifs` and map-editing tests.
+- `CODOL_TEST_QA` / `CODOL_TEST_MW2` / `CODOL_TEST_MWR` / `CODOL_TEST_IW7` / `CODOL_TEST_HQ` — optional game installs for gated integration tests.
 
 > [!WARNING]
 > Call of Duty HQ needs `oo2core_8_win64.dll` from the game's own folder. atlas doesn't ship it.
@@ -104,9 +105,18 @@ Black Ops II writes each animation as its own `xanim/<name>.cast`. Import the mo
 atlas --t6export ZONE.ff OUT_DIR --format cast --anims "pb_stand_*" --images --ipak IPAK_DIR
 ```
 
+### Export a weapon bundle
+
+```text
+atlas --exportweapon GAME_OR_ZONE WEAPON|PATTERN OUT_DIR [--preset cast|bo3|oat|all] [--with-hands MODEL] [--gdt]
+atlas --exportweapon GAME_OR_ZONE --list
+```
+
+Exports a weapon's viewmodels, worldmodels, animations (with notetracks), textures, sound aliases and audio, `weapon.json`, and an optional `.gdt`.
+
 ### Effects
 
-Effects tab, pick a Call of Duty Online zone, click an effect to play it. `common_mp` is read with it, for the materials and the effects it starts. R restarts; Repeat plays it again a second after it ends. Ground gives a floor that debris and sparks bounce on and that starts impact effects. Forward picks where the effect points: up (how map and impact effects play) or +X (how `playfx` without a direction plays it, used by most destructible props).
+Effects tab, pick a zone (CoD4, WaW, MW2, BO1, MW3, BO2, CoD Online, Ghosts or Infinite Warfare), click an effect to play it. `common_mp` / `common` is read with it, for the materials and the effects it starts. R restarts; Repeat plays it again a second after it ends. Ground gives a floor that debris and sparks bounce on and that starts impact effects. Forward picks where the effect points: up (how map and impact effects play) or +X (how `playfx` without a direction plays it, used by most destructible props).
 
 ```text
 atlas --fxdump GAME_FOLDER ZONE.ff [NAME_PART]
@@ -117,17 +127,25 @@ Not drawn like the game: no lighting or distance fades, the game's own random nu
 
 ### Sounds
 
-Sounds tab, pick a zone, click a sound to play it. Space plays or stops, Up and Down audition, E exports, Ctrl+C copies the name. Search takes `length:>2`, `rate:44100`, `channels:2`, `!word`.
+Sounds tab, pick a zone or sound bank, click a sound to play it. Space plays or stops, Up and Down audition, E exports, Ctrl+C copies the name. Search takes `length:>2`, `rate:44100`, `channels:2`, `!word`.
 
 ```text
-atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter "length:>1 !amb"]
+atlas --exportsound GAME_FOLDER|ZONE.ff OUT_DIR [--filter "length:>1 !amb"] [--format wav|flac|ogg]
+atlas --sabinfo GAME_FOLDER|FILE.sabs
 ```
 
-Sounds come from the zone files, not from a running game. Streamed sounds (`.iwd`) and Black Ops II sound banks are not read yet. PCM and Microsoft/IMA ADPCM play and export as WAV; other codecs export as the bare data.
+Reads loaded zone sounds, streamed `.iwd`/`.pk3` audio, `.sabs`/`.sabl` sound banks, and CoD Online `.ifs` audio without a running game. PCM, Microsoft/IMA ADPCM, FLAC, Ogg Vorbis and Opus decode for playback and export as WAV, FLAC or OGG; other codecs export as the bare data.
 
-### Look at a map
+### Look at and edit a map
 
 Maps tab, pick a zone, View map. Drag rotates, right-drag pans, wheel zooms, Shift for fine. The Lights box shows the sun and the omni, spot and hero lights. Map viewing supports Call of Duty 4, World at War, Modern Warfare 2 (PC), Black Ops, Modern Warfare 3, Call of Duty Online (all builds), Black Ops II, Future Warfare (NX1), Ghosts (IW6) and Infinite Warfare (IW7).
+
+For Call of Duty Online maps, the map view also supports selecting static models and entities, Move/Rotate/Scale world-axis gizmo edits with grid snapping, adding/deleting static models and entities, undo/redo, and saving changes back to a `.ff` zone. The same round-trip is available from the command line via Radiant `.map` files:
+
+```text
+atlas --zone2map GAME_FOLDER ZONE.ff OUT.map
+atlas --map2zone GAME_FOLDER ZONE.ff EDITED.map OUT.ff [--rebuild-bsp] [--render-new-brushes]
+```
 
 ### Edit a raw file or string table
 

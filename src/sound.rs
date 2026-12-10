@@ -1,10 +1,11 @@
-//! Sounds: the loaded sounds of Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 zones, read from the zone files alone (no
-//! running game), written as WAV and decoded to PCM for playback.
+//! Sounds: loaded zone sounds (CoD4, WaW, MW2, BO1, MW3, CoD Online, NX1, Ghosts, Infinite Warfare),
+//! streamed `.iwd`/`.pk3` audio, `.sabs`/`.sabl` sound banks, and CoD Online `.ifs` audio, read offline
+//! without a running game, decoded to PCM for playback and exported as WAV, FLAC or OGG.
 //!
-//! A loaded sound is a name and a Miles sound: a wave format (tag, channels, rate, bits, block size), the data length and the
-//! data. CoD4 and MW2 keep it as an `AILSOUNDINFO` (the tag is a plain int), MW3 as the fields of a `WAVEFORMATEX`. The member
-//! offsets come from the zone schemas, so this reads the three games with one routine. Streamed sounds (`.iwd`) and Black Ops II
-//! sound banks are not read here.
+//! A loaded Miles sound carries a wave format (tag, channels, rate, bits, block size), data length and payload.
+//! CoD4 and MW2 keep it as an `AILSOUNDINFO` (the tag is a plain int), MW3 as the fields of a `WAVEFORMATEX`.
+//! Member offsets come from the zone schemas, while Ghosts (`soundfile*.pak`), Infinite Warfare and BO2/BO3
+//! sound banks are read via `sab` and decoded through `codecs`.
 
 use crate::zone::fastfile::{self, Family, Peek};
 use crate::zone::schema_walk::{Game, View, ZoneImage, walk_with};

@@ -1,4 +1,5 @@
-//! The Effects tab: the effects of a Call of Duty Online zone, listed and played in the 3D viewer.
+//! The Effects tab: the effects of a zone (CoD4, WaW, MW2, BO1, MW3, BO2, CoD Online, Ghosts and Infinite Warfare),
+//! listed and played in the 3D viewer.
 //!
 //! Picking a zone reads its effects together with those of `common_mp` (most effects draw materials that zone loads, and many
 //! start effects defined there). The player is `fx::sim`; what it does not do is listed there.
