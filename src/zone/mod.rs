@@ -43,6 +43,7 @@ pub mod s2;
 pub mod export_map;
 pub mod mapsrc;
 pub mod mapscene;
+pub mod spatial;
 pub mod ncs;
 pub mod mapwrite;
 pub mod mapedit;

@@ -1043,6 +1043,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         Some("add-source") => cli_add_source(&args[1..]),
         Some("add-target") => cli_add_target(&args[1..]),
         Some("build") => cli_build(&args[1..]),
+        Some("lint-gsc") => cli_lint_gsc(&args[1..]),
         Some("export") => cli_export(&args[1..]),
         Some("import") => cli_import(&args[1..]),
         _ => bail!(
@@ -1050,6 +1051,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
              atlas --project init DIR [--name NAME] [--target codol-3.19|codol-qa|iw3|iw4|iw5|t6] [--base-game PATH] [--stage-dir PATH]\n  \
              atlas --project info [DIR]\n  \
              atlas --project check [DIR]\n  \
+             atlas --project lint-gsc [DIR]\n  \
              atlas --project add-source [DIR] ID GAME PATH\n  \
              atlas --project add-target [DIR] NAME [--kind mod|map|pack] [--manifest PATH] [--map PATH] [--base-zone ZONE] [--iwd]\n  \
              atlas --project build [DIR] [TARGET|--all] [--stage] [--dry-run]\n  \
@@ -1057,6 +1059,35 @@ pub fn run_cli(args: &[String]) -> Result<()> {
              atlas --project import IN.atlasproj DEST_DIR [--force]"
         ),
     }
+}
+
+fn cli_lint_gsc(args: &[String]) -> Result<()> {
+    let ws = open_or_discover(args.first().map(String::as_str))?;
+    let raw_dir = ws.resolve(&ws.project.paths.raw);
+    let dialect = crate::gsc::GscDialect::from_target(ws.project.target);
+    let mut reports = crate::gsc::lint_directory(&raw_dir, dialect);
+    let search_roots = vec![raw_dir.clone()];
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+    for r in &mut reports {
+        crate::gsc::validate_includes(r, &search_roots);
+        total_errors += r.errors();
+        total_warnings += r.warnings();
+        for d in &r.diagnostics {
+            eprintln!("[{}] {}:{}:{}: {}", d.severity.tag(), d.file.display(), d.line, d.col, d.message);
+        }
+    }
+    println!(
+        "GSC lint ({}): {} file(s), {} error(s), {} warning(s)",
+        dialect.code(),
+        reports.len(),
+        total_errors,
+        total_warnings
+    );
+    if total_errors > 0 {
+        bail!("GSC lint failed with {total_errors} error(s)");
+    }
+    Ok(())
 }
 
 fn open_or_discover(dir: Option<&str>) -> Result<Workspace> {

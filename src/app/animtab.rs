@@ -428,7 +428,15 @@ struct Preview {
     looping: bool,
     speed: f32,
     frame: f32,
+    prev_frame: f32,
     posed_frame: Option<f32>,
+    apply_delta: bool,
+    blend_anim: Option<usize>,
+    blend_weight: f32,
+    attach_tag: String,
+    notetrack_map: pose::NotetrackMap,
+    notetrack_log: Vec<pose::NotetrackEvent>,
+    last_bones: Vec<pose::Xform>,
     want_scan: bool,
     want_index: bool,
     textured: bool,
@@ -465,7 +473,15 @@ impl Preview {
             looping: true,
             speed: 1.0,
             frame: 0.0,
+            prev_frame: 0.0,
             posed_frame: None,
+            apply_delta: false,
+            blend_anim: None,
+            blend_weight: 0.0,
+            attach_tag: String::new(),
+            notetrack_map: pose::NotetrackMap::default(),
+            notetrack_log: Vec::new(),
+            last_bones: Vec::new(),
         }
     }
 
@@ -479,7 +495,10 @@ impl Preview {
         self.error = None;
         self.uploaded = false;
         self.frame = 0.0;
+        self.prev_frame = 0.0;
         self.posed_frame = None;
+        self.notetrack_log.clear();
+        self.last_bones.clear();
         self.tex_requested.clear();
     }
 
@@ -599,8 +618,11 @@ impl App {
             pv.cand_key = index_key;
         }
         let anim = sel.and_then(|i| anims.get(i)).and_then(|e| e.anim.as_ref().ok());
+        let blend_target = pv.blend_anim.and_then(|i| anims.get(i)).and_then(|e| e.anim.as_ref().ok());
         if pv.compat_for != sel {
             pv.compat_for = sel;
+            pv.notetrack_log.clear();
+            pv.prev_frame = 0.0;
             pv.find_compatible(anim);
             if pv.chosen.is_none() {
                 if let Some(best) = pv.compat.first().filter(|m| m.strong) {
@@ -687,6 +709,9 @@ impl App {
                 pv.playing = !pv.playing;
             }
             ui.checkbox(&mut pv.looping, "Loop");
+            if ui.checkbox(&mut pv.apply_delta, "Root motion").on_hover_text("Apply anim.delta displacement on the reference grid").changed() {
+                pv.posed_frame = None;
+            }
             if ui.checkbox(&mut pv.textured, "Textures").changed() {
                 pv.uploaded = false;
             }
@@ -697,12 +722,87 @@ impl App {
                 }
             }
         });
+        // Animation blend & bone-tag attachment preview controls
+        egui::CollapsingHeader::new("Blend, Tags & Notetrack Dispatch").default_open(false).show(ui, |ui| {
+            let blend_label = pv.blend_anim.and_then(|i| anims.get(i)).map(|a| a.name.as_str()).unwrap_or("None");
+            ui.horizontal(|ui| {
+                ui.label("Blend:");
+                egui::ComboBox::from_id_salt("anim_blend_combo").selected_text(blend_label).show_ui(ui, |ui| {
+                    if ui.selectable_label(pv.blend_anim.is_none(), "None").clicked() {
+                        pv.blend_anim = None;
+                        pv.blend_weight = 0.0;
+                        pv.posed_frame = None;
+                    }
+                    for (i, a) in anims.iter().enumerate().take(64) {
+                        if a.anim.is_ok() && ui.selectable_label(pv.blend_anim == Some(i), &a.name).clicked() {
+                            pv.blend_anim = Some(i);
+                            if pv.blend_weight == 0.0 {
+                                pv.blend_weight = 0.5;
+                            }
+                            pv.posed_frame = None;
+                        }
+                    }
+                });
+            });
+            if pv.blend_anim.is_some() {
+                if ui.add(egui::Slider::new(&mut pv.blend_weight, 0.0..=1.0).text("weight")).changed() {
+                    pv.posed_frame = None;
+                }
+            }
+            if let Some(m) = &pv.model {
+                ui.horizontal(|ui| {
+                    ui.label("Tag:");
+                    let selected_tag = if pv.attach_tag.is_empty() { "None" } else { pv.attach_tag.as_str() };
+                    egui::ComboBox::from_id_salt("anim_tag_combo").selected_text(selected_tag).show_ui(ui, |ui| {
+                        if ui.selectable_label(pv.attach_tag.is_empty(), "None").clicked() {
+                            pv.attach_tag.clear();
+                        }
+                        for name in &m.skel.names {
+                            if ui.selectable_label(pv.attach_tag.eq_ignore_ascii_case(name), name).clicked() {
+                                pv.attach_tag = name.clone();
+                            }
+                        }
+                    });
+                });
+                if !pv.attach_tag.is_empty() {
+                    if let Some(xf) = pose::bone_world_xform(&m.skel, &pv.last_bones, &pv.attach_tag) {
+                        ui.monospace(format!("{} pos ({:.2}, {:.2}, {:.2})", pv.attach_tag, xf.pos.x, xf.pos.y, xf.pos.z));
+                    }
+                }
+            }
+            if anim.delta.is_some() {
+                let d = pose::delta_at(anim, pv.frame);
+                ui.monospace(format!("delta ({:.2}, {:.2}, {:.2})", d.pos.x, d.pos.y, d.pos.z));
+            }
+            if !pv.notetrack_log.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Fired notetracks ({})", pv.notetrack_log.len()));
+                    if ui.small_button("Clear").clicked() {
+                        pv.notetrack_log.clear();
+                    }
+                });
+                for ev in pv.notetrack_log.iter().rev().take(6) {
+                    let mut extra = String::new();
+                    if let Some(s) = &ev.sound {
+                        extra.push_str(&format!(" sfx:{s}"));
+                    }
+                    if let Some(f) = &ev.fx {
+                        extra.push_str(&format!(" fx:{f}"));
+                    }
+                    if let Some(t) = &ev.tag {
+                        extra.push_str(&format!(" @{t}"));
+                    }
+                    ui.monospace(format!("f{:5.1} {}{extra}", ev.frame, ev.name));
+                }
+            }
+        });
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 125.0).max(40.0);
             ui.add(egui::Slider::new(&mut pv.frame, 0.0..=last.max(1.0)).fixed_decimals(1).text("frame"));
         });
         if pv.playing && pv.model.is_some() {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
+            let prev = pv.frame;
             pv.frame += dt * anim.frame_rate * pv.speed;
             if pv.frame > last {
                 if pv.looping && last > 0.0 {
@@ -712,6 +812,16 @@ impl App {
                     pv.playing = false;
                 }
             }
+            if last > 0.0 && !anim.notifies.is_empty() {
+                let hits = pose::crossed_notetracks(&anim.notifies, prev / last, pv.frame / last, pv.looping);
+                for (name, t) in hits {
+                    pv.notetrack_log.push(pv.notetrack_map.resolve(&name, t, anim.num_frames));
+                    if pv.notetrack_log.len() > 64 {
+                        pv.notetrack_log.remove(0);
+                    }
+                }
+            }
+            pv.prev_frame = prev;
             ui.ctx().request_repaint();
         }
 
@@ -742,8 +852,15 @@ impl App {
                 pv.posed_frame = None;
             }
             if pv.posed_frame != Some(pv.frame) {
-                let bones = pose::pose(&m.skel, anim, pv.frame);
+                let bones = if let Some(b) = blend_target {
+                    let b_last = (b.num_frames as f32).max(1.0);
+                    let b_frame = (pv.frame / last.max(1.0)) * b_last;
+                    pose::pose_blend(&m.skel, anim, pv.frame, b, b_frame, pv.blend_weight)
+                } else {
+                    pose::pose_with_delta(&m.skel, anim, pv.frame, pv.apply_delta)
+                };
                 pose::skin_into(&mut m.posed, &m.base, &m.weights, &m.bind, &bones);
+                pv.last_bones = bones;
                 v.update_pose(&m.posed);
                 pv.posed_frame = Some(pv.frame);
             }

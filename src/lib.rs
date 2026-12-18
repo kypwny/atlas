@@ -2,6 +2,7 @@
 
 pub mod anim;
 pub mod app;
+pub mod audio_spatial;
 pub mod bc;
 pub mod casc;
 pub mod config;
@@ -11,6 +12,7 @@ pub mod dds;
 pub mod export;
 pub mod fx;
 pub mod gameinfo;
+pub mod gsc;
 pub mod hashindex;
 pub mod hashpkg;
 pub mod imgexport;
@@ -32,6 +34,7 @@ pub mod modeltab;
 pub mod movies;
 pub mod oodle;
 pub mod pak;
+pub mod physics;
 pub mod pose;
 pub mod project;
 pub mod query;

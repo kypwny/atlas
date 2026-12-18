@@ -204,6 +204,8 @@ pub struct Player {
     /// Milliseconds since the start.
     pub time: f64,
     pub options: Options,
+    /// Optional map collision world (Rapier) for real surface bounce; falls back to `options.ground` when `None`.
+    pub collision: Option<Arc<crate::physics::CollisionWorld>>,
     /// Sounds and effects named but not found, in the order met (for the UI).
     pub events: Vec<String>,
     pub missing: Vec<String>,
@@ -211,7 +213,7 @@ pub struct Player {
 
 impl Player {
     pub fn new(lib: Arc<Library>) -> Player {
-        Player { lib, instances: Vec::new(), particles: Vec::new(), rng: Rng(0x2545_F491), next_id: 1, time: 0.0, options: Options::default(), events: Vec::new(), missing: Vec::new() }
+        Player { lib, instances: Vec::new(), particles: Vec::new(), rng: Rng(0x2545_F491), next_id: 1, time: 0.0, options: Options::default(), collision: None, events: Vec::new(), missing: Vec::new() }
     }
 
     pub fn library(&self) -> &Arc<Library> {
@@ -445,7 +447,56 @@ impl Player {
                 None => self.position(p, age.min(p.life)),
             };
             let collides = e.has(flags::USE_COLLISION) || e.has(flags::USE_MODEL_PHYSICS);
-            if let (Some(g), true) = (self.options.ground, collides) {
+            if collides && self.collision.is_some() {
+                let world = self.collision.as_ref().unwrap();
+                match &mut free {
+                    None => {
+                        let before = p.last.unwrap_or_else(|| self.position(p, (age - dt as f32).max(0.0).min(p.life)));
+                        if let Some(hit) = world.cast_segment(before, pos) {
+                            let vel = (pos - before) / (dt as f32).max(1.0);
+                            pos = hit.point + hit.normal * 0.05;
+                            if self.options.children {
+                                if let Some(n) = &e.on_impact {
+                                    spawns.push((n.clone(), Frame::pointing(pos, hit.normal), None, false));
+                                }
+                            }
+                            if e.has(flags::DIE_ON_TOUCH) {
+                                dead.push(idx);
+                            }
+                            let refl = e.reflection.at(p.rand[10]).clamp(0.0, 1.0);
+                            let vn = hit.normal * vel.dot(hit.normal);
+                            let vt = vel - vn;
+                            free = Some(Free { pos, vel: vt * 0.6 - vn * refl, rest_age: None });
+                        }
+                    }
+                    Some(f) if f.rest_age.is_none() => {
+                        let gravity = if p.gravity != 0.0 { p.gravity } else { 1.0 };
+                        let refl = e.reflection.at(p.rand[10]).clamp(0.0, 1.0);
+                        let steps = (dt / 8.0).ceil().max(1.0) as usize;
+                        let h = dt as f32 / steps as f32;
+                        for _ in 0..steps {
+                            let prev = f.pos;
+                            f.vel.z -= gravity * GRAVITY * h;
+                            let next = prev + f.vel * h;
+                            if let Some(hit) = world.cast_segment(prev, next) {
+                                f.pos = hit.point + hit.normal * 0.05;
+                                let vn = hit.normal * f.vel.dot(hit.normal);
+                                let vt = f.vel - vn;
+                                f.vel = vt * 0.6 - vn * refl;
+                                if f.vel.dot(hit.normal).abs() < 0.05 && f.vel.length() < 0.03 {
+                                    f.vel = Vec3::ZERO;
+                                    f.rest_age = Some(age);
+                                    break;
+                                }
+                            } else {
+                                f.pos = next;
+                            }
+                        }
+                        pos = f.pos;
+                    }
+                    _ => {}
+                }
+            } else if let (Some(g), true) = (self.options.ground, collides) {
                 match &mut free {
                     // first touch: from here on a ballistic flight that bounces (the element's reflection factor) and slides to rest
                     None if pos.z < g && p.origin.z >= g - 0.01 => {

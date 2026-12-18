@@ -568,6 +568,11 @@ impl MapView {
         self.preview_static(index);
     }
 
+    /// Current camera eye position in world coordinates.
+    pub(super) fn camera_pos(&self) -> glam::Vec3 {
+        self.camera.eye()
+    }
+
     /// Frames the camera around `object`'s bounds when available.
     pub(super) fn focus_object(&mut self, object: Object) {
         let Some(doc) = self.doc.as_ref() else { return };

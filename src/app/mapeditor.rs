@@ -47,6 +47,16 @@ pub(super) struct EditorState {
     transform_dragging: bool,
     /// Cached write-plan summary shown after clicking "Plan".
     pub(super) plan_summary: Option<String>,
+    /// Viewport volume visibility filters (clips, triggers, spawns, pathnodes).
+    pub(super) volume_filters: crate::zone::spatial::VolumeFilters,
+    /// Non-destructive kinematic trigger stepper preview.
+    pub(super) trigger_preview: crate::zone::spatial::TriggerPreview,
+    /// Spatial audio emitter preview controller.
+    pub(super) audio_preview: crate::audio_spatial::SpatialAudioPreview,
+    /// Interactive A* pathnode test state.
+    pub(super) nav_start: Option<usize>,
+    pub(super) nav_goal: Option<usize>,
+    pub(super) nav_summary: Option<String>,
     /// True once auto-open defaults have been applied for the current editable map.
     initialized: bool,
 }
@@ -60,6 +70,12 @@ impl EditorState {
         self.max_rows = 200;
         self.transform_dragging = false;
         self.plan_summary = None;
+        self.volume_filters = Default::default();
+        self.trigger_preview = Default::default();
+        self.audio_preview = Default::default();
+        self.nav_start = None;
+        self.nav_goal = None;
+        self.nav_summary = None;
         self.initialized = true;
     }
 
@@ -547,6 +563,120 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                             ui.label(egui::RichText::new(plan).monospace().small());
                         });
                 }
+
+                // Tier 1 & 2: Volume filters, target wiring, AI pathnode A* test, trigger stepper, spatial audio preview
+                egui::CollapsingHeader::new("Simulation & Spatial Tools")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Visibility filters").small().strong());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut mv.editor.volume_filters.show_player_clip, "Player clip");
+                            ui.checkbox(&mut mv.editor.volume_filters.show_bullet_clip, "Bullet clip");
+                            ui.checkbox(&mut mv.editor.volume_filters.show_ai_clip, "AI clip");
+                            ui.checkbox(&mut mv.editor.volume_filters.show_death_trigger, "Death");
+                            ui.checkbox(&mut mv.editor.volume_filters.show_triggers, "Triggers");
+                            ui.checkbox(&mut mv.editor.volume_filters.show_spawns, "Spawns");
+                            ui.checkbox(&mut mv.editor.volume_filters.show_pathnodes, "Pathnodes");
+                        });
+
+                        ui.separator();
+                        ui.label(egui::RichText::new("Spatial Audio Preview").small().strong());
+                        ui.horizontal(|ui| {
+                            let toggled = ui.checkbox(&mut mv.editor.audio_preview.enabled, "Enable").changed();
+                            if toggled && mv.editor.audio_preview.enabled && mv.editor.audio_preview.emitters.is_empty() {
+                                if let Some(doc) = mv.doc.as_ref() {
+                                    mv.editor.audio_preview.load_from_map(doc.source());
+                                }
+                            }
+                            if ui.small_button("Scan emitters").clicked() {
+                                if let Some(doc) = mv.doc.as_ref() {
+                                    mv.editor.audio_preview.load_from_map(doc.source());
+                                }
+                            }
+                        });
+                        if mv.editor.audio_preview.enabled {
+                            let cam_pos = mv.camera_pos();
+                            let audible = mv.editor.audio_preview.audible(cam_pos);
+                            ui.weak(format!("{} emitter(s), {} audible", mv.editor.audio_preview.emitters.len(), audible.len()));
+                            for (_, alias, gain) in audible.into_iter().take(4) {
+                                ui.monospace(format!("{alias}: {:.0}%", gain * 100.0));
+                            }
+                        }
+
+                        if let Some(doc) = mv.doc.as_ref() {
+                            let source = doc.source();
+                            // Target <-> targetname wiring for selected entity
+                            if let Some(Object::Entity(ent_idx)) = mv.selection {
+                                let wiring = crate::zone::spatial::TargetWiring::build(&source.entities);
+                                let linked = wiring.linked_to(ent_idx);
+                                if !linked.is_empty() {
+                                    ui.separator();
+                                    ui.label(egui::RichText::new(format!("Wired entities ({})", linked.len())).small().strong());
+                                    for li in linked.into_iter().take(8) {
+                                        let cls = source.entities.get(li).and_then(|e| e.get("classname")).unwrap_or("?");
+                                        ui.monospace(format!("#{li} {cls}"));
+                                    }
+                                }
+                                let is_trigger = source.entities.get(ent_idx).is_some_and(|e| {
+                                    matches!(
+                                        crate::zone::spatial::classify_entity(e),
+                                        crate::zone::spatial::VolumeKind::Trigger | crate::zone::spatial::VolumeKind::DeathTrigger
+                                    )
+                                });
+                                if is_trigger {
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Kinematic Trigger Stepper").small().strong());
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Test Trigger").clicked() {
+                                            mv.editor.trigger_preview = crate::zone::spatial::TriggerPreview::start(source, ent_idx);
+                                        }
+                                        if ui.small_button(if mv.editor.trigger_preview.playing { "Pause" } else { "Play" }).clicked() {
+                                            mv.editor.trigger_preview.playing = !mv.editor.trigger_preview.playing;
+                                        }
+                                        if ui.small_button("Reset").clicked() {
+                                            mv.editor.trigger_preview.reset();
+                                        }
+                                    });
+                                    if mv.editor.trigger_preview.trigger_index == Some(ent_idx) {
+                                        let dt = ui.input(|i| i.stable_dt).min(0.1);
+                                        mv.editor.trigger_preview.step(dt);
+                                        if mv.editor.trigger_preview.playing {
+                                            ui.ctx().request_repaint();
+                                        }
+                                        ui.monospace(format!(
+                                            "t={:.2}/{:.2}s ({} mover(s), {} sfx, {} fx)",
+                                            mv.editor.trigger_preview.elapsed,
+                                            mv.editor.trigger_preview.duration,
+                                            mv.editor.trigger_preview.targets.len(),
+                                            mv.editor.trigger_preview.fired_sounds.len(),
+                                            mv.editor.trigger_preview.fired_fx.len()
+                                        ));
+                                    }
+                                }
+                            }
+
+                            // AI Pathnode graph & A* test
+                            ui.separator();
+                            ui.label(egui::RichText::new("Pathnode Graph & A*").small().strong());
+                            if ui.small_button("Analyze & test path").clicked() {
+                                let g = crate::zone::spatial::NavGraph::from_entities(&source.entities, 256.0);
+                                let islands = g.connected_components();
+                                let mut summary = format!("{} node(s), {} island(s)", g.nodes.len(), islands.len());
+                                if g.nodes.len() >= 2 {
+                                    let s = mv.editor.nav_start.unwrap_or(0).min(g.nodes.len() - 1);
+                                    let e = mv.editor.nav_goal.unwrap_or(g.nodes.len() - 1).min(g.nodes.len() - 1);
+                                    match g.a_star(s, e) {
+                                        Some((path, dist)) => summary.push_str(&format!("\nA* {s}->{e}: {} hops, {dist:.0} u", path.len().saturating_sub(1))),
+                                        None => summary.push_str(&format!("\nA* {s}->{e}: unreachable")),
+                                    }
+                                }
+                                mv.editor.nav_summary = Some(summary);
+                            }
+                            if let Some(summary) = &mv.editor.nav_summary {
+                                ui.label(egui::RichText::new(summary).monospace().small());
+                            }
+                        }
+                    });
 
                 ui.add_space(4.0);
                 ui.separator();

@@ -41,4 +41,4 @@ installed executable (never run). Every CoDOL-side value in the zone converters 
 
 ## Built with
 
-egui/eframe, wgpu, rodio, glam, bytemuck, pollster, rsa, aes, sha2, flate2, lz4_flex, encoding_rs, serde_json, `image`, `zip`, `rfd`, `dirs`, `anyhow`, `claxon`, `flacenc`, `lewton`, `ogg`, `rusty_vorbis`, `opus-pure`, `winresource` (MIT, Apache-2.0, or BSD-3-Clause).
+egui/eframe, wgpu, rodio, glam, rapier3d, bytemuck, pollster, rsa, aes, sha2, flate2, lz4_flex, encoding_rs, serde_json, `image`, `zip`, `rfd`, `dirs`, `anyhow`, `claxon`, `flacenc`, `lewton`, `ogg`, `rusty_vorbis`, `opus-pure`, `winresource` (MIT, Apache-2.0, or BSD-3-Clause).

@@ -116,9 +116,37 @@ impl MapEdit {
         &self.baseline
     }
 
-    /// Runs engine-agnostic pre-save integrity checks against the working map source.
+    /// Runs engine-agnostic pre-save integrity checks against the working map source,
+    /// including static spatial/gameplay validation (wiring, spawn clearance, sightlines, pathnodes).
     pub fn validate(&self) -> super::backend::PreSaveReport {
-        super::backend::validate_map_source(&self.map)
+        let mut report = super::backend::validate_map_source(&self.map);
+        let world = self.collision_world();
+        let spatial = super::spatial::validate_spatial(&self.map, (!world.is_empty()).then_some(&world));
+        report.merge(spatial);
+        report
+    }
+
+    /// Builds a Rapier static collision world from the map's world brushes.
+    pub fn collision_world(&self) -> crate::physics::CollisionWorld {
+        crate::physics::CollisionWorld::from_brushes(&self.map.world)
+    }
+
+    /// Drops a static model to the ground using Rapier physics as one undoable step.
+    /// Returns the settled position, or `None` if the index is out of range or the map has no collision brushes.
+    pub fn drop_static_to_ground(&mut self, index: usize, half_extents: glam::Vec3) -> Option<glam::Vec3> {
+        let model = self.map.models.get(index)?;
+        let world = self.collision_world();
+        if world.is_empty() {
+            return None;
+        }
+        let start = glam::Vec3::new(model.origin[0] as f32, model.origin[1] as f32, model.origin[2] as f32);
+        let settled = world.drop_to_ground(start, half_extents, 240);
+        self.checkpoint();
+        if let Some(m) = self.map.models.get_mut(index) {
+            m.origin = [settled.x as f64, settled.y as f64, settled.z as f64];
+        }
+        self.dirty = true;
+        Some(settled)
     }
 
     pub fn source(&self) -> &mapsrc::MapSource {

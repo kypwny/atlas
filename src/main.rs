@@ -13,7 +13,7 @@ atlas - the Call of Duty asset workbench
 
 usage:
   atlas [GAME_FOLDER]                     open the browser
-  atlas --project init|info|check|add-source|add-target|build|export|import ...  manage, build, and share unencrypted .atlasproj workspaces (`atlas-project.ini`)
+  atlas --project init|info|check|lint-gsc|add-source|add-target|build|export|import ...  manage, build, lint GSC, and share unencrypted .atlasproj workspaces (`atlas-project.ini`)
   atlas --selftest GAME_FOLDER            decode every image, report problems
   atlas --zone2map GAME_FOLDER ZONE.ff OUT.map             the collision brushes, brush entities, static models and entities of a CoDOL map as a Radiant .map
   atlas --map2zone GAME_FOLDER ZONE.ff EDITED.map OUT.ff   writes the edits of a .map made by --zone2map into the zone: entities, static model placement and added or deleted static models (a structural model change is staged before other edits; --rebuild-bsp builds the BSP again, terrain collision kept; --render-new-brushes also draws new and moved brushes as GfxWorld surfaces)

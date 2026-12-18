@@ -45,7 +45,14 @@ Builds on the Phase 1A project model, viewport, inspector and list components. V
 - [/] **Editor document IR, `.map` round trip, and pre-save validator.** Pre-save integrity checks (`validate_map_source`) are live in `MapEdit::validate()` and the Map View inspector (`Check` button + save-blocking error gate in `src/app/mapview.rs`). Engine-agnostic `MapDocument` IR and lossless Radiant `.map` round-trip remain.
 - [ ] **Editor workspace.** A dedicated Map Editor workspace (not a tab inside Maps): viewport(s), outliner, inspector, layers and a tool palette.
 - [ ] **Mesh/model painter** (iw3xo-radiant step 4): paint and scatter static models using the existing picking and edit session.
-- [ ] **Rapier physics** (iw3xo-radiant step 5): Rapier-based prefab drop in the Map Editor and FX physics replacing the placeholder bounce in the FX simulator.
+- [x] **Rapier physics** (iw3xo-radiant step 5): `rapier3d` collision world (`src/physics.rs`) built from map brushes/triangles, prop drop-to-ground on `MapEdit`, and real surface bounce/collision in `src/fx/sim.rs` (ground-plane fallback kept for standalone FX previews). *Unit-tested; in-game verification pending.*
+- [x] **Simulation, spatial validation & GSC static tooling (Tier 1 & Tier 2):**
+  - Notetrack-driven animation dispatch, root-motion delta, animation blending, and bone-tag inspection (`src/pose.rs`, `src/app/animtab.rs`).
+  - Static gameplay & spatial validators (`src/zone/spatial.rs`): clip/trigger classification, `target`↔`targetname` wiring & dangling-link checks, spawn capsule clearance, opposing spawn sightlines, and jump/mantle height-delta classification.
+  - Spatial audio emitter preview with camera-relative distance attenuation (`src/audio_spatial.rs`).
+  - AI pathnode navigation graph with island detection and A* path test (`src/zone/spatial.rs`, Map Editor inspector).
+  - Non-destructive kinematic trigger stepper (`TriggerPreview`) with Play/Pause/Reset controls.
+  - Static GSC lexer/parser/linter & zone asset-reference validator (`src/gsc.rs`, `atlas --project lint-gsc [DIR]`). No GSCVM runtime or gameplay simulation is included.
 - [ ] **In-game verification gate.** Verify an Atlas-linked and edited CoDOL 3.19 zone boots and runs cleanly in `r1xo`.
 
 ## Phase 3 — Live link with r1xo & CoDOL Porting Workbench `[ ]`
