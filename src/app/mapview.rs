@@ -130,6 +130,7 @@ pub(super) enum InspectorAction {
     SetKey(usize, usize, String),
     RemoveKey(usize, usize),
     AddKey(String, String),
+    DropToGround,
 }
 
 /// `ATLAS_SELECTION=static:N`, `entity:N` or `brush:MODEL:INDEX`: preselect an object for screenshots.
@@ -292,6 +293,8 @@ pub(super) struct MapView {
     base_surfaces: usize,
     /// The terrain collision layer, kept to rebuild the preview after an edit.
     terrain: Option<mapscene::Layer>,
+    /// Cached Rapier collision world built lazily from `doc.source().world`.
+    collision_cache: Option<Arc<crate::physics::CollisionWorld>>,
     /// The selected editable object, the one under the pointer, and the gizmo drag in progress.
     pub(super) selection: Option<Object>,
     hover_object: Option<Object>,
@@ -483,9 +486,26 @@ impl MapView {
         }
     }
 
+    /// Returns the cached Rapier collision world, building it lazily if invalidated.
+    pub(super) fn ensure_collision(&mut self) -> Option<Arc<crate::physics::CollisionWorld>> {
+        if let Some(world) = &self.collision_cache {
+            return Some(Arc::clone(world));
+        }
+        let doc = self.doc.as_ref()?;
+        let world = Arc::new(doc.collision_world());
+        self.collision_cache = Some(Arc::clone(&world));
+        Some(world)
+    }
+
+    /// Invalidates the cached Rapier collision world after brush/structural edits.
+    pub(super) fn invalidate_collision(&mut self) {
+        self.collision_cache = None;
+    }
+
     /// Rebuilds the editor layers appended to the world after a structural edit or an undo: the surface count changed, so the
     /// scene is uploaded again on the next frame.
     fn rebuild_layers(&mut self) {
+        self.invalidate_collision();
         let Some(doc) = self.doc.as_ref() else { return };
         let mut fresh = mapscene::layers(doc.source(), &self.chrome);
         if let Some(terrain) = &self.terrain {
@@ -650,10 +670,35 @@ impl MapView {
                 self.rebuild_layers();
             }
             InspectorAction::Validate => {
+                let world = self.ensure_collision();
                 if let Some(doc) = self.doc.as_ref() {
-                    let report = doc.validate();
+                    let mut report = crate::zone::backend::validate_map_source(doc.source());
+                    let col_ref = world.as_deref().filter(|w| !w.is_empty());
+                    report.merge(crate::zone::spatial::validate_spatial(doc.source(), col_ref));
                     self.message = Some(format!("check: {} error(s), {} warning(s)", report.errors(), report.warnings()));
                     self.validation = Some(report);
+                }
+            }
+            InspectorAction::DropToGround => {
+                if let Some(Object::Static(index)) = self.selection {
+                    let world = self.ensure_collision();
+                    if let (Some(world), Some(doc)) = (world, self.doc.as_mut()) {
+                        if world.is_empty() {
+                            self.message = Some("drop failed: no collision brushes".to_string());
+                        } else if let Some(model) = doc.source().models.get(index) {
+                            let start = glam::Vec3::new(model.origin[0] as f32, model.origin[1] as f32, model.origin[2] as f32);
+                            let half = glam::Vec3::new(16.0, 16.0, 16.0);
+                            let settled = world.drop_to_ground(start, half, 240);
+                            doc.checkpoint();
+                            if let Some(m) = doc.source_mut().models.get_mut(index) {
+                                m.origin = [settled.x as f64, settled.y as f64, settled.z as f64];
+                            }
+                            self.message = Some(format!("dropped static #{index} to z={:.1}", settled.z));
+                            self.rebuild_layers();
+                        }
+                    }
+                } else {
+                    self.message = Some("select a static model to drop to ground".to_string());
                 }
             }
             InspectorAction::Plan => {
@@ -856,6 +901,7 @@ impl Default for MapView {
             layers: Vec::new(),
             base_surfaces: 0,
             terrain: None,
+            collision_cache: None,
             selection: None,
             hover_object: None,
             drag: None,
@@ -1649,6 +1695,107 @@ impl App {
                 if !mv.cursor_locked {
                     let project = |p: [f32; 3]| mv.camera.project(p, size).map(|q| Pos2::new(rect.min.x + q[0], rect.min.y + q[1]));
                     let markers = &self.theme.markers;
+                    let painter = ui.painter();
+
+                    // Rapier collision debug wireframe overlay
+                    if mv.editor.show_collision_debug {
+                        if let Some(world) = mv.collision_cache.as_ref() {
+                            let stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(80, 220, 255, 110));
+                            for &(a, b) in world.debug_wireframe_lines().iter().take(4800) {
+                                if let (Some(pa), Some(pb)) = (project(a.into()), project(b.into())) {
+                                    painter.line_segment([pa, pb], stroke);
+                                }
+                            }
+                        }
+                    }
+
+                    // Live target <-> targetname wiring lines for selected entity
+                    if let (Some(Object::Entity(ent_idx)), Some(doc)) = (mv.selection, mv.doc.as_ref()) {
+                        let source = doc.source();
+                        let wiring = crate::zone::spatial::TargetWiring::build(&source.entities);
+                        if let Some(src_pos) = source.entities.get(ent_idx).and_then(crate::zone::spatial::parse_origin) {
+                            if let Some(ps) = project(src_pos.into()) {
+                                if let Some(outs) = wiring.outgoing.get(&ent_idx) {
+                                    let stroke = egui::Stroke::new(2.0, Color32::from_rgb(255, 200, 60));
+                                    for &dst in outs {
+                                        if let Some(dp) = source.entities.get(dst).and_then(crate::zone::spatial::parse_origin) {
+                                            if let Some(pd) = project(dp.into()) {
+                                                painter.line_segment([ps, pd], stroke);
+                                                painter.circle_filled(pd, 4.0, Color32::from_rgb(255, 200, 60));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(incs) = wiring.incoming.get(&ent_idx) {
+                                    let stroke = egui::Stroke::new(1.5, Color32::from_rgb(90, 210, 255));
+                                    for &src in incs {
+                                        if let Some(sp) = source.entities.get(src).and_then(crate::zone::spatial::parse_origin) {
+                                            if let Some(p_in) = project(sp.into()) {
+                                                painter.line_segment([p_in, ps], stroke);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // AI NavGraph links & active A* shortest path overlay
+                    if mv.editor.volume_filters.show_pathnodes {
+                        if let Some(doc) = mv.doc.as_ref() {
+                            if mv.editor.nav_summary.is_some() {
+                                let g = crate::zone::spatial::NavGraph::from_entities(&doc.source().entities, 256.0);
+                                let edge_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 240, 140, 110));
+                                for (u, node) in g.nodes.iter().enumerate() {
+                                    let Some(pu) = project(node.origin.into()) else { continue };
+                                    for &(v, _) in &node.neighbors {
+                                        if v > u {
+                                            if let Some(pv) = project(g.nodes[v].origin.into()) {
+                                                painter.line_segment([pu, pv], edge_stroke);
+                                            }
+                                        }
+                                    }
+                                }
+                                if g.nodes.len() >= 2 {
+                                    let s = mv.editor.nav_start.unwrap_or(0).min(g.nodes.len() - 1);
+                                    let e = mv.editor.nav_goal.unwrap_or(g.nodes.len() - 1).min(g.nodes.len() - 1);
+                                    if let Some((path, _)) = g.a_star(s, e) {
+                                        let path_stroke = egui::Stroke::new(3.0, Color32::from_rgb(80, 255, 120));
+                                        for w in path.windows(2) {
+                                            if let (Some(pa), Some(pb)) = (project(g.nodes[w[0]].origin.into()), project(g.nodes[w[1]].origin.into())) {
+                                                painter.line_segment([pa, pb], path_stroke);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Kinematic TriggerPreview live mover markers
+                    if !mv.editor.trigger_preview.targets.is_empty() {
+                        let pv = &mv.editor.trigger_preview;
+                        for tgt in &pv.targets {
+                            let cur = pv.current_origin(tgt);
+                            if let (Some(pb), Some(pc)) = (project(tgt.base_origin.into()), project(cur.into())) {
+                                painter.line_segment([pb, pc], egui::Stroke::new(2.0, Color32::from_rgb(255, 140, 40)));
+                                painter.circle_filled(pc, 6.0, Color32::from_rgb(255, 140, 40));
+                            }
+                        }
+                    }
+
+                    // Spatial audio emitter markers
+                    if mv.editor.audio_preview.enabled {
+                        let cam_pos = mv.camera.eye();
+                        for em in &mv.editor.audio_preview.emitters {
+                            if let Some(p) = project(em.origin.into()) {
+                                let gain = em.attenuation(cam_pos, mv.editor.audio_preview.falloff);
+                                let alpha = (60.0 + gain * 195.0) as u8;
+                                painter.circle_stroke(p, 5.0 + gain * 6.0, egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(120, 180, 255, alpha)));
+                            }
+                        }
+                    }
+
                     if let Some(selection) = mv.selection {
                         if let Some((lo, hi)) = mv.doc.as_ref().and_then(|d| mapscene::object_bounds(d.source(), selection, &mv.chrome)) {
                             object_outline(ui.painter(), lo, hi, &project, crate::app::extras::rgb(markers.selection), 1.5);

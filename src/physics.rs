@@ -10,6 +10,39 @@ use crate::zone::mapsrc::Brush;
 use glam::Vec3;
 use rapier3d::prelude::*;
 
+/// Material-derived physics contact properties.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceProps {
+    pub friction: f32,
+    pub restitution: f32,
+}
+
+impl Default for SurfaceProps {
+    fn default() -> Self {
+        Self { friction: 0.6, restitution: 0.25 }
+    }
+}
+
+/// Infers friction and restitution from a brush material name.
+pub fn surface_props_for_material(name: &str) -> SurfaceProps {
+    let m = name.to_ascii_lowercase();
+    if m.contains("ice") || m.contains("snow") {
+        SurfaceProps { friction: 0.12, restitution: 0.15 }
+    } else if m.contains("metal") || m.contains("steel") || m.contains("iron") || m.contains("grate") {
+        SurfaceProps { friction: 0.45, restitution: 0.45 }
+    } else if m.contains("glass") || m.contains("window") {
+        SurfaceProps { friction: 0.3, restitution: 0.5 }
+    } else if m.contains("wood") || m.contains("plank") || m.contains("crate") {
+        SurfaceProps { friction: 0.65, restitution: 0.25 }
+    } else if m.contains("dirt") || m.contains("mud") || m.contains("grass") || m.contains("sand") || m.contains("soil") {
+        SurfaceProps { friction: 0.9, restitution: 0.08 }
+    } else if m.contains("concrete") || m.contains("brick") || m.contains("stone") || m.contains("asphalt") || m.contains("rock") {
+        SurfaceProps { friction: 0.72, restitution: 0.22 }
+    } else {
+        SurfaceProps::default()
+    }
+}
+
 /// One ray/segment collision hit in Atlas/CoD world coordinates (Z-up).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CollisionHit {
@@ -31,6 +64,7 @@ pub struct CollisionWorld {
     ccd_solver: CCDSolver,
     collider_count: usize,
     triangle_count: usize,
+    debug_lines: Vec<(Vec3, Vec3)>,
 }
 
 impl Default for CollisionWorld {
@@ -54,7 +88,13 @@ impl CollisionWorld {
             ccd_solver: CCDSolver::new(),
             collider_count: 0,
             triangle_count: 0,
+            debug_lines: Vec::new(),
         }
+    }
+
+    /// Returns cached AABB wireframe edge segments for rendering a collision debug overlay.
+    pub fn debug_wireframe_lines(&self) -> &[(Vec3, Vec3)] {
+        &self.debug_lines
     }
 
     pub fn collider_count(&self) -> usize {
@@ -82,7 +122,18 @@ impl CollisionWorld {
                     .map(|p| rapier3d::math::Vector::new(p.x, p.y, p.z))
                     .collect();
                 if let Some(collider) = ColliderBuilder::convex_hull(&pts) {
-                    world.collider_set.insert(collider.friction(0.6).restitution(0.3));
+                    let props = brush
+                        .sides
+                        .first()
+                        .map(|s| surface_props_for_material(&s.material))
+                        .unwrap_or_default();
+                    let (mut lo, mut hi) = (verts[0], verts[0]);
+                    for &v in &verts[1..] {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                    push_aabb_lines(&mut world.debug_lines, lo, hi);
+                    world.collider_set.insert(collider.friction(props.friction).restitution(props.restitution));
                     world.collider_count += 1;
                 }
             }
@@ -258,6 +309,22 @@ impl CollisionWorld {
     }
 }
 
+fn push_aabb_lines(out: &mut Vec<(Vec3, Vec3)>, lo: Vec3, hi: Vec3) {
+    let c = [
+        Vec3::new(lo.x, lo.y, lo.z),
+        Vec3::new(hi.x, lo.y, lo.z),
+        Vec3::new(hi.x, hi.y, lo.z),
+        Vec3::new(lo.x, hi.y, lo.z),
+        Vec3::new(lo.x, lo.y, hi.z),
+        Vec3::new(hi.x, lo.y, hi.z),
+        Vec3::new(hi.x, hi.y, hi.z),
+        Vec3::new(lo.x, hi.y, hi.z),
+    ];
+    for &(a, b) in &[(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)] {
+        out.push((c[a], c[b]));
+    }
+}
+
 /// Computes the convex vertex cloud of a [`Brush`] by intersecting all non-coplanar
 /// triples of its side planes and retaining points inside every half-space.
 pub fn brush_vertices(brush: &Brush) -> Vec<Vec3> {
@@ -342,5 +409,15 @@ mod tests {
         let world = CollisionWorld::from_brushes(&[wall]);
         assert!(world.capsule_blocked(Vec3::new(0.0, 0.0, 0.0), 15.0, 70.0));
         assert!(!world.capsule_blocked(Vec3::new(100.0, 0.0, 0.0), 15.0, 70.0));
+        assert_eq!(world.debug_wireframe_lines().len(), 12);
+    }
+
+    #[test]
+    fn surface_props_differentiate_materials() {
+        let ice = surface_props_for_material("ice_sheet");
+        let dirt = surface_props_for_material("dirt_wet");
+        let metal = surface_props_for_material("metal_grate");
+        assert!(ice.friction < dirt.friction);
+        assert!(metal.restitution > dirt.restitution);
     }
 }

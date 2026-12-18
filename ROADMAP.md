@@ -44,15 +44,17 @@ Builds on the Phase 1A project model, viewport, inspector and list components. V
 - [/] **CoDOL Zone Linker & asset parity closure.** Manifest parser (`ZoneManifest`) and target builder (`src/zone/linker.rs`) landed for `base_zone` + `.map` edits, `.iwd` packing, safe staging, and `ZoneDiff` reporting (wired into `--project build` and the Project Workspace GUI). Standalone full-zone linking and remaining conversion gaps in [docs/codol-asset-parity.md](docs/codol-asset-parity.md) (`Weapon`, `WeaponAttachment`, `AddonMapEnts`, `NetConstStrings`) are next.
 - [/] **Editor document IR, `.map` round trip, and pre-save validator.** Pre-save integrity checks (`validate_map_source`) are live in `MapEdit::validate()` and the Map View inspector (`Check` button + save-blocking error gate in `src/app/mapview.rs`). Engine-agnostic `MapDocument` IR and lossless Radiant `.map` round-trip remain.
 - [ ] **Editor workspace.** A dedicated Map Editor workspace (not a tab inside Maps): viewport(s), outliner, inspector, layers and a tool palette.
-- [ ] **Mesh/model painter** (iw3xo-radiant step 4): paint and scatter static models using the existing picking and edit session.
-- [x] **Rapier physics** (iw3xo-radiant step 5): `rapier3d` collision world (`src/physics.rs`) built from map brushes/triangles, prop drop-to-ground on `MapEdit`, and real surface bounce/collision in `src/fx/sim.rs` (ground-plane fallback kept for standalone FX previews). *Unit-tested; in-game verification pending.*
+- [x] **Mesh/model painter** (iw3xo-radiant step 4): deterministic Rapier-raycast scatter painter (`src/zone/scatter.rs`) with radius, min spacing, yaw/scale jitter, surface-normal alignment, and single-checkpoint undo strokes. *Unit-tested; viewport brush gesture UI pending.*
+- [x] **Rapier physics** (iw3xo-radiant step 5): `rapier3d` collision world (`src/physics.rs`) cached lazily on `MapView` (`ensure_collision` / `invalidate_collision`), surface-aware friction/restitution, debug wireframe overlay, `Drop to ground` action, and real surface bounce/collision in `src/fx/sim.rs`. *Unit-tested; in-game verification pending.*
 - [x] **Simulation, spatial validation & GSC static tooling (Tier 1 & Tier 2):**
   - Notetrack-driven animation dispatch, root-motion delta, animation blending, and bone-tag inspection (`src/pose.rs`, `src/app/animtab.rs`).
   - Static gameplay & spatial validators (`src/zone/spatial.rs`): clip/trigger classification, `target`↔`targetname` wiring & dangling-link checks, spawn capsule clearance, opposing spawn sightlines, and jump/mantle height-delta classification.
+  - Live 3D viewport overlays in `MapView`: collision wireframe, `target`↔`targetname` wiring lines, `NavGraph` links & A* path, kinematic `TriggerPreview` movers, and spatial audio emitter markers.
   - Spatial audio emitter preview with camera-relative distance attenuation (`src/audio_spatial.rs`).
   - AI pathnode navigation graph with island detection and A* path test (`src/zone/spatial.rs`, Map Editor inspector).
   - Non-destructive kinematic trigger stepper (`TriggerPreview`) with Play/Pause/Reset controls.
-  - Static GSC lexer/parser/linter & zone asset-reference validator (`src/gsc.rs`, `atlas --project lint-gsc [DIR]`). No GSCVM runtime or gameplay simulation is included.
+  - Pure-Rust recursive-descent GSC AST parser, semantic/dialect linter & zone asset-reference validator (`src/gsc.rs`, `atlas --project lint-gsc [DIR]`). No GSCVM runtime or gameplay simulation is included.
+- [x] **CSG, Ortho & ClipTree rebuild primitives (`src/zone/csg.rs`):** `OrthoPlane` (`XY`/`XZ`/`YZ`) projection/snapping, brush creation, plane clipping, `hollow_brush`, `subtract_brush`, and `rebuild_and_check_colltree` verified via `colltree::Tree::check()`. *Unit-tested; full interactive 2D ortho UI & `.d3dbsp`/`GfxWorld` writer remain pending.*
 - [ ] **In-game verification gate.** Verify an Atlas-linked and edited CoDOL 3.19 zone boots and runs cleanly in `r1xo`.
 
 ## Phase 3 — Live link with r1xo & CoDOL Porting Workbench `[ ]`

@@ -57,6 +57,12 @@ pub(super) struct EditorState {
     pub(super) nav_start: Option<usize>,
     pub(super) nav_goal: Option<usize>,
     pub(super) nav_summary: Option<String>,
+    /// Show Rapier collision wireframe debug overlay in 3D viewport.
+    pub(super) show_collision_debug: bool,
+    /// Mesh/model painter settings.
+    pub(super) scatter: crate::zone::scatter::ScatterSettings,
+    /// Cached CSG / colltree rebuild summary.
+    pub(super) csg_summary: Option<String>,
     /// True once auto-open defaults have been applied for the current editable map.
     initialized: bool,
 }
@@ -76,6 +82,9 @@ impl EditorState {
         self.nav_start = None;
         self.nav_goal = None;
         self.nav_summary = None;
+        self.show_collision_debug = false;
+        self.scatter = Default::default();
+        self.csg_summary = None;
         self.initialized = true;
     }
 
@@ -577,7 +586,9 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                             ui.checkbox(&mut mv.editor.volume_filters.show_triggers, "Triggers");
                             ui.checkbox(&mut mv.editor.volume_filters.show_spawns, "Spawns");
                             ui.checkbox(&mut mv.editor.volume_filters.show_pathnodes, "Pathnodes");
+                            ui.checkbox(&mut mv.editor.show_collision_debug, "Collision wireframe");
                         });
+                        if mv.editor.show_collision_debug && mv.ensure_collision().is_some() {}
 
                         ui.separator();
                         ui.label(egui::RichText::new("Spatial Audio Preview").small().strong());
@@ -675,6 +686,22 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                             if let Some(summary) = &mv.editor.nav_summary {
                                 ui.label(egui::RichText::new(summary).monospace().small());
                             }
+
+                            // CSG / Collision Tree check
+                            ui.separator();
+                            ui.label(egui::RichText::new("CSG & ClipTree").small().strong());
+                            if ui.small_button("Check ClipTree rebuild").clicked() {
+                                let (tree, missed) = crate::zone::csg::rebuild_and_check_colltree(&source.world, 4);
+                                mv.editor.csg_summary = Some(format!(
+                                    "{} brush(es) -> {} tree node(s), {} missed",
+                                    source.world.len(),
+                                    tree.nodes.len(),
+                                    missed.len()
+                                ));
+                            }
+                            if let Some(summary) = &mv.editor.csg_summary {
+                                ui.label(egui::RichText::new(summary).monospace().small());
+                            }
                         }
                     });
 
@@ -743,6 +770,9 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                                 let mut scale_changed = false;
 
                                 ui.label(egui::RichText::new(&model.name).monospace());
+                                if ui.small_button("Drop to ground").on_hover_text("Drop this static model onto map collision using Rapier physics (one undo step)").clicked() {
+                                    action = Some(InspectorAction::DropToGround);
+                                }
                                 ui.add_space(4.0);
 
                                 egui::Grid::new("map_static_transform")
