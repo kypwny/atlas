@@ -97,6 +97,7 @@ impl App {
         self.weapons.applied = None;
         self.weapons.selected = None;
         let job = self.jobs.start("Loading weapons");
+        job.bind_atomics(Arc::clone(&progress));
         std::thread::spawn(move || {
             let _job = job;
             let tx_batch = tx.clone();

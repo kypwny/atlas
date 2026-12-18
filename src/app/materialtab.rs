@@ -147,6 +147,7 @@ impl App {
         self.materials.for_root = Some(root.clone());
         self.materials.message = None;
         let job = self.jobs.start("Loading materials");
+        job.bind_atomics(Arc::clone(&progress));
         std::thread::spawn(move || {
             let _job = job;
             let r = crate::export::weapon::collect_materials(&root, Some(&progress)).map_err(|e| format!("{e:#}"));

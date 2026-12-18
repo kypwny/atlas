@@ -189,18 +189,24 @@ impl App {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         let job = self.jobs.start(format!("Loading effects: {name}"));
+        let stages = if common.is_some() { 2 } else { 1 };
+        job.set_progress(0, stages);
+        job.set_detail(&name);
         std::thread::spawn(move || {
             let _job = job;
             let r = (|| -> anyhow::Result<(Library, String)> {
                 let key = zexport::find_key(&root).ok();
                 let mut lib = Library::default();
                 let n = lib.read_zone_any(&path, key.as_ref())?;
+                _job.set_progress(1, stages);
                 let mut note = format!("{n} effects in {name}");
                 if let Some(c) = common {
+                    _job.set_detail("common");
                     match lib.read_zone_any(&c, key.as_ref()) {
                         Ok(m) => note += &format!(", {m} more from common for the effects they start"),
                         Err(e) => log::log(format!("effects: common: {e:#}")),
                     }
+                    _job.set_progress(2, stages);
                 }
                 Ok((lib, note))
             })();

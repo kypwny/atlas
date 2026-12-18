@@ -1065,12 +1065,21 @@ impl App {
         log::log(format!("reading the map of {name}"));
         let terrain_base = self.mapview.chrome.terrain_base;
         let job = self.jobs.start(format!("Loading map {name}"));
+        job.set_progress(0, 2);
+        job.set_detail("world geometry");
         std::thread::spawn(move || {
             let _job = job;
             // A panic in a reader must not leave the view waiting on a channel nobody sends to: deliver it as the result.
             let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let r = load_map(&path, &root).map_err(|e| format!("{e:#}"));
-                let (source, terrain) = if r.is_ok() { load_source(&path, &root, terrain_base) } else { (None, None) };
+                _job.set_progress(1, 2);
+                let (source, terrain) = if r.is_ok() {
+                    _job.set_detail("editor source & collision");
+                    load_source(&path, &root, terrain_base)
+                } else {
+                    (None, None)
+                };
+                _job.set_progress(2, 2);
                 (r, source, terrain)
             }))
             .unwrap_or_else(|payload| {

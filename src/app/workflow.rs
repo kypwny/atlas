@@ -264,9 +264,17 @@ impl App {
         let job = self.jobs.start("Surveying map zones");
         std::thread::spawn(move || {
             let _job = job;
-            let mut rows: Vec<ZoneRow> = zexport::survey_files(&root)
+            let files = zexport::survey_files(&root);
+            let total = files.len();
+            _job.set_progress(0, total);
+            let mut rows: Vec<ZoneRow> = files
                 .into_iter()
-                .filter_map(|p| {
+                .enumerate()
+                .filter_map(|(idx, p)| {
+                    _job.set_progress(idx + 1, total);
+                    if let Some(n) = p.file_name() {
+                        _job.set_detail(n.to_string_lossy().into_owned());
+                    }
                     // the NX1 development build (`NXff0100` / `NXffu100`) is not a CoDOL/S1 fastfile: label it from its own header.
                     let build = match fastfile::peek(&p) {
                         Ok(peek) => fastfile::version_info(peek.family, peek.version)

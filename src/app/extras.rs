@@ -104,14 +104,26 @@ fn marker_color_row(ui: &mut egui::Ui, over: &mut crate::theme::MarkerOverrides,
 /// Like [`run_batch_marked`], for the summary alone.
 #[cfg(test)]
 fn run_batch(kind: BatchKind, items: Vec<BatchItem>, dir: PathBuf) -> String {
-    run_batch_marked(kind, items, dir).0
+    run_batch_marked(kind, items, dir, None).0
 }
 
 /// Writes every item into `dir` in the chosen form: a one-line summary, and per image whether it was written.
-fn run_batch_marked(kind: BatchKind, items: Vec<BatchItem>, dir: PathBuf) -> (String, Vec<(String, bool)>) {
+fn run_batch_marked(
+    kind: BatchKind,
+    items: Vec<BatchItem>,
+    dir: PathBuf,
+    job: Option<&super::jobs::JobHandle>,
+) -> (String, Vec<(String, bool)>) {
     let (mut ok, mut failed, mut first_error) = (0usize, 0usize, String::new());
     let mut marks = Vec::new();
-    for it in items {
+    let total = items.len();
+    if let Some(j) = job {
+        j.set_progress(0, total);
+    }
+    for (idx, it) in items.into_iter().enumerate() {
+        if let Some(j) = job {
+            j.set_detail(&it.name);
+        }
         let result: Result<()> = (|| {
             let data = it.provider.read(&it.key)?;
             let stem = file_safe(&it.name);
@@ -128,6 +140,9 @@ fn run_batch_marked(kind: BatchKind, items: Vec<BatchItem>, dir: PathBuf) -> (St
             Ok(())
         })();
         marks.push((it.name.clone(), result.is_ok()));
+        if let Some(j) = job {
+            j.set_progress(idx + 1, total);
+        }
         match result {
             Ok(()) => ok += 1,
             Err(e) => {
@@ -305,8 +320,7 @@ impl App {
         self.batch_dir = Some(dir.clone());
         let job = self.jobs.start(format!("Exporting {} image(s)", items.len()));
         std::thread::spawn(move || {
-            let _job = job;
-            let _ = tx.send(run_batch_marked(kind, items, dir));
+            let _ = tx.send(run_batch_marked(kind, items, dir, Some(&job)));
             ctx.request_repaint();
         });
         self.batch_rx = Some(rx);

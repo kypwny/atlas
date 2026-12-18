@@ -72,6 +72,7 @@ impl App {
         self.data.for_root = Some(root.clone());
         self.data.message = None;
         let job = self.jobs.start("Loading data zones");
+        job.bind_atomics(Arc::clone(&progress));
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let _job = job;

@@ -98,6 +98,7 @@ impl App {
         self.anims.for_root = Some(root.clone());
         self.anims.message = None;
         let job = self.jobs.start("Loading animations");
+        job.bind_atomics(Arc::clone(&progress));
         std::thread::spawn(move || {
             let _job = job;
             let r = weapon::collect_anims(&root, Some(&progress)).map_err(|e| format!("{e:#}"));

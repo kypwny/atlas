@@ -274,7 +274,11 @@ impl ModelTab {
         self.index_progress.1.store(0, std::sync::atomic::Ordering::Relaxed);
         self.index_status = "Reading the game's zones ...".into();
         let (tx, ctx, progress) = (self.index_tx.clone(), self.ctx.clone(), Arc::clone(&self.index_progress));
-        let job = self.jobs.as_ref().map(|j| j.start("Building model index"));
+        let job = self.jobs.as_ref().map(|j| {
+            let h = j.start("Building model index");
+            h.bind_atomics(Arc::clone(&progress));
+            h
+        });
         std::thread::spawn(move || {
             let _job = job;
             let result = crate::zone::export::build_index(&root, &progress).map_err(|e| format!("{e:#}")).map(|text| {
@@ -487,7 +491,11 @@ impl ModelTab {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.zone_models_rx = Some(rx);
-        let job = self.jobs.as_ref().map(|j| j.start("Loading zone models"));
+        let job = self.jobs.as_ref().map(|j| {
+            let h = j.start("Loading zone models");
+            h.bind_atomics(Arc::clone(&progress));
+            h
+        });
         std::thread::spawn(move || {
             let _job = job;
             let res = crate::export::weapon::collect_zone_models(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
