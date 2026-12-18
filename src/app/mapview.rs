@@ -74,24 +74,24 @@ enum Tex {
 }
 
 /// One editor layer appended to the world model, with the object every run of it belongs to.
-struct LayerInfo {
-    name: &'static str,
+pub(super) struct LayerInfo {
+    pub(super) name: &'static str,
     /// Surface index in the displayed model.
-    surface: usize,
-    triangles: usize,
+    pub(super) surface: usize,
+    pub(super) triangles: usize,
     parts: Vec<mapscene::Part>,
 }
 
 /// What a gizmo drag does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransformMode {
+pub(super) enum TransformMode {
     Move,
     Rotate,
     Scale,
 }
 
 impl TransformMode {
-    const ALL: [(TransformMode, &'static str); 3] = [(TransformMode::Move, "Move"), (TransformMode::Rotate, "Rotate"), (TransformMode::Scale, "Scale")];
+    pub(super) const ALL: [(TransformMode, &'static str); 3] = [(TransformMode::Move, "Move"), (TransformMode::Rotate, "Rotate"), (TransformMode::Scale, "Scale")];
 }
 
 /// A gizmo drag in progress: the object, the world axis, the placement at the start and the screen vector one gizmo length
@@ -117,10 +117,13 @@ struct AxisHandle {
 }
 
 /// What the inspector asks the view to do.
-enum InspectorAction {
+pub(super) enum InspectorAction {
     Undo,
     Redo,
+    Validate,
+    Plan,
     Save,
+    ExportMap,
     Duplicate,
     Delete,
     AddEntity,
@@ -237,11 +240,11 @@ pub(super) struct MapView {
     title: String,
     viewer: Option<Viewer>,
     /// The theme's marker colours (set by the app when the theme changes).
-    chrome: crate::theme::MarkerColors,
+    pub(super) chrome: crate::theme::MarkerColors,
     /// The theme's UI colours, for the inspector and overlay.
-    colors: crate::theme::ThemeColors,
+    pub(super) colors: crate::theme::ThemeColors,
     /// The theme's icon glyphs.
-    icons: crate::theme::IconMap,
+    pub(super) icons: crate::theme::IconMap,
     camera: Camera,
     model: Option<Arc<Model>>,
     names: Vec<String>,
@@ -249,7 +252,7 @@ pub(super) struct MapView {
     shading: Shading,
     cull: Cull,
     wire: bool,
-    visible: Vec<bool>,
+    pub(super) visible: Vec<bool>,
     /// The map's lights, as the viewer draws them (the sun's marker sits at the middle of the play area), what is drawn, and the
     /// light under the pointer or pinned by `ATLAS_VIEW=light=N`.
     lights: MapLights,
@@ -282,28 +285,32 @@ pub(super) struct MapView {
     pub(super) rx: Option<Receiver<MapMessage>>,
     /// The editable source of a CoDOL map (collision brushes, static models, entities) and its undo history, when the zone
     /// has one. Kept across the view's lifetime so picking and the gizmo can address its objects.
-    doc: Option<MapEdit>,
+    pub(super) doc: Option<MapEdit>,
     /// The editor layers appended after the world's surfaces, with the object of each run.
-    layers: Vec<LayerInfo>,
+    pub(super) layers: Vec<LayerInfo>,
     /// How many surfaces of `model` are the zone's world, before the editor layers.
     base_surfaces: usize,
     /// The terrain collision layer, kept to rebuild the preview after an edit.
     terrain: Option<mapscene::Layer>,
     /// The selected editable object, the one under the pointer, and the gizmo drag in progress.
-    selection: Option<Object>,
+    pub(super) selection: Option<Object>,
     hover_object: Option<Object>,
     drag: Option<DragState>,
     /// What the gizmo does (move, rotate or scale).
-    mode: TransformMode,
+    pub(super) mode: TransformMode,
     /// Snap step for gizmo drags in world units; 0 turns snapping off.
-    grid: f64,
+    pub(super) grid: f64,
     /// Inspector state: the entity key being edited, its value, and a key/value to add.
-    key_choice: Option<usize>,
-    value_buf: String,
-    new_key: String,
-    new_value: String,
+    pub(super) key_choice: Option<usize>,
+    pub(super) value_buf: String,
+    pub(super) new_key: String,
+    pub(super) new_value: String,
     /// What the last edit or save did.
-    message: Option<String>,
+    pub(super) message: Option<String>,
+    /// Pre-save integrity report produced by Check or before Save.
+    pub(super) validation: Option<crate::zone::backend::PreSaveReport>,
+    /// Dedicated Map Editor panel state (outliner, layers, plan preview).
+    pub(super) editor: super::mapeditor::EditorState,
     cursor_locked: bool,
     cursor_grab_applied: bool,
     skip_next_mouse_delta: bool,
@@ -337,6 +344,11 @@ impl MapView {
                 _ => {}
             }
         }
+    }
+
+    /// Adds `deg` degrees to the camera yaw (used by `ATLAS_SHOT_ORBIT_STEP`).
+    pub fn orbit_yaw_by(&mut self, deg: f32) {
+        self.camera.yaw += deg.to_radians();
     }
 
     /// Whether the map or its textures are still being read (the screenshot hook waits for this).
@@ -448,7 +460,7 @@ impl MapView {
     }
 
     /// Writes one static model's moved marker into the displayed surface, updating only that surface's vertex range.
-    fn preview_static(&mut self, index: usize) {
+    pub(super) fn preview_static(&mut self, index: usize) {
         let boxed = {
             let Some(doc) = self.doc.as_ref() else { return };
             let Some(model) = doc.source().models.get(index) else { return };
@@ -514,7 +526,7 @@ impl MapView {
 
     /// Moves the selected object to `origin` in the working source. Static models update their marker live; entities and
     /// brushes are rebuilt when the drag ends.
-    fn apply_origin(&mut self, object: Object, origin: [f64; 3]) {
+    pub(super) fn apply_origin(&mut self, object: Object, origin: [f64; 3]) {
         let Some(doc) = self.doc.as_mut() else { return };
         match object {
             Object::Static(index) => {
@@ -548,7 +560,7 @@ impl MapView {
     }
 
     /// Scales a static model uniformly.
-    fn apply_scale(&mut self, object: Object, scale: f64) {
+    pub(super) fn apply_scale(&mut self, object: Object, scale: f64) {
         let Some(Object::Static(index)) = matches!(object, Object::Static(_)).then_some(object) else { return };
         let Some(doc) = self.doc.as_mut() else { return };
         let Some(model) = doc.source_mut().models.get_mut(index) else { return };
@@ -556,8 +568,18 @@ impl MapView {
         self.preview_static(index);
     }
 
+    /// Frames the camera around `object`'s bounds when available.
+    pub(super) fn focus_object(&mut self, object: Object) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        if let Some((lo, hi)) = mapscene::object_bounds(doc.source(), object, &self.chrome) {
+            let lo3 = [lo[0] as f32, lo[1] as f32, lo[2] as f32];
+            let hi3 = [hi[0] as f32, hi[1] as f32, hi[2] as f32];
+            self.camera.fit(lo3, hi3);
+        }
+    }
+
     /// The inspector's rows for an object: a title, display rows, and an entity's key names.
-    fn selection_rows(&self, object: Object) -> Option<(String, Vec<(String, String)>, Vec<String>)> {
+    pub(super) fn selection_rows(&self, object: Object) -> Option<(String, Vec<(String, String)>, Vec<String>)> {
         let source = self.doc.as_ref()?.source();
         Some(match object {
             Object::Static(index) => {
@@ -600,161 +622,11 @@ impl MapView {
         })
     }
 
-    /// The right-hand editor panel: undo/redo, snap, the selection's values and the structure buttons.
-    fn inspector_ui(&mut self, ui: &mut egui::Ui) -> Option<InspectorAction> {
-        self.doc.as_ref()?;
-        let icons = self.icons.clone();
-        let mut action = None;
-        egui::Panel::right("map_edit_inspector").resizable(true).default_size(310.0).show(ui, |ui| {
-            let (dirty, can_undo, can_redo, read_only) =
-                self.doc.as_ref().map_or((false, false, false, false), |d| (d.is_dirty(), d.can_undo(), d.can_redo(), d.read_only()));
-            ui.horizontal(|ui| {
-                ui.heading("Map edit");
-                if dirty {
-                    ui.colored_label(crate::app::extras::col(self.colors.warning), "modified");
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(can_undo, egui::Button::new(crate::app::extras::icon_label_text(crate::theme::Icon::Undo, "Undo", &icons))).on_hover_text("Ctrl+Z").clicked() {
-                    action = Some(InspectorAction::Undo);
-                }
-                if ui.add_enabled(can_redo, egui::Button::new(crate::app::extras::icon_label_text(crate::theme::Icon::Redo, "Redo", &icons))).on_hover_text("Ctrl+Y").clicked() {
-                    action = Some(InspectorAction::Redo);
-                }
-                if ui
-                    .add_enabled(!read_only, egui::Button::new(crate::app::extras::icon_label_text(crate::theme::Icon::Save, "Save zone…", &icons)))
-                    .on_hover_text(if read_only {
-                        "This zone holds only a type-42 addon map-entities record; writing is not supported yet"
-                    } else {
-                        "Write the edited zone (unsigned) and re-read it as the new baseline"
-                    })
-                    .clicked()
-                {
-                    action = Some(InspectorAction::Save);
-                }
-            });
-            if read_only {
-                ui.weak("Read-only: this zone holds only a type-42 addon map-entities record (entities, no collision map).");
-            }
-            ui.horizontal(|ui| {
-                ui.label("Snap");
-                ui.add(egui::DragValue::new(&mut self.grid).range(0.0..=1024.0).speed(1.0).suffix(" u"));
-                ui.weak("Shift: free");
-            });
-            ui.horizontal(|ui| {
-                ui.label("Gizmo");
-                for (mode, label) in TransformMode::ALL {
-                    let enabled = mode == TransformMode::Move || matches!(self.selection, Some(Object::Static(_)));
-                    let icon = match mode {
-                        TransformMode::Move => crate::theme::Icon::Move,
-                        TransformMode::Rotate => crate::theme::Icon::Rotate,
-                        TransformMode::Scale => crate::theme::Icon::Scale,
-                    };
-                    ui.add_enabled_ui(enabled, |ui| {
-                        ui.selectable_value(&mut self.mode, mode, crate::app::extras::icon_label_text(icon, label, &icons));
-                    });
-                }
-            });
-            ui.separator();
-            let Some(object) = self.selection else {
-                if let Some(doc) = self.doc.as_ref() {
-                    let source = doc.source();
-                    let brushes = source.world.len() + source.submodels.iter().map(|(_, b)| b.len()).sum::<usize>();
-                    ui.weak(format!("{} entities · {} static models · {brushes} brushes", source.entities.len(), source.models.len()));
-                }
-                ui.weak("Click a static model, entity or brush in the view to select it.");
-                if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Add, "Add entity here", &icons)).on_hover_text("A script_origin at the camera's target").clicked() {
-                    action = Some(InspectorAction::AddEntity);
-                }
-                if let Some(message) = &self.message {
-                    ui.separator();
-                    ui.label(message);
-                }
-                return;
-            };
-            let Some((title, rows, keys)) = self.selection_rows(object) else {
-                self.selection = None;
-                return;
-            };
-            ui.strong(title);
-            egui::Grid::new("map_selection_grid").num_columns(2).striped(true).show(ui, |ui| {
-                for (key, value) in &rows {
-                    ui.weak(key);
-                    ui.label(value);
-                    ui.end_row();
-                }
-            });
-            match object {
-                Object::Static(_) => {
-                    ui.horizontal(|ui| {
-                        if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Add, "Duplicate (+64 X)", &icons)).clicked() {
-                            action = Some(InspectorAction::Duplicate);
-                        }
-                        if ui.button(crate::app::extras::icon_label_text(crate::theme::Icon::Delete, "Delete", &icons)).clicked() {
-                            action = Some(InspectorAction::Delete);
-                        }
-                    });
-                }
-                Object::Entity(entity) => {
-                    ui.separator();
-                    ui.label("Edit a key");
-                    let mut choice = self.key_choice.filter(|i| *i < keys.len());
-                    egui::ComboBox::from_id_salt("map_entity_key")
-                        .selected_text(choice.map(|i| keys[i].clone()).unwrap_or_else(|| "key…".to_string()))
-                        .show_ui(ui, |ui| {
-                            for (i, key) in keys.iter().enumerate() {
-                                if ui.selectable_label(choice == Some(i), key).clicked() {
-                                    choice = Some(i);
-                                    self.value_buf = self
-                                        .doc
-                                        .as_ref()
-                                        .and_then(|d| d.source().entities.get(entity))
-                                        .and_then(|e| e.keys.get(i))
-                                        .map(|(_, v)| v.clone())
-                                        .unwrap_or_default();
-                                }
-                            }
-                        });
-                    self.key_choice = choice;
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.value_buf).desired_width(150.0));
-                        if ui.button("Apply").clicked() {
-                            if let Some(i) = self.key_choice {
-                                action = Some(InspectorAction::SetKey(entity, i, self.value_buf.clone()));
-                            }
-                        }
-                        if ui.button("Remove").clicked() {
-                            if let Some(i) = self.key_choice {
-                                action = Some(InspectorAction::RemoveKey(entity, i));
-                                self.key_choice = None;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.new_key).hint_text("key").desired_width(90.0));
-                        ui.add(egui::TextEdit::singleline(&mut self.new_value).hint_text("value").desired_width(110.0));
-                        if ui.button("Add").clicked() {
-                            action = Some(InspectorAction::AddKey(self.new_key.clone(), self.new_value.clone()));
-                        }
-                    });
-                    if ui.button("Delete entity").clicked() {
-                        action = Some(InspectorAction::Delete);
-                    }
-                }
-                Object::Brush { .. } => {
-                    ui.weak("Brush shape editing is not supported yet; move static models and entities.");
-                }
-            }
-            if let Some(message) = &self.message {
-                ui.separator();
-                ui.label(message);
-            }
-        });
-        action
-    }
-
     /// Runs an inspector action: undo/redo, save, and the structure edits (all undoable except save).
     fn apply_action(&mut self, action: InspectorAction) {
+        if !matches!(action, InspectorAction::Validate | InspectorAction::Plan | InspectorAction::ExportMap) {
+            self.editor.plan_summary = None;
+        }
         match action {
             InspectorAction::Undo => {
                 if let Some(doc) = self.doc.as_mut() {
@@ -772,11 +644,63 @@ impl MapView {
                 }
                 self.rebuild_layers();
             }
+            InspectorAction::Validate => {
+                if let Some(doc) = self.doc.as_ref() {
+                    let report = doc.validate();
+                    self.message = Some(format!("check: {} error(s), {} warning(s)", report.errors(), report.warnings()));
+                    self.validation = Some(report);
+                }
+            }
+            InspectorAction::Plan => {
+                if let Some(doc) = self.doc.as_ref() {
+                    match doc.plan() {
+                        Ok(plan) => {
+                            let summary = super::mapeditor::format_plan_summary(&plan);
+                            self.editor.plan_summary = Some(summary);
+                            self.message = Some(format!(
+                                "plan: {} models, {} collision, entities {}",
+                                plan.models_changed,
+                                plan.collision_changed,
+                                if plan.entities_changed { "changed" } else { "unchanged" }
+                            ));
+                        }
+                        Err(e) => {
+                            let msg = format!("plan failed: {e:#}");
+                            self.editor.plan_summary = Some(msg.clone());
+                            self.message = Some(msg);
+                        }
+                    }
+                }
+            }
+            InspectorAction::ExportMap => {
+                let Some(doc) = self.doc.as_ref() else { return };
+                let file = format!("{}.map", doc.name());
+                let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(&file)
+                    .add_filter("Radiant map", &["map"])
+                    .save_file()
+                else {
+                    return;
+                };
+                let text = crate::zone::mapsrc::to_map(doc.source());
+                self.message = Some(match std::fs::write(&path, text) {
+                    Ok(()) => format!("exported {}", path.display()),
+                    Err(e) => format!("export failed: {e}"),
+                });
+            }
             InspectorAction::Save => {
                 let Some(doc) = self.doc.as_mut() else { return };
+                let report = doc.validate();
+                if !report.is_ok() {
+                    self.message = Some(format!("save blocked: {} validation error(s) — see inspector", report.errors()));
+                    self.validation = Some(report);
+                    return;
+                }
+                self.validation = (!report.issues.is_empty()).then_some(report);
                 let file = format!("{}.ff", doc.name());
                 let Some(path) = rfd::FileDialog::new().set_file_name(&file).add_filter("fastfile", &["ff"]).save_file() else { return };
                 let result = doc.save(&path);
+                self.editor.plan_summary = None;
                 self.message = Some(match result {
                     Ok(plan) => format!("saved {}: {} models, {} with collision, entities {}", path.display(), plan.models_changed, plan.collision_changed, plan.entities_changed),
                     Err(e) => format!("save failed: {e:#}"),
@@ -922,6 +846,8 @@ impl Default for MapView {
             tex_tx: None,
             rx: None,
             doc: None,
+            validation: None,
+            editor: super::mapeditor::EditorState::default(),
             layers: Vec::new(),
             base_surfaces: 0,
             terrain: None,
@@ -1135,9 +1061,12 @@ impl App {
         self.mapview.light_pin = None;
         self.mapview.rx = Some(rx);
         self.mapview.doc = None;
+        self.mapview.validation = None;
         log::log(format!("reading the map of {name}"));
         let terrain_base = self.mapview.chrome.terrain_base;
+        let job = self.jobs.start(format!("Loading map {name}"));
         std::thread::spawn(move || {
+            let _job = job;
             // A panic in a reader must not leave the view waiting on a channel nobody sends to: deliver it as the result.
             let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let r = load_map(&path, &root).map_err(|e| format!("{e:#}"));
@@ -1157,7 +1086,7 @@ impl App {
         });
     }
 
-    fn poll_mapview(&mut self) {
+    pub(super) fn poll_mapview(&mut self) {
         let message = {
             let Some(rx) = &self.mapview.rx else { return };
             rx.try_recv()
@@ -1251,6 +1180,8 @@ impl App {
                     log::log(format!("map {}: {} collision brushes, {} brush models, {} static models, {} entities", self.mapview.title, src.world.len(), src.submodels.len(), src.models.len(), src.entities.len()));
                 }
                 self.mapview.doc = document;
+                self.mapview.validation = None;
+                self.mapview.editor.reset_for_map(self.mapview.doc.is_some());
                 self.mapview.base_surfaces = self.mapview.layers.first().map_or(model.surfaces.len(), |l| l.surface);
                 self.mapview.selection = None;
                 self.mapview.hover_object = None;
@@ -1296,9 +1227,25 @@ impl App {
         let hashes = Arc::clone(&self.mapview.image_hashes);
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8);
         let per = wanted.len().div_ceil(threads).max(1);
+        let total_tex = wanted.len();
+        let tex_job = Arc::new(self.jobs.start(format!("Decoding map textures ({total_tex})")));
+        let tex_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tex_job.set_progress(0, total_tex);
         for chunk in wanted.chunks(per) {
-            let (chunk, tx, images, ipaks, iw6s, iw7s, hashes, ctx) = (chunk.to_vec(), tx.clone(), images.clone(), ipaks.clone(), iw6s.clone(), iw7s.clone(), Arc::clone(&hashes), self.ctx.clone());
+            let (chunk, tx, images, ipaks, iw6s, iw7s, hashes, ctx, job, done) = (
+                chunk.to_vec(),
+                tx.clone(),
+                images.clone(),
+                ipaks.clone(),
+                iw6s.clone(),
+                iw7s.clone(),
+                Arc::clone(&hashes),
+                self.ctx.clone(),
+                Arc::clone(&tex_job),
+                Arc::clone(&tex_done),
+            );
             std::thread::spawn(move || {
+                let _job = job;
                 for key in chunk {
                     let clean = key.strip_prefix(',').unwrap_or(&key);
                     let r = (|| -> Result<TexImage> {
@@ -1333,13 +1280,15 @@ impl App {
                     })()
                     .map_err(|e| format!("{e:#}"));
                     let _ = tx.send((key, r));
+                    let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    _job.set_progress(n, total_tex);
                     ctx.request_repaint();
                 }
             });
         }
     }
 
-    fn poll_map_textures(&mut self) {
+    pub(super) fn poll_map_textures(&mut self) {
         let Some(rx) = &self.mapview.tex_rx else { return };
         let mut got = Vec::new();
         while let Ok(x) = rx.try_recv() {
@@ -1362,7 +1311,11 @@ impl App {
         self.poll_mapview();
         self.request_map_textures();
         self.poll_map_textures();
-        if let Some(action) = self.mapview.inspector_ui(ui) {
+        self.mapview.editor.ensure_initialized(self.mapview.doc.is_some());
+        if let Some(action) = super::mapeditor::outliner_ui(&mut self.mapview, ui) {
+            self.mapview.apply_action(action);
+        }
+        if let Some(action) = super::mapeditor::inspector_ui(&mut self.mapview, ui) {
             self.mapview.apply_action(action);
         }
         if !self.mapview.uploaded {
@@ -1373,6 +1326,46 @@ impl App {
                 v.set_features(self.mapview.use_normal, self.mapview.use_spec);
                 self.mapview.uploaded = true;
             }
+        }
+        // Prompt to explore the game install when a map is opened standalone without a loaded texture catalog.
+        let mut explore_root: Option<PathBuf> = None;
+        if let super::OpenScope::Fastfile { base_root, .. } = &self.scope
+            && self.catalog.is_none()
+            && self.scan.is_none()
+            && self.mapview.model.is_some()
+        {
+            let warn = super::extras::col(self.theme.colors.warning);
+            let bg = egui::Color32::from_rgba_unmultiplied(warn.r(), warn.g(), warn.b(), 28);
+            egui::Frame::new()
+                .fill(bg)
+                .stroke(egui::Stroke::new(1.0, warn.gamma_multiply(0.6)))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("External textures & fastfile assets not loaded.").color(warn));
+                        if let Some(base) = base_root.clone() {
+                            if ui
+                                .small_button("Explore game")
+                                .on_hover_text(format!("Scan {} to load textures and companion assets", base.display()))
+                                .clicked()
+                            {
+                                explore_root = Some(base);
+                            }
+                        } else if ui
+                            .small_button("Choose game folder…")
+                            .on_hover_text("Pick the game install folder to load textures and companion assets")
+                            .clicked()
+                            && let Some(dir) = rfd::FileDialog::new().set_title("Game folder").pick_folder()
+                        {
+                            explore_root = Some(dir);
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(base) = explore_root {
+            self.open_root(base);
         }
         let mv = &mut self.mapview;
         ui.horizontal_wrapped(|ui| {
@@ -1439,9 +1432,11 @@ impl App {
                     }
                 }
             }
-            for info in &mv.layers {
-                if let Some(on) = mv.visible.get_mut(info.surface) {
-                    ui.checkbox(on, format!("{} ({})", info.name, info.triangles)).on_hover_text("An editor layer: what the map is made of for an editor, drawn as flat coloured solids and markers.");
+            if mv.doc.is_none() {
+                for info in &mv.layers {
+                    if let Some(on) = mv.visible.get_mut(info.surface) {
+                        ui.checkbox(on, format!("{} ({})", info.name, info.triangles)).on_hover_text("An editor layer: what the map is made of for an editor, drawn as flat coloured solids and markers.");
+                    }
                 }
             }
             if ui.button("Reset view").clicked() {
@@ -1471,6 +1466,7 @@ impl App {
             }
             ui.weak(format!("{} · Click: select · Drag: orbit · F: fly · Esc: clear", self.settings.camera_style.hint()));
         });
+        super::mapeditor::tool_palette_strip(mv, ui);
         let ctx = ui.ctx().clone();
         if mv.cursor_locked && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !ctx.input(|i| i.focused)) {
             mv.release_cursor_lock(&ctx);

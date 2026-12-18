@@ -54,6 +54,7 @@ enum MapJob {
 pub(super) struct MapsState {
     rows: Vec<ZoneRow>,
     for_root: Option<PathBuf>,
+    rows_rx: Option<Receiver<(PathBuf, Vec<ZoneRow>)>>,
     filter: String,
     selected: Option<usize>,
     pub(super) message: Option<String>,
@@ -190,14 +191,14 @@ impl App {
         self.games_open = open;
         for f in check_shallow {
             self.games.verified.insert(f.clone());
-            self.games.start_check(ctx, f, false);
+            self.games.start_check(ctx, &self.jobs, f, false);
         }
         for (f, prev) in revalidate {
-            self.games.revalidate_if_stale(ctx, f, prev);
+            self.games.revalidate_if_stale(ctx, &self.jobs, f, prev);
         }
         if let Some(f) = check {
             self.games.verified.insert(f.clone());
-            self.games.start_check(ctx, f, true);
+            self.games.start_check(ctx, &self.jobs, f, true);
         }
         if let Some(f) = remove {
             self.settings.recent.retain(|r| *r != f);
@@ -253,43 +254,68 @@ impl App {
         if self.maps.for_root.as_ref() == Some(&root) {
             return;
         }
-        let mut rows: Vec<ZoneRow> = zexport::survey_files(&root)
-            .into_iter()
-            .filter_map(|p| {
-                // the NX1 development build (`NXff0100` / `NXffu100`) is not a CoDOL/S1 fastfile: label it from its own header.
-                let build = match fastfile::peek(&p) {
-                    Ok(peek) => fastfile::version_info(peek.family, peek.version)
-                        .build
-                        .to_string(),
-                    Err(_) => {
-                        use std::io::Read;
-                        let mut head = [0u8; 12];
-                        std::fs::File::open(&p).ok()?.read_exact(&mut head).ok()?;
-                        if head.starts_with(b"NXff") {
-                            format!(
-                                "Future Warfare (NX1, v{})",
-                                u32::from_be_bytes(head[8..12].try_into().ok()?)
-                            )
-                        } else {
-                            return None;
-                        }
-                    }
-                };
-                Some(ZoneRow {
-                    name: p.file_name()?.to_string_lossy().into_owned(),
-                    build,
-                    size: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
-                    path: p,
-                })
-            })
-            .collect();
-        rows.sort_by_key(|r| r.name.to_ascii_lowercase());
-        self.maps.rows = rows;
-        self.maps.for_root = Some(root);
+        self.maps.for_root = Some(root.clone());
+        self.maps.rows.clear();
         self.maps.selected = None;
+        self.maps.message = Some("Loading zones…".to_string());
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        self.maps.rows_rx = Some(rx);
+        let job = self.jobs.start("Surveying map zones");
+        std::thread::spawn(move || {
+            let _job = job;
+            let mut rows: Vec<ZoneRow> = zexport::survey_files(&root)
+                .into_iter()
+                .filter_map(|p| {
+                    // the NX1 development build (`NXff0100` / `NXffu100`) is not a CoDOL/S1 fastfile: label it from its own header.
+                    let build = match fastfile::peek(&p) {
+                        Ok(peek) => fastfile::version_info(peek.family, peek.version)
+                            .build
+                            .to_string(),
+                        Err(_) => {
+                            use std::io::Read;
+                            let mut head = [0u8; 12];
+                            std::fs::File::open(&p).ok()?.read_exact(&mut head).ok()?;
+                            if head.starts_with(b"NXff") {
+                                format!(
+                                    "Future Warfare (NX1, v{})",
+                                    u32::from_be_bytes(head[8..12].try_into().ok()?)
+                                )
+                            } else {
+                                return None;
+                            }
+                        }
+                    };
+                    Some(ZoneRow {
+                        name: p.file_name()?.to_string_lossy().into_owned(),
+                        build,
+                        size: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                        path: p,
+                    })
+                })
+                .collect();
+            rows.sort_by_key(|r| r.name.to_ascii_lowercase());
+            let _ = tx.send((root, rows));
+            ctx.request_repaint();
+        });
     }
 
-    fn poll_maps(&mut self) {
+    pub(super) fn poll_maps(&mut self) {
+        if let Some(rx) = &self.maps.rows_rx {
+            match rx.try_recv() {
+                Ok((root, rows)) => {
+                    if self.maps.for_root.as_ref() == Some(&root) {
+                        self.maps.message = Some(format!("{} zones", rows.len()));
+                        self.maps.rows = rows;
+                    }
+                    self.maps.rows_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.maps.rows_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(rx) = &self.maps.rx else { return };
         let Ok(job) = rx.try_recv() else { return };
         self.maps.rx = None;
@@ -349,7 +375,9 @@ impl App {
         let ctx = self.ctx.clone();
         self.maps.message = Some(format!("Reading {name} ..."));
         log::log(format!("reading zone {name}"));
+        let job = self.jobs.start(format!("Reading zone: {name}"));
         std::thread::spawn(move || {
+            let _job = job;
             let job = crate::zone_cache::codol_asset_list(&root, &path)
                 .map(|assets| work(assets, name))
                 .unwrap_or_else(|e| MapJob::Message(format!("{e:#}")));
@@ -391,6 +419,9 @@ impl App {
                     .hint_text("filter zones…")
                     .desired_width(220.0),
             );
+            if self.maps.rows_rx.is_some() {
+                ui.spinner();
+            }
             ui.weak(format!("{} zones", self.maps.rows.len()));
         });
         let words: Vec<String> = self
@@ -539,27 +570,31 @@ impl GamesState {
         self.tx.as_ref().unwrap().clone()
     }
 
-    fn start_check(&mut self, ctx: &egui::Context, folder: String, deep: bool) {
+    fn start_check(&mut self, ctx: &egui::Context, jobs: &super::jobs::JobBoard, folder: String, deep: bool) {
         let tx = self.ensure_channel();
         self.next_gen += 1;
         let id = self.next_gen;
         self.generation.insert(folder.clone(), id);
         self.in_flight.insert(folder.clone(), id);
         let ctx = ctx.clone();
+        let job = jobs.start(format!("Checking game: {}", Path::new(&folder).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone())));
         std::thread::spawn(move || {
+            let _job = job;
             let info = gameinfo::detect(Path::new(&folder), deep);
             let _ = tx.send((folder, id, info));
             ctx.request_repaint();
         });
     }
 
-    fn revalidate_if_stale(&mut self, ctx: &egui::Context, folder: String, prev: GameInfo) {
+    fn revalidate_if_stale(&mut self, ctx: &egui::Context, jobs: &super::jobs::JobBoard, folder: String, prev: GameInfo) {
         let tx = self.ensure_channel();
         self.next_gen += 1;
         let id = self.next_gen;
         self.generation.insert(folder.clone(), id);
         let ctx = ctx.clone();
+        let job = jobs.start(format!("Revalidating: {}", Path::new(&folder).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone())));
         std::thread::spawn(move || {
+            let _job = job;
             if prev.is_stale() {
                 let info = gameinfo::detect(Path::new(&folder), prev.deep);
                 let _ = tx.send((folder, id, info));

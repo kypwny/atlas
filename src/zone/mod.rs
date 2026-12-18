@@ -2,6 +2,7 @@
 
 pub mod addon;
 pub mod audit;
+pub mod backend;
 pub mod convert;
 pub mod convert_basic;
 pub mod convert_cli;
@@ -27,6 +28,7 @@ pub mod fastfile;
 pub mod hq;
 pub mod h2;
 pub mod iw_assets;
+pub mod linker;
 pub mod iw_world;
 pub mod iw6;
 pub mod iw6_assets;

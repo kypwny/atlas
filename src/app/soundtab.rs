@@ -55,7 +55,7 @@ struct PlayFx {
 }
 
 impl Audio {
-    fn play(&mut self, s: &Sound) -> Result<(), String> {
+    fn play(&mut self, s: &Sound, volume: f32) -> Result<(), String> {
         self.stop();
         let pcm = s.pcm16().ok_or_else(|| format!("{} is not played here; export it instead", s.format_name()))?;
         let ch = std::num::NonZeroU16::new(s.channels.max(1)).unwrap();
@@ -67,10 +67,17 @@ impl Audio {
         }
         let samples: Vec<f32> = pcm.iter().map(|&v| v as f32 / 32768.0).collect();
         let player = rodio::Player::connect_new(self.sink.as_ref().unwrap().mixer());
+        player.set_volume(volume.clamp(0.0, 2.0));
         player.append(rodio::buffer::SamplesBuffer::new(ch, rate, samples));
         self.player = Some(player);
         self.started = Some(Instant::now());
         Ok(())
+    }
+
+    fn set_volume(&self, volume: f32) {
+        if let Some(p) = &self.player {
+            p.set_volume(volume.clamp(0.0, 2.0));
+        }
     }
 
     fn stop(&mut self) {
@@ -117,6 +124,9 @@ pub(super) struct SoundState {
     rx: Option<Receiver<Result<Vec<Sound>, String>>>,
     export_rx: Option<Receiver<(Vec<(String, Done)>, String)>>,
     audio: Audio,
+    volume: f32,
+    muted: bool,
+    looping: bool,
     /// What was worked out about the selected sound: (sound index, figures and curves, the spectrogram as a texture).
     view: Option<(usize, Arc<View>, Option<TextureHandle>)>,
     /// Optional `ATLAS_SOUND_VISUAL` / `ATLAS_SOUND_MODE` overrides for screenshots without mutating saved settings.
@@ -200,7 +210,15 @@ impl App {
         zones.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
         let mode_override = crate::config::env_var("SOUND_MODE").ok().and_then(|s| SoundVisualMode::from_code(&s));
         let visual_override = crate::config::env_var("SOUND_VISUAL").ok().and_then(|s| SoundVisual::from_code(&s));
-        self.sounds = SoundState { zones, for_root: Some(root), pending: crate::config::env_var("SOUND_ZONE").ok(), visual_override, mode_override, ..Default::default() };
+        self.sounds = SoundState {
+            zones,
+            for_root: Some(root),
+            pending: crate::config::env_var("SOUND_ZONE").ok(),
+            visual_override,
+            mode_override,
+            volume: 1.0,
+            ..Default::default()
+        };
     }
 
     fn start_sound_load(&mut self, zone: usize) {
@@ -219,7 +237,9 @@ impl App {
         log::log(format!("sounds: reading {name}"));
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
+        let job = self.jobs.start(format!("Loading sounds: {name}"));
         std::thread::spawn(move || {
+            let _job = job;
             let r = match src {
                 SoundSource::Zone(path) => sound::read_zone_with_root(&path, root.as_deref()),
                 SoundSource::Iwd(path) => sound::read_iwd(&path),
@@ -233,7 +253,7 @@ impl App {
         self.sounds.rx = Some(rx);
     }
 
-    fn poll_sounds(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_sounds(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.sounds.rx {
             ctx.request_repaint_after(Duration::from_millis(200));
             if let Ok(r) = rx.try_recv() {
@@ -324,7 +344,8 @@ impl App {
     }
 
     fn play_sound(&mut self, s: &Sound) {
-        if let Err(e) = self.sounds.audio.play(s) {
+        let vol = if self.sounds.muted { 0.0 } else { self.sounds.volume };
+        if let Err(e) = self.sounds.audio.play(s, vol) {
             self.sounds.audio.error = Some(e);
         } else {
             self.sounds.audio.error = None;
@@ -338,12 +359,17 @@ impl App {
         let fmt = self.sounds.export_format;
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
-        self.sounds.message = Some(format!("Writing {} sounds …", list.len()));
+        let export_total = list.len();
+        self.sounds.message = Some(format!("Writing {export_total} sounds …"));
+        let job = self.jobs.start(format!("Exporting sounds ({export_total})"));
+        job.set_progress(0, export_total);
         std::thread::spawn(move || {
+            let _job = job;
             let mut marks = Vec::new();
-            for s in &list {
+            for (idx, s) in list.iter().enumerate() {
                 let r = sound::write_all_as(&[s.as_ref()], &dir, fmt);
                 marks.push((s.name.clone(), if r.is_ok() { Done::Exported } else { Done::Failed }));
+                _job.set_progress(idx + 1, export_total);
             }
             let failed = marks.iter().filter(|(_, d)| *d == Done::Failed).count();
             let msg = format!("{} sounds written to {}{}", list.len() - failed, dir.display(), if failed > 0 { format!(", {failed} failed") } else { String::new() });
@@ -592,11 +618,18 @@ impl App {
             return;
         };
         let Some(s) = self.sounds.sounds.get(i).cloned() else { return };
-        let playing = self.sounds.audio.playing();
+        let mut playing = self.sounds.audio.playing();
+        if self.sounds.looping && self.sounds.fx.was_playing && !playing && self.sounds.audio.started.is_some() {
+            self.play_sound(&s);
+            playing = self.sounds.audio.playing();
+        }
+        if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::L)) {
+            self.sounds.looping = !self.sounds.looping;
+        }
         let before_fx = self.settings.sound_fx.clone();
         ui.horizontal_wrapped(|ui| {
             let btn_text = if playing { "Stop" } else { "Play" };
-            if ui.button(btn_text).clicked() {
+            if ui.button(btn_text).on_hover_text("Space").clicked() {
                 if playing {
                     self.sounds.audio.stop();
                 } else {
@@ -605,8 +638,29 @@ impl App {
             }
             let pos = self.sounds.audio.position().filter(|_| self.sounds.audio.playing());
             ui.monospace(format!("{} / {}", clock(pos.map_or(0.0, |p| p.as_secs_f32())), s.seconds().map_or("?".into(), clock)));
+            ui.selectable_label(self.sounds.looping, "Loop")
+                .on_hover_text("Repeat playback automatically (L)")
+                .clicked()
+                .then(|| self.sounds.looping = !self.sounds.looping);
+            if ui
+                .selectable_label(self.sounds.muted, if self.sounds.muted { "Muted" } else { "Mute" })
+                .clicked()
+            {
+                self.sounds.muted = !self.sounds.muted;
+                self.sounds.audio.set_volume(if self.sounds.muted { 0.0 } else { self.sounds.volume });
+            }
+            let mut vol_pct = (self.sounds.volume * 100.0).round();
+            if ui
+                .add(egui::Slider::new(&mut vol_pct, 0.0..=150.0).suffix("%").show_value(true))
+                .changed()
+            {
+                self.sounds.volume = (vol_pct / 100.0).clamp(0.0, 1.5);
+                if self.sounds.muted && self.sounds.volume > 0.0 {
+                    self.sounds.muted = false;
+                }
+                self.sounds.audio.set_volume(if self.sounds.muted { 0.0 } else { self.sounds.volume });
+            }
             ui.separator();
-            ui.weak("View");
             let mut active_visual = self.sounds.visual_override.unwrap_or(self.settings.sound_fx.visual);
             for (v, name) in SoundVisual::ALL {
                 if ui.selectable_value(&mut active_visual, v, name).clicked() {
@@ -615,26 +669,23 @@ impl App {
                 }
             }
             ui.separator();
-            ui.weak("Color");
             let mut active_mode = self.sounds.mode_override.unwrap_or(self.settings.sound_fx.mode);
-            for (m, name) in SoundVisualMode::ALL {
-                if ui.selectable_value(&mut active_mode, m, name).clicked() {
-                    self.sounds.mode_override = None;
-                    self.settings.sound_fx.mode = m;
-                }
-            }
-            if active_mode == SoundVisualMode::Studio {
-                ui.checkbox(&mut self.settings.sound_fx.pulse, "Pulse").on_hover_text("pulse the accent with live loudness");
-            } else {
-                egui::ComboBox::from_id_salt("reactive_palette").width(84.0).selected_text(self.settings.sound_fx.reactive_palette.code()).show_ui(ui, |ui| {
-                    for (p, name) in ReactivePalette::ALL {
-                        ui.selectable_value(&mut self.settings.sound_fx.reactive_palette, p, name);
+            ui.menu_button("Options", |ui| {
+                ui.set_min_width(260.0);
+                ui.strong("Color mode");
+                ui.horizontal(|ui| {
+                    for (m, name) in SoundVisualMode::ALL {
+                        if ui.selectable_value(&mut active_mode, m, name).clicked() {
+                            self.sounds.mode_override = None;
+                            self.settings.sound_fx.mode = m;
+                        }
                     }
                 });
-            }
-            ui.menu_button("Theme", |ui| {
-                ui.set_min_width(250.0);
                 let fx = &mut self.settings.sound_fx;
+                if active_mode == SoundVisualMode::Studio {
+                    ui.checkbox(&mut fx.pulse, "Pulse with live loudness");
+                }
+                ui.separator();
                 ui.strong("Scan & pulse");
                 ui.checkbox(&mut fx.glow_scan, "Glowing scan");
                 ui.add_enabled(fx.glow_scan, egui::Slider::new(&mut fx.scan_fade_s, settings::SCAN_FADE_RANGE.0..=settings::SCAN_FADE_RANGE.1).step_by(0.05).suffix(" s").text("Scan fade"));

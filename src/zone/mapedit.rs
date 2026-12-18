@@ -116,6 +116,11 @@ impl MapEdit {
         &self.baseline
     }
 
+    /// Runs engine-agnostic pre-save integrity checks against the working map source.
+    pub fn validate(&self) -> super::backend::PreSaveReport {
+        super::backend::validate_map_source(&self.map)
+    }
+
     pub fn source(&self) -> &mapsrc::MapSource {
         &self.map
     }

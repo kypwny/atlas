@@ -96,7 +96,9 @@ impl App {
         self.weapons.catalog = None;
         self.weapons.applied = None;
         self.weapons.selected = None;
+        let job = self.jobs.start("Loading weapons");
         std::thread::spawn(move || {
+            let _job = job;
             let tx_batch = tx.clone();
             let ctx_batch = ctx.clone();
             let res = weapon::collect_weapons_with(&root, Some(&progress), &|game, ws, als| {
@@ -113,7 +115,7 @@ impl App {
         });
     }
 
-    fn poll_weapons(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_weapons(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.weapons.rx {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
             let mut msgs = Vec::new();
@@ -247,7 +249,9 @@ impl App {
         let ctx = self.ctx.clone();
         self.weapons.export_rx = Some(rx);
         self.weapons.last_report = Some((true, format!("Exporting {}…", bundle.name), None));
+        let job = self.jobs.start(format!("Exporting weapon: {}", bundle.name));
         std::thread::spawn(move || {
+            let _job = job;
             let res = weapon::export_weapon(&root, &bundle, &cat.sound_aliases, &dir, &opts)
                 .map(|r| (r, dir))
                 .map_err(|e| format!("{e:#}"));

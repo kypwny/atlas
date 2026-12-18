@@ -467,6 +467,8 @@ pub struct Settings {
     pub grid_bg: GridBackground,
     /// Most recent first.
     pub recent: Vec<String>,
+    /// Most recent SDK project workspace folders first.
+    pub recent_projects: Vec<String>,
     /// Image names (lowercase).
     pub favourites: BTreeSet<String>,
     pub searches: Vec<SavedSearch>,
@@ -510,6 +512,7 @@ impl Default for Settings {
             thumb: 128,
             grid_bg: GridBackground::Dark,
             recent: Vec::new(),
+            recent_projects: Vec::new(),
             favourites: BTreeSet::new(),
             searches: Vec::new(),
             image_format: Default::default(),
@@ -645,6 +648,9 @@ impl Settings {
         for r in &self.recent {
             ini.append("recent", "path", r.clone());
         }
+        for r in &self.recent_projects {
+            ini.append("recent_projects", "path", r.clone());
+        }
         for f in &self.favourites {
             ini.append("favourites", "fav", f.clone());
         }
@@ -741,6 +747,8 @@ impl Settings {
         searches.sort_by(|a, b| a.name.cmp(&b.name));
         let mut recent: Vec<String> = ini.get_all("recent", "path").into_iter().map(str::to_string).collect();
         recent.truncate(MAX_RECENT);
+        let mut recent_projects: Vec<String> = ini.get_all("recent_projects", "path").into_iter().map(str::to_string).collect();
+        recent_projects.truncate(MAX_RECENT);
         let theme = ini.get("general", "theme").filter(|t| !t.trim().is_empty()).unwrap_or(&d.theme).to_string();
         Settings {
             dark: theme == "dark",
@@ -753,6 +761,7 @@ impl Settings {
             thumb: get_u32(ini, "images", "thumb", d.thumb, THUMB_RANGE),
             grid_bg: ini.get("images", "grid_background").and_then(GridBackground::from_code).unwrap_or(d.grid_bg),
             recent,
+            recent_projects,
             favourites: ini.get_all("favourites", "fav").into_iter().map(str::to_string).collect(),
             searches,
             image_format: ini.get("images", "image_format").and_then(crate::imgexport::ImageFormat::from_code).unwrap_or(d.image_format),
@@ -817,6 +826,14 @@ impl Settings {
         self.recent.retain(|r| *r != s);
         self.recent.insert(0, s);
         self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Moves a project workspace folder to the top of the recent projects list.
+    pub fn add_recent_project(&mut self, dir: &Path) {
+        let s = dir.display().to_string();
+        self.recent_projects.retain(|r| *r != s);
+        self.recent_projects.insert(0, s);
+        self.recent_projects.truncate(MAX_RECENT);
     }
 
     /// Toggles an image's favourite mark; returns whether it is now a favourite.
@@ -917,6 +934,7 @@ mod tests {
         let mut s = Settings { dark: false, theme: "light".into(), accent: [1, 2, 3], accent_override: true, ui_scale: 1.25, thumb: 192, grid_bg: GridBackground::Checker, ..Default::default() };
         s.add_recent(Path::new("D:/a"));
         s.add_recent(Path::new("D:/b"));
+        s.add_recent_project(Path::new("D:/projects/codol_mod"));
         s.toggle_favourite("Falloff_Linear");
         s.save_search(SavedSearch { name: "icons".into(), text: "icon".into(), format: Some(13), map: Some(0), alpha: Some(true), dupes: true, favourites: false });
         s.last_tab = TabId::Sounds;

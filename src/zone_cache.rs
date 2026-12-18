@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAGIC_INDEX: &[u8; 8] = b"CZINDEX1";
 const MAGIC_MODELS: &[u8; 8] = b"CZMDLEX1";
 const MAGIC_WEAPONS: &[u8; 8] = b"CZWPNSC1";
+const MAGIC_LZ4: &[u8; 8] = b"ATLZ4\x01\0\0";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -40,13 +41,29 @@ pub fn zone_key(root: &Path, zone_path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+fn read_cache(path: &Path) -> Vec<u8> {
+    let raw = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return Vec::new(),
+    };
+    if let Some(body) = raw.strip_prefix(MAGIC_LZ4) {
+        lz4_flex::decompress_size_prepended(body).unwrap_or_default()
+    } else {
+        raw
+    }
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let compressed = lz4_flex::compress_prepend_size(bytes);
+    let mut payload = Vec::with_capacity(MAGIC_LZ4.len() + compressed.len());
+    payload.extend_from_slice(MAGIC_LZ4);
+    payload.extend_from_slice(&compressed);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    std::fs::write(&tmp, &payload)?;
     let res = std::fs::rename(&tmp, path);
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -209,7 +226,7 @@ pub struct ZoneIndexCache {
 
 impl ZoneIndexCache {
     pub fn load(path: &Path) -> Self {
-        Self::parse(&std::fs::read(path).unwrap_or_default()).unwrap_or_default()
+        Self::parse(&read_cache(path)).unwrap_or_default()
     }
 
     fn parse(data: &[u8]) -> Option<Self> {
@@ -390,7 +407,7 @@ pub struct ModelExportCache {
 
 impl ModelExportCache {
     pub fn load(path: &Path) -> Self {
-        Self::parse(&std::fs::read(path).unwrap_or_default()).unwrap_or_default()
+        Self::parse(&read_cache(path)).unwrap_or_default()
     }
 
     fn parse(data: &[u8]) -> Option<Self> {
@@ -538,7 +555,7 @@ fn read_alias(r: &mut Reader<'_>) -> Option<SoundAliasDef> {
 
 impl WeaponScanCache {
     pub fn load(path: &Path) -> Self {
-        Self::parse(&std::fs::read(path).unwrap_or_default()).unwrap_or_default()
+        Self::parse(&read_cache(path)).unwrap_or_default()
     }
 
     fn parse(data: &[u8]) -> Option<Self> {

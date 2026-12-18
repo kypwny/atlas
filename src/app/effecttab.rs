@@ -31,6 +31,13 @@ enum Facing {
     Forward,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BottomTab {
+    #[default]
+    Timeline,
+    Dependencies,
+}
+
 pub(super) struct EffectState {
     zones: Vec<(String, PathBuf)>,
     for_root: Option<PathBuf>,
@@ -68,6 +75,7 @@ pub(super) struct EffectState {
     wanted_models: Vec<String>,
     /// Models effect elements place: `None` while loading or when not found.
     models: HashMap<String, Option<Arc<LoadedModel>>>,
+    bottom_tab: BottomTab,
     model_tx: Sender<(String, Option<Arc<LoadedModel>>)>,
     model_rx: Receiver<(String, Option<Arc<LoadedModel>>)>,
     tex_tx: Option<Sender<(String, Result<TexImage, String>)>>,
@@ -109,6 +117,7 @@ impl Default for EffectState {
             wanted_images: Vec::new(),
             wanted_models: Vec::new(),
             models: HashMap::new(),
+            bottom_tab: BottomTab::Timeline,
             model_tx,
             model_rx,
             tex_tx: Some(tex_tx),
@@ -179,7 +188,9 @@ impl App {
             .filter(|p| *p != path);
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
+        let job = self.jobs.start(format!("Loading effects: {name}"));
         std::thread::spawn(move || {
+            let _job = job;
             let r = (|| -> anyhow::Result<(Library, String)> {
                 let key = zexport::find_key(&root).ok();
                 let mut lib = Library::default();
@@ -199,7 +210,7 @@ impl App {
         self.effects.rx = Some(rx);
     }
 
-    fn poll_effects(&mut self) {
+    pub(super) fn poll_effects(&mut self) {
         let Some(rx) = &self.effects.rx else { return };
         let Ok(r) = rx.try_recv() else { return };
         self.effects.rx = None;
@@ -271,13 +282,18 @@ impl App {
             for m in &new_models {
                 fx.models.insert(m.clone(), None);
             }
+            let total_models = new_models.len();
+            let job = self.jobs.start(format!("Loading effect models ({total_models})"));
+            job.set_progress(0, total_models);
             std::thread::spawn(move || {
-                for m in new_models {
+                let _job = job;
+                for (idx, m) in new_models.into_iter().enumerate() {
                     let l = crate::fx::view::find_model(&lib, catalog.as_deref(), index.as_deref(), &m);
                     if l.is_none() {
                         log::log(format!("effects: model {m} not found"));
                     }
                     let _ = tx.send((m, l));
+                    _job.set_progress(idx + 1, total_models);
                     ctx.request_repaint();
                 }
             });
@@ -297,10 +313,15 @@ impl App {
             fx.tex_state.insert(k.clone(), false);
         }
         let (tx, ctx) = (fx.tex_tx.clone().expect("texture channel"), self.ctx.clone());
+        let total_tex = wanted.len();
+        let job = self.jobs.start(format!("Decoding effect textures ({total_tex})"));
+        job.set_progress(0, total_tex);
         std::thread::spawn(move || {
-            for key in wanted {
+            let _job = job;
+            for (idx, key) in wanted.into_iter().enumerate() {
                 let r = modeltex::load_image(&images, &key).map_err(|e| format!("{e:#}"));
                 let _ = tx.send((key, r));
+                _job.set_progress(idx + 1, total_tex);
                 ctx.request_repaint();
             }
         });
@@ -400,47 +421,209 @@ impl App {
     }
 
     fn effect_elements(&mut self, ui: &mut egui::Ui) {
-        let fx = &self.effects;
+        let mut scrub_ms: Option<f64> = None;
+        let mut copy_missing: Option<String> = None;
+        let colors = self.theme.colors.clone();
+        let fx = &mut self.effects;
         let (Some(lib), Some(name)) = (&fx.lib, &fx.selected) else {
             ui.weak("Pick an effect to see its elements.");
             return;
         };
         let Some(e) = lib.get(name) else { return };
+        let missing_fx: Vec<String> = fx
+            .player
+            .as_ref()
+            .map(|p| p.missing.clone())
+            .unwrap_or_default();
+        let missing_imgs: Vec<String> = fx
+            .wanted_images
+            .iter()
+            .filter(|k| fx.tex_state.get(k.as_str()).is_none_or(|&ok| !ok))
+            .cloned()
+            .collect();
+        let missing_models: Vec<String> = fx
+            .wanted_models
+            .iter()
+            .filter(|m| fx.models.get(m.as_str()).is_none_or(Option::is_none))
+            .cloned()
+            .collect();
+        let total_missing = missing_fx.len() + missing_imgs.len() + missing_models.len();
+
         ui.horizontal_wrapped(|ui| {
             ui.strong(&e.name);
-            ui.weak(format!("{} looping, {} one-shot, {} emission elements", e.looping, e.one_shot, e.emission));
-            if let Some(p) = &fx.player {
-                if !p.missing.is_empty() {
-                    ui.colored_label(crate::app::extras::col(self.theme.colors.warning), format!("not found: {}", p.missing.join(", ")));
+            ui.separator();
+            ui.selectable_value(&mut fx.bottom_tab, BottomTab::Timeline, "Timeline");
+            let dep_label = if total_missing > 0 {
+                format!("Dependencies ({total_missing} missing)")
+            } else {
+                "Dependencies".to_string()
+            };
+            ui.selectable_value(&mut fx.bottom_tab, BottomTab::Dependencies, dep_label);
+            ui.separator();
+            ui.weak(format!("{} looping · {} one-shot · {} emission", e.looping, e.one_shot, e.emission));
+            if total_missing > 0 && ui.small_button("Copy missing").clicked() {
+                let mut lines = Vec::new();
+                for m in &missing_fx {
+                    lines.push(format!("fx,{m}"));
                 }
+                for m in &missing_models {
+                    lines.push(format!("xmodel,{m}"));
+                }
+                for m in &missing_imgs {
+                    lines.push(format!("image,{m}"));
+                }
+                copy_missing = Some(lines.join("\n"));
             }
         });
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            egui::Grid::new("fx_elem_grid").striped(true).num_columns(7).show(ui, |ui| {
-                for h in ["#", "run", "type", "spawn", "life ms", "visual", "starts"] {
-                    ui.strong(h);
-                }
-                ui.end_row();
+
+        match fx.bottom_tab {
+            BottomTab::Timeline => {
+                // Compute time span (ms) from element spawn delays + lifetimes.
+                let mut max_ms = 500.0_f64;
                 for (i, el) in e.elems.iter().enumerate() {
-                    let run = if i < e.looping { "looping" } else if i < e.looping + e.one_shot { "one-shot" } else { "emission" };
-                    ui.label(i.to_string());
-                    ui.label(run);
-                    ui.label(el.elem_type.name());
-                    ui.label(if i < e.looping { format!("every {} ms, {}×", el.spawn[0], el.spawn[1]) } else { format!("{} + {}", el.spawn[0], el.spawn[1]) });
-                    ui.label(format!("{} + {}", el.life_msec[0], el.life_msec[1]));
-                    let visual = el.visuals.iter().map(|v| v.label()).collect::<Vec<_>>().join(", ");
-                    let missing = el.visuals.iter().any(|v| matches!(v, Visual::Material { textures, .. } if textures.color.is_none()));
-                    if missing && el.elem_type != ElemType::Model {
-                        ui.colored_label(crate::app::extras::col(self.theme.colors.warning), visual).on_hover_text("This material's images were not found in the zone or common_mp: drawn as a soft spot");
-                    } else {
-                        ui.label(visual);
-                    }
-                    let starts: Vec<String> = [("impact", &el.on_impact), ("death", &el.on_death), ("emits", &el.emitted)].iter().filter_map(|(k, v)| v.as_ref().map(|v| format!("{k} {v}"))).collect();
-                    ui.label(starts.join(", "));
-                    ui.end_row();
+                    let start = if i < e.looping { 0.0 } else { el.spawn[0].max(0) as f64 };
+                    let life = (el.life_msec[0].max(0) + el.life_msec[1].max(0)) as f64;
+                    max_ms = max_ms.max(start + life.max(50.0));
                 }
-            });
-        });
+                let play_ms = fx.player.as_ref().map_or(0.0, |p| p.time.max(0.0));
+                let play_t = (play_ms / max_ms).clamp(0.0, 1.0) as f32;
+
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                    let bar_w = (ui.available_width() - 420.0).clamp(160.0, 520.0);
+                    egui::Grid::new("fx_elem_grid").striped(true).num_columns(7).show(ui, |ui| {
+                        for h in ["#", "run", "type", "timeline", "life ms", "visual", "starts"] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for (i, el) in e.elems.iter().enumerate() {
+                            let (run, bar_col) = if i < e.looping {
+                                ("looping", crate::app::extras::col3(colors.accent))
+                            } else if i < e.looping + e.one_shot {
+                                ("one-shot", crate::app::extras::col3(colors.success))
+                            } else {
+                                ("emission", crate::app::extras::col3(colors.warning))
+                            };
+                            ui.monospace(i.to_string());
+                            ui.label(run);
+                            ui.label(el.elem_type.name());
+
+                            // Interactive horizontal timing bar + playhead marker
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(bar_w, 16.0), egui::Sense::click_and_drag());
+                            if (resp.clicked() || resp.dragged())
+                                && let Some(pos) = resp.interact_pointer_pos()
+                            {
+                                let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                                scrub_ms = Some(t * max_ms);
+                            }
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, 3.0, crate::app::extras::col(colors.extreme_bg));
+                            let start_ms = if i < e.looping { 0.0 } else { el.spawn[0].max(0) as f64 };
+                            let end_ms = if i < e.looping {
+                                max_ms
+                            } else {
+                                (start_ms + (el.life_msec[0].max(1) + el.life_msec[1].max(0)) as f64).min(max_ms)
+                            };
+                            let x0 = rect.left() + (start_ms / max_ms).clamp(0.0, 1.0) as f32 * rect.width();
+                            let x1 = rect.left() + (end_ms / max_ms).clamp(0.0, 1.0) as f32 * rect.width();
+                            let span = Rect::from_min_max(Pos2::new(x0, rect.top() + 3.0), Pos2::new(x1.max(x0 + 3.0), rect.bottom() - 3.0));
+                            painter.rect_filled(span, 2.0, bar_col);
+                            // Playhead line
+                            let px = rect.left() + play_t * rect.width();
+                            painter.line_segment(
+                                [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
+                                egui::Stroke::new(1.5, crate::app::extras::col(colors.text)),
+                            );
+                            resp.on_hover_text(format!("{start_ms:.0}–{end_ms:.0} ms (click/drag to scrub)"));
+
+                            ui.monospace(format!("{} + {}", el.life_msec[0], el.life_msec[1]));
+                            let visual = el.visuals.iter().map(|v| v.label()).collect::<Vec<_>>().join(", ");
+                            let missing = el.visuals.iter().any(|v| matches!(v, Visual::Material { textures, .. } if textures.color.is_none()));
+                            if missing && el.elem_type != ElemType::Model {
+                                ui.colored_label(crate::app::extras::col(colors.warning), visual)
+                                    .on_hover_text("This material's images were not found in the zone or common_mp: drawn as a soft spot");
+                            } else {
+                                ui.label(visual);
+                            }
+                            let starts: Vec<String> = [("impact", &el.on_impact), ("death", &el.on_death), ("emits", &el.emitted)]
+                                .iter()
+                                .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k} {v}")))
+                                .collect();
+                            ui.label(starts.join(", "));
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            BottomTab::Dependencies => {
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                    egui::Grid::new("fx_deps_grid").striped(true).num_columns(3).show(ui, |ui| {
+                        for h in ["kind", "asset", "status"] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for img in &fx.wanted_images {
+                            let ok = fx.tex_state.get(img.as_str()).copied().unwrap_or(false);
+                            ui.label("image");
+                            ui.monospace(img);
+                            let (tag, col) = if ok {
+                                ("[OK]", crate::app::extras::col(colors.success))
+                            } else if fx.tex_state.contains_key(img.as_str()) {
+                                ("[LOADING]", crate::app::extras::col(colors.warning))
+                            } else {
+                                ("[MISSING]", crate::app::extras::col(colors.error))
+                            };
+                            ui.colored_label(col, tag);
+                            ui.end_row();
+                        }
+                        for mdl in &fx.wanted_models {
+                            let entry = fx.models.get(mdl.as_str());
+                            ui.label("xmodel");
+                            ui.monospace(mdl);
+                            let (tag, col) = match entry {
+                                Some(Some(_)) => ("[OK]", crate::app::extras::col(colors.success)),
+                                Some(None) => ("[MISSING]", crate::app::extras::col(colors.error)),
+                                None => ("[PENDING]", crate::app::extras::col(colors.warning)),
+                            };
+                            ui.colored_label(col, tag);
+                            ui.end_row();
+                        }
+                        for mfx in &missing_fx {
+                            ui.label("fx");
+                            ui.monospace(mfx);
+                            ui.colored_label(crate::app::extras::col(colors.error), "[MISSING]");
+                            ui.end_row();
+                        }
+                    });
+                    if fx.wanted_images.is_empty() && fx.wanted_models.is_empty() && missing_fx.is_empty() {
+                        ui.weak("No external dependencies recorded for this effect.");
+                    }
+                });
+            }
+        }
+
+        if let Some(text) = copy_missing {
+            ui.ctx().copy_text(text);
+            self.toast(crate::app::ToastKind::Ok, "Copied missing FX dependencies to clipboard");
+        }
+        if let Some(target_ms) = scrub_ms {
+            let fx = &mut self.effects;
+            let name = fx.selected.clone();
+            if let (Some(n), Some(p)) = (name, fx.player.as_mut()) {
+                let forward = if fx.facing == Facing::Up { Vec3::Z } else { Vec3::X };
+                p.reset();
+                p.options.ground = fx.ground.then_some(0.0);
+                p.options.children = fx.children;
+                p.spawn_named(&n, Frame::pointing(Vec3::ZERO, forward));
+                let mut left = target_ms.max(0.0);
+                while left > 0.0 {
+                    let step = left.min(16.0);
+                    p.update(step);
+                    left -= step;
+                }
+                fx.playing = false;
+                fx.last = None;
+            }
+        }
     }
 
     fn effect_view(&mut self, ui: &mut egui::Ui) {
@@ -453,12 +636,20 @@ impl App {
         let mut replay = false;
         let fx = &mut self.effects;
         ui.horizontal_wrapped(|ui| {
-            if ui.button(if fx.playing { "Pause" } else { "Play" }).clicked() {
+            if ui.button(if fx.playing { "Pause" } else { "Play" }).on_hover_text("Space").clicked() {
                 fx.playing = !fx.playing;
                 fx.last = None;
             }
             if ui.button("Restart").on_hover_text("Plays the effect again from the start (R)").clicked() {
                 replay = true;
+            }
+            if ui.button("Reset cam").on_hover_text("Frame camera to effect bounds").clicked()
+                && let Some(e) = fx.selected.as_deref().and_then(|n| fx.lib.as_ref().and_then(|l| l.get(n)))
+            {
+                let r = e.reach();
+                fx.camera.radius = r;
+                fx.camera.dist = r * 1.8;
+                fx.camera.target = Vec3::new(0.0, 0.0, r * 0.3);
             }
             if let Some(p) = &mut fx.player {
                 if ui.button("Stop looping").on_hover_text("Lets the looping elements end; what is alive plays out").clicked() {
@@ -492,8 +683,14 @@ impl App {
             }
             ui.weak(self.settings.camera_style.hint());
         });
-        if ui.input(|i| i.key_pressed(egui::Key::R)) && !ui.ctx().egui_wants_keyboard_input() {
-            replay = true;
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(egui::Key::R)) {
+                replay = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Space)) {
+                fx.playing = !fx.playing;
+                fx.last = None;
+            }
         }
         if replay {
             if let Some(n) = self.effects.selected.clone() {

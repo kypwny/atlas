@@ -71,13 +71,17 @@ impl App {
         self.data.rx = Some(rx);
         self.data.for_root = Some(root.clone());
         self.data.message = None;
+        let job = self.jobs.start("Loading data zones");
+        let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            let _job = job;
             let r = crate::data::collect(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
             let _ = tx.send(r);
+            ctx.request_repaint();
         });
     }
 
-    fn poll_data(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_data(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.data.rx else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
         let Ok(result) = rx.try_recv() else { return };

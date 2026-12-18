@@ -87,6 +87,8 @@ pub struct ModelTab {
     index_progress: Arc<(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>,
     root: Option<std::path::PathBuf>,
     zones: crate::zone::export::ZoneSurvey,
+    zones_rx: Option<Receiver<(u64, crate::zone::export::ZoneSurvey)>>,
+    catalog_rx: Option<Receiver<(u64, Option<Arc<ModelCatalog>>)>>,
     export_options: crate::export::Options,
     export_message: Option<(bool, String)>,
     export_anims: String,
@@ -106,6 +108,7 @@ pub struct ModelTab {
     zone_selected: Option<usize>,
     zone_models_rx: Option<Receiver<Result<Vec<ExtractedModel>, String>>>,
     zone_models_progress: Arc<(AtomicUsize, AtomicUsize)>,
+    jobs: Option<crate::app::jobs::JobBoard>,
 }
 
 impl Default for ModelTab {
@@ -150,6 +153,8 @@ impl ModelTab {
             index_progress: Arc::new(Default::default()),
             root: None,
             zones: Default::default(),
+            zones_rx: None,
+            catalog_rx: None,
             export_options: crate::export::Options::default(),
             export_message: None,
             export_anims: String::new(),
@@ -169,21 +174,52 @@ impl ModelTab {
             zone_selected: None,
             zone_models_rx: None,
             zone_models_progress: Arc::new(Default::default()),
+            jobs: None,
         }
+    }
+
+    pub(crate) fn set_jobs(&mut self, jobs: crate::app::jobs::JobBoard) {
+        self.jobs = Some(jobs);
     }
 
     pub fn set_root(&mut self, root: &Path) {
         self.root = Some(root.to_path_buf());
-        self.zones = crate::zone::export::survey(root);
-        let cat = modelsource::scan(modelsource::discover(root));
-        self.catalog = if cat.providers.is_empty() { None } else { Some(Arc::new(cat)) };
+        self.zones = Default::default();
+        self.catalog = None;
+        self.generation += 1;
+        let scan_gen = self.generation;
+        let scan_root = root.to_path_buf();
+        let (ztx, zrx) = channel();
+        let (ctx_z, ctx_m) = (self.ctx.clone(), self.ctx.clone());
+        let (mtx, mrx) = channel();
+        self.zones_rx = Some(zrx);
+        self.catalog_rx = Some(mrx);
+        let survey_root = scan_root.clone();
+        let cat_job = self.jobs.as_ref().map(|j| j.start("Scanning models"));
+        std::thread::spawn(move || {
+            let _job = cat_job;
+            let cat = modelsource::scan(modelsource::discover(&scan_root));
+            let out = if cat.providers.is_empty() { None } else { Some(Arc::new(cat)) };
+            let _ = mtx.send((scan_gen, out));
+            if let Some(ctx) = ctx_m {
+                ctx.request_repaint();
+            }
+        });
+        let z_job = self.jobs.as_ref().map(|j| j.start("Surveying model zones"));
+        std::thread::spawn(move || {
+            let _job = z_job;
+            let survey = crate::zone::export::survey(&survey_root);
+            let _ = ztx.send((scan_gen, survey));
+            if let Some(ctx) = ctx_z {
+                ctx.request_repaint();
+            }
+        });
         self.applied = None;
         self.visible.clear();
         self.selected = None;
         self.model = None;
         self.error = None;
         self.uploaded = false;
-        self.generation += 1;
         self.loading = false;
         self.surface_tex.clear();
         self.tex_state.clear();
@@ -220,7 +256,9 @@ impl ModelTab {
             let _ = std::fs::write(f, path.to_string_lossy().as_bytes());
         }
         let (tx, ctx) = (self.index_tx.clone(), self.ctx.clone());
+        let job = self.jobs.as_ref().map(|j| j.start("Loading model index"));
         std::thread::spawn(move || {
+            let _job = job;
             let _ = tx.send(ModelIndex::load(&path).map_err(|e| format!("{e:#}")));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -236,7 +274,9 @@ impl ModelTab {
         self.index_progress.1.store(0, std::sync::atomic::Ordering::Relaxed);
         self.index_status = "Reading the game's zones ...".into();
         let (tx, ctx, progress) = (self.index_tx.clone(), self.ctx.clone(), Arc::clone(&self.index_progress));
+        let job = self.jobs.as_ref().map(|j| j.start("Building model index"));
         std::thread::spawn(move || {
+            let _job = job;
             let result = crate::zone::export::build_index(&root, &progress).map_err(|e| format!("{e:#}")).map(|text| {
                 if let Some(f) = index_config_file() {
                     let cache = f.with_file_name("model_index_cache.tsv");
@@ -447,7 +487,9 @@ impl ModelTab {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.zone_models_rx = Some(rx);
+        let job = self.jobs.as_ref().map(|j| j.start("Loading zone models"));
         std::thread::spawn(move || {
+            let _job = job;
             let res = crate::export::weapon::collect_zone_models(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
             if let Some(c) = ctx {
@@ -513,6 +555,35 @@ impl ModelTab {
                     }
                     Err(e) => self.error = Some(e),
                 }
+            }
+        }
+        if let Some(rx) = &self.zones_rx {
+            match rx.try_recv() {
+                Ok((survey_gen, survey)) => {
+                    if survey_gen == self.generation {
+                        self.zones = survey;
+                    }
+                    self.zones_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.zones_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.catalog_rx {
+            match rx.try_recv() {
+                Ok((scan_gen, cat)) => {
+                    if scan_gen == self.generation {
+                        self.catalog = cat;
+                        self.applied = None;
+                    }
+                    self.catalog_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.catalog_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         while let Ok(r) = self.index_rx.try_recv() {
@@ -713,7 +784,9 @@ impl ModelTab {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = self.ctx.clone();
         self.export_message = Some((true, if names.is_empty() { "Exporting ...".into() } else { "Reading the zones for animations, then exporting ...".into() }));
+        let job = self.jobs.as_ref().map(|j| j.start(format!("Exporting model: {}", em.name)));
         std::thread::spawn(move || {
+            let _job = job;
             let result = (|| -> anyhow::Result<String> {
                 let (mut anims, mut notes) = (Vec::new(), String::new());
                 if !names.is_empty() {

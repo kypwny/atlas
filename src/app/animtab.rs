@@ -97,14 +97,16 @@ impl App {
         self.anims.rx = Some(rx);
         self.anims.for_root = Some(root.clone());
         self.anims.message = None;
+        let job = self.jobs.start("Loading animations");
         std::thread::spawn(move || {
+            let _job = job;
             let r = weapon::collect_anims(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
             let _ = tx.send(r);
             ctx.request_repaint();
         });
     }
 
-    fn poll_anims(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_anims(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.anims.rx {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
             if let Ok(res) = rx.try_recv() {
@@ -180,18 +182,23 @@ impl App {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.anims.export_rx = Some(rx);
-        self.anims.message = Some(format!("Exporting {} animations...", to_export.len()));
+        let export_total = to_export.len();
+        self.anims.message = Some(format!("Exporting {export_total} animations..."));
+        let job = self.jobs.start(format!("Exporting animations ({export_total})"));
+        job.set_progress(0, export_total);
         std::thread::spawn(move || {
+            let _job = job;
             let res = (|| -> anyhow::Result<usize> {
                 let xdir = dir.join("xanim");
                 std::fs::create_dir_all(&xdir)?;
                 let mut count = 0usize;
-                for a in &to_export {
+                for (idx, a) in to_export.iter().enumerate() {
                     let base: String = a.name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
                     let mut se = seanim::from_animation(a, None, 2.54 * opts.scale_centimeters());
                     if opts.bake {
                         seanim::bake(&mut se);
                     }
+                    _job.set_progress(idx + 1, export_total);
                     if do_cast {
                         std::fs::write(xdir.join(format!("{base}.cast")), cast::write_animation(&se))?;
                         count += 1;

@@ -1,0 +1,80 @@
+# Atlas README preview manifest.
+# Consumed by scripts/previews/generate.py (native ffmpeg required on PATH).
+# Intermediates are written under .local/previews/ (untracked); final outputs go to docs/images/.
+
+[defaults]
+atlas_bin = "target/release/atlas.exe"
+staging_dir = ".local/previews"
+out_dir = "docs/images"
+timeout_secs = 90
+theme = "dark"
+scale = "1.0"
+
+# ---------------------------------------------------------------------------
+# Hero slideshow (README.md top banner)
+# ---------------------------------------------------------------------------
+[[targets]]
+id = "showcase"
+kind = "slideshow"
+output = "showcase.gif"
+game_env = "CODOL_TEST_319"
+width = 960
+max_colors = 192
+dither = "bayer:bayer_scale=3"
+max_bytes = 2_621_440  # 2.5 MiB hard budget
+
+[[targets.slides]]
+name = "01_maps"
+duration = 2.2
+env = { ATLAS_TAB = "maps", ATLAS_MAP = "mp_crossfire.ff", ATLAS_VIEW = "lights=0,wire=0" }
+
+[[targets.slides]]
+name = "02_editor"
+duration = 2.2
+env = { ATLAS_TAB = "maps", ATLAS_MAP = "mp_crossfire.ff", ATLAS_SELECTION = "static:0", ATLAS_VIEW = "lights=1" }
+
+[[targets.slides]]
+name = "03_images"
+duration = 1.8
+env = { ATLAS_TAB = "images", ATLAS_UI = "demo" }
+
+[[targets.slides]]
+name = "04_sounds"
+duration = 1.8
+env = { ATLAS_TAB = "sounds", ATLAS_SOUND_VISUAL = "1", ATLAS_SOUND_MODE = "spectrogram" }
+
+# ---------------------------------------------------------------------------
+# Orbit turntable (re-uses ATLAS_VIEW=yaw=... with no extra code changes)
+# ---------------------------------------------------------------------------
+[[targets]]
+id = "map-orbit"
+kind = "orbit"
+output = "map-orbit.gif"
+game_env = "CODOL_TEST_319"
+width = 800
+fps = 8
+max_colors = 128
+dither = "bayer:bayer_scale=3"
+max_bytes = 1_572_864  # 1.5 MiB hard budget
+yaw_start = 0
+yaw_step = 15
+frames = 24
+env = { ATLAS_TAB = "maps", ATLAS_MAP = "mp_crossfire.ff", ATLAS_VIEW = "pitch=22,zoom=1.0" }
+
+# ---------------------------------------------------------------------------
+# Occlusion-free live sequence (uses ATLAS_SHOT_FRAMES in src/app.rs)
+# ---------------------------------------------------------------------------
+[[targets]]
+id = "fx-loop"
+kind = "sequence"
+output = "fx-loop.gif"
+game_env = "CODOL_TEST_319"
+width = 720
+fps = 12
+frames = 24
+interval_ms = 83
+delay_ms = 100
+max_colors = 128
+dither = "bayer:bayer_scale=3"
+max_bytes = 1_572_864  # 1.5 MiB hard budget
+env = { ATLAS_TAB = "effects", ATLAS_FX_ZONE = "mp_crossfire.ff", ATLAS_FX_EFFECT = "explosions/propane_large_exp" }

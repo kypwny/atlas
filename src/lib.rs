@@ -33,6 +33,7 @@ pub mod movies;
 pub mod oodle;
 pub mod pak;
 pub mod pose;
+pub mod project;
 pub mod query;
 pub mod sab;
 pub mod settings;

@@ -67,11 +67,6 @@ pub(crate) fn icon_label(ui: &mut egui::Ui, icon: crate::theme::Icon, text: &str
     ui.label(icon_label_text(icon, text, icons))
 }
 
-/// A button with `icon` before its text (the text may be empty: an icon-only button).
-pub(crate) fn icon_button(ui: &mut egui::Ui, icon: crate::theme::Icon, text: &str, icons: &crate::theme::IconMap) -> egui::Response {
-    ui.button(icon_label_text(icon, text, icons))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BatchKind {
     /// PNG, TGA or TIFF, with the normal-map repair of the settings.
@@ -308,7 +303,9 @@ impl App {
         let ctx = self.ctx.clone();
         self.batch_message = Some(format!("Writing {} file(s) ...", items.len()));
         self.batch_dir = Some(dir.clone());
+        let job = self.jobs.start(format!("Exporting {} image(s)", items.len()));
         std::thread::spawn(move || {
+            let _job = job;
             let _ = tx.send(run_batch_marked(kind, items, dir));
             ctx.request_repaint();
         });
@@ -426,21 +423,6 @@ impl App {
                     ui.close();
                 }
             });
-        });
-    }
-
-    pub(super) fn recent_ui(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Recent", |ui| {
-            let list = self.settings.recent.clone();
-            if list.is_empty() {
-                ui.weak("no recent folders");
-            }
-            for r in list {
-                if ui.button(&r).clicked() {
-                    self.open_root(PathBuf::from(&r));
-                    ui.close();
-                }
-            }
         });
     }
 

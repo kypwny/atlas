@@ -10,7 +10,7 @@ use anyhow::Result;
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew, wgpu};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use crate::query::Query;
 use crate::settings::{GridBackground, Settings, TabId};
 use std::collections::BTreeSet;
@@ -21,10 +21,16 @@ pub(crate) mod assetlist;
 mod datatab;
 pub(crate) mod extras;
 mod effecttab;
+pub(crate) mod jobs;
+mod mapeditor;
 mod mapview;
 mod materialtab;
+mod menubar;
+mod palette;
+mod projectui;
 mod soundtab;
 mod weapontab;
+mod welcome;
 mod workflow;
 
 /// Opens the folder holding `path` in the file manager (selecting the file).
@@ -340,7 +346,9 @@ struct ScanState {
 }
 
 /// Development aid: `ATLAS_SHOT=out.png` (optionally `ATLAS_SELECT=name`)
-/// renders the window off-screen, saves one frame and exits.
+/// renders the window, saves one frame and exits. Set `ATLAS_SHOT_FRAMES=N`
+/// (with optional `ATLAS_SHOT_INTERVAL_MS=MS` and `ATLAS_SHOT_DELAY_MS=MS`) to
+/// capture `frame_0000.png`..`frame_{N-1}.png` into the `ATLAS_SHOT` directory.
 struct Capture {
     path: PathBuf,
     select: Option<String>,
@@ -348,6 +356,14 @@ struct Capture {
     ready_since: Option<std::time::Instant>,
     requested: bool,
     models_started: bool,
+    frames: usize,
+    interval_ms: u64,
+    delay_ms: u64,
+    timeout_secs: u64,
+    captured: usize,
+    last_shot: Option<std::time::Instant>,
+    orbit_step: Option<f32>,
+    in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The icon of a tab in the tab bar.
@@ -363,6 +379,29 @@ fn tab_icon(tab: TabId) -> crate::theme::Icon {
         TabId::Effects => crate::theme::Icon::TabEffects,
         TabId::Data => crate::theme::Icon::TabData,
     }
+}
+
+/// Active workspace scope: full game install survey vs single fastfile/IFS session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OpenScope {
+    Game,
+    Fastfile { zone: PathBuf, base_root: Option<PathBuf> },
+}
+
+/// Walks up at most 5 parents from a `.ff` path to find its owning game install root.
+fn infer_game_root(zone: &Path) -> Option<PathBuf> {
+    let mut cur = zone.parent()?;
+    for _ in 0..5 {
+        let looks_like_game = cur.join("c1_keys.bin").is_file()
+            || cur.join("main").is_dir()
+            || cur.join("IIPS").is_dir()
+            || cur.join("zone").is_dir();
+        if looks_like_game {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,8 +420,6 @@ struct Toast {
 
 struct App {
     tab: TabId,
-    /// The tab being dragged in the tab bar, if any.
-    drag_tab: Option<TabId>,
     models: ModelTab,
     wgpu_state: Option<eframe::egui_wgpu::RenderState>,
     capture: Option<Capture>,
@@ -433,8 +470,11 @@ struct App {
     /// A row the keyboard moved to, to scroll into view.
     scroll_to: Option<usize>,
     games_open: bool,
+    project_open: bool,
     log_open: bool,
     games: workflow::GamesState,
+    project: projectui::ProjectState,
+    palette: palette::PaletteState,
     maps: workflow::MapsState,
     data: datatab::DataState,
     sounds: soundtab::SoundState,
@@ -455,6 +495,10 @@ struct App {
     batch_rx: Option<Receiver<(String, Vec<(String, bool)>)>>,
     /// What the last exports did to each image, by name: written (true) or failed (false).
     image_marks: HashMap<String, bool>,
+    /// Whether Atlas opened a full game folder or a single fastfile/IFS zone.
+    scope: OpenScope,
+    /// App-wide background job tracker feeding the footer status bar.
+    jobs: jobs::JobBoard,
 }
 
 fn config_file() -> Option<PathBuf> {
@@ -466,7 +510,6 @@ impl App {
         let (thumb_tx, thumb_rx) = channel();
         let queue = Arc::new(JobQueue { state: Mutex::new(QueueState::default()), cv: Condvar::new() });
         spawn_workers(cc.egui_ctx.clone(), Arc::clone(&queue), thumb_tx.clone());
-        let saved = config_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| PathBuf::from(s.trim()));
         let capture = crate::config::env_var_os("SHOT").map(|p| Capture {
             path: PathBuf::from(p),
             select: crate::config::env_var("SELECT").ok(),
@@ -474,11 +517,21 @@ impl App {
             ready_since: None,
             requested: false,
             models_started: false,
+            frames: crate::config::env_var("SHOT_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1),
+            interval_ms: crate::config::env_var("SHOT_INTERVAL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(83),
+            delay_ms: crate::config::env_var("SHOT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(800),
+            timeout_secs: crate::config::env_var("SHOT_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60),
+            captured: 0,
+            last_shot: None,
+            orbit_step: crate::config::env_var("SHOT_ORBIT_STEP").ok().and_then(|v| v.parse().ok()),
+            in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
+        let jobs = jobs::JobBoard::new(cc.egui_ctx.clone());
+        let mut models = ModelTab::new();
+        models.set_jobs(jobs.clone());
         let mut app = Self {
             tab: TabId::Images,
-            drag_tab: None,
-            models: ModelTab::new(),
+            models,
             wgpu_state: cc.wgpu_render_state.clone(),
             capture,
             root: None,
@@ -515,8 +568,11 @@ impl App {
             grid_view: (0.0, 600.0),
             scroll_to: None,
             games_open: false,
+            project_open: false,
             log_open: false,
             games: Default::default(),
+            project: Default::default(),
+            palette: Default::default(),
             maps: Default::default(),
             data: Default::default(),
             sounds: Default::default(),
@@ -533,6 +589,8 @@ impl App {
             batch_message: None,
             batch_rx: None,
             image_marks: HashMap::new(),
+            scope: OpenScope::Game,
+            jobs,
         };
         // settings: a test capture uses the defaults (and `ATLAS_UI` can ask for a look), the user's own run reads the file
         if app.capture.is_none() {
@@ -573,6 +631,7 @@ impl App {
                     }
                     "demo" => app.ui_demo = true,
                     "games" => app.games_open = true,
+                    "project" => app.project_open = true,
                     "log" => app.log_open = true,
                     _ => {
                         if let Some(tab) = TabId::from_code(part) {
@@ -597,13 +656,24 @@ impl App {
                 app.iwd.add(e);
             }
         }
-        if let Some(r) = root.or(saved).filter(|p| p.is_dir()) {
-            app.open_root(r);
+        // Start in a blank workspace by default; open a project or game folder only when explicitly requested.
+        if let Some(r) = root {
+            if (r.is_file() && r.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::project::PROJECT_FILE)))
+                || (r.is_dir() && r.join(crate::project::PROJECT_FILE).is_file())
+            {
+                app.open_project(&r);
+                app.project_open = true;
+            } else if r.is_file() && r.extension().is_some_and(|e| e.eq_ignore_ascii_case("ff")) {
+                app.open_fastfile(r);
+            } else if r.is_dir() {
+                app.open_root(r);
+            }
         }
         app
     }
 
     fn open_root(&mut self, root: PathBuf) {
+        self.scope = OpenScope::Game;
         crate::log::log(format!("opening {}", root.display()));
         self.settings.add_recent(&root);
         self.save_settings();
@@ -618,7 +688,6 @@ impl App {
         self.anims.reset();
         self.weapons.reset();
         self.materials.reset();
-        let providers = source::discover(&root);
         self.thumbs.clear();
         self.selected = None;
         self.catalog = None;
@@ -626,18 +695,15 @@ impl App {
         self.visible.clear();
         self.preview = Preview::new();
         self.queue.replace(Vec::new());
-        if providers.is_empty() {
-            self.status = format!("No image folders or IWD archives found under {}", root.display());
-            self.toast(ToastKind::Warn, self.status.clone());
-            self.root = Some(root);
-            self.scan = None;
-            return;
-        }
         let progress = Arc::new(Progress::default());
         let (tx, rx) = channel();
         let p = Arc::clone(&progress);
         let ctx = self.ctx.clone();
+        let scan_root = root.clone();
+        let job = self.jobs.start(format!("Scanning {}", root.display()));
         std::thread::spawn(move || {
+            let _job = job;
+            let providers = source::discover(&scan_root);
             let cat = source::scan(providers, &p);
             let _ = tx.send(cat);
             ctx.request_repaint();
@@ -645,6 +711,47 @@ impl App {
         self.status = format!("Scanning {} …", root.display());
         self.root = Some(root);
         self.scan = Some(ScanState { progress, rx });
+    }
+
+    /// Opens a single `.ff` fastfile immediately without scanning the full game install.
+    /// External dependencies (textures, companion zones, keys) are resolved lazily against
+    /// the inferred base install root (if found) or offline from the zone alone.
+    fn open_fastfile(&mut self, zone: PathBuf) {
+        let name = zone
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| zone.display().to_string());
+        let base_root = infer_game_root(&zone);
+        let root = base_root
+            .clone()
+            .or_else(|| zone.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| zone.clone());
+        crate::log::log(format!(
+            "opening fastfile {} (fastfile mode; base root: {})",
+            zone.display(),
+            base_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none / offline".into())
+        ));
+        self.scope = OpenScope::Fastfile {
+            zone: zone.clone(),
+            base_root,
+        };
+        self.scan = None;
+        self.catalog = None;
+        self.thumbs.clear();
+        self.selected = None;
+        self.applied = None;
+        self.visible.clear();
+        self.preview = Preview::new();
+        self.queue.replace(Vec::new());
+        self.root = Some(root.clone());
+        self.models.set_root(&root);
+        self.models.set_images(None);
+        self.tab = TabId::Maps;
+        self.status = format!("Zone: {name} (fastfile mode — full-game scan skipped)");
+        self.open_map(zone, name);
     }
 
     fn poll_scan(&mut self) {
@@ -656,7 +763,16 @@ impl App {
                 seen.dedup();
                 self.formats_seen = seen;
                 let variants: usize = cat.entries.iter().map(|e| e.variants.len()).sum();
-                self.status = format!("{} images ({} files) from {} sources", cat.entries.len(), variants, cat.providers.len());
+                if cat.providers.is_empty() {
+                    self.status = self
+                        .root
+                        .as_ref()
+                        .map(|r| format!("No image folders or IWD archives found under {}", r.display()))
+                        .unwrap_or_else(|| "No image folders or IWD archives found".into());
+                    self.toast(ToastKind::Warn, self.status.clone());
+                } else {
+                    self.status = format!("{} images ({} files) from {} sources", cat.entries.len(), variants, cat.providers.len());
+                }
                 crate::log::log(&self.status);
                 self.versions = cat.versions();
                 let cat = Arc::new(cat);
@@ -835,6 +951,21 @@ impl App {
         }
     }
 
+    /// Polls every background zone/asset loader regardless of which tab is active,
+    /// so background loads never stall when switching tabs and always keep the footer fresh.
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        self.models.poll_background(ctx);
+        self.poll_anims(ctx);
+        self.poll_weapons(ctx);
+        self.poll_zone_materials(ctx);
+        self.poll_sounds(ctx);
+        self.poll_effects();
+        self.poll_data(ctx);
+        self.poll_maps();
+        self.poll_mapview();
+        self.poll_map_textures();
+    }
+
     fn sync_texture(&mut self) {
         let p = &mut self.preview;
         let key = (p.generation, p.face, mode_id(p.mode));
@@ -862,38 +993,43 @@ impl App {
     // ---- UI ------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        const WORKSPACES: [(&str, crate::theme::Icon, &[TabId]); 5] = [
+            ("Assets", crate::theme::Icon::TabImages, &[TabId::Images, TabId::Materials]),
+            ("3D", crate::theme::Icon::TabModels, &[TabId::Models, TabId::Animations, TabId::Weapons]),
+            ("World", crate::theme::Icon::TabMaps, &[TabId::Maps]),
+            ("Audio & FX", crate::theme::Icon::TabSounds, &[TabId::Sounds, TabId::Effects]),
+            ("Data", crate::theme::Icon::TabData, &[TabId::Data]),
+        ];
         ui.horizontal_wrapped(|ui| {
-            // the tab bar follows the user's order; a tab can be dragged onto another's place
-            let order = self.settings.tab_order.clone();
-            for &tab in &order {
-                let text = extras::icon_label_text(tab_icon(tab), tab.label(), &self.theme.icons);
-                let resp = ui.add(egui::Button::new(text).selected(self.tab == tab).sense(Sense::click_and_drag()));
-                if resp.clicked() && self.tab != tab {
-                    self.tab = tab;
-                    self.settings.last_tab = tab;
+            // 5 cohesive SDK workspaces
+            let mut active_modes: &[TabId] = &[];
+            for (ws_label, ws_icon, modes) in WORKSPACES {
+                let is_active = modes.contains(&self.tab);
+                if is_active {
+                    active_modes = modes;
+                }
+                let text = extras::icon_label_text(ws_icon, ws_label, &self.theme.icons);
+                if ui.selectable_label(is_active, text).clicked() && !is_active {
+                    self.tab = modes[0];
+                    self.settings.last_tab = modes[0];
                     self.save_settings();
                 }
-                if resp.drag_started() {
-                    self.drag_tab = Some(tab);
-                }
-                if let (Some(dragging), Some(pointer)) = (self.drag_tab, ui.input(|i| i.pointer.interact_pos())) {
-                    if dragging != tab && resp.rect.contains(pointer) {
-                        if let Some(from) = self.settings.tab_order.iter().position(|t| *t == dragging) {
-                            self.settings.tab_order.remove(from);
-                            let to = self.settings.tab_order.iter().position(|t| *t == tab).unwrap_or(self.settings.tab_order.len().saturating_sub(1));
-                            self.settings.tab_order.insert(to, dragging);
-                        }
-                    }
-                    if resp.rect.contains(pointer) {
-                        ui.painter().line_segment([resp.rect.left_bottom(), resp.rect.right_bottom()], egui::Stroke::new(2.0, extras::col3(self.theme.colors.accent)));
+            }
+            // Sub-mode switcher when the active workspace groups multiple tabs
+            if active_modes.len() > 1 {
+                ui.separator();
+                for &mode in active_modes {
+                    let text = extras::icon_label_text(tab_icon(mode), mode.label(), &self.theme.icons);
+                    if ui.selectable_label(self.tab == mode, text).clicked() && self.tab != mode {
+                        self.tab = mode;
+                        self.settings.last_tab = mode;
+                        self.save_settings();
                     }
                 }
             }
-            if self.drag_tab.is_some() && ui.input(|i| i.pointer.any_released()) {
-                self.drag_tab = None;
-                self.save_settings();
+            if self.tab == TabId::Images || (self.tab == TabId::Maps && self.mapview.active) {
+                ui.separator();
             }
-            ui.separator();
             if self.tab == TabId::Images && ui.selectable_label(self.settings.layout.details_open, "Details").on_hover_text("Show the details panel").clicked() {
                 self.settings.layout.details_open = !self.settings.layout.details_open;
                 self.save_settings();
@@ -901,29 +1037,6 @@ impl App {
             if self.tab == TabId::Maps && self.mapview.active && ui.selectable_label(self.settings.layout.map_zones_open, "Zones").on_hover_text("Show the zone list").clicked() {
                 self.settings.layout.map_zones_open = !self.settings.layout.map_zones_open;
                 self.save_settings();
-            }
-            if extras::icon_button(ui, crate::theme::Icon::FolderOpen, "Open game folder…", &self.theme.icons).clicked() {
-                if let Some(dir) = rfd::FileDialog::new().set_title("Game folder").pick_folder() {
-                    self.open_root(dir);
-                }
-            }
-            if ui.add_enabled(self.root.is_some(), egui::Button::new(extras::icon_label_text(crate::theme::Icon::Refresh, "Rescan", &self.theme.icons))).clicked() {
-                if let Some(r) = self.root.clone() {
-                    self.open_root(r);
-                }
-            }
-            if extras::icon_button(ui, crate::theme::Icon::Convert, "DDS to IWI…", &self.theme.icons).clicked() {
-                self.convert.open = true;
-            }
-            if extras::icon_button(ui, crate::theme::Icon::Pack, "Pack IWD…", &self.theme.icons).clicked() {
-                self.iwd.open = true;
-            }
-            self.recent_ui(ui);
-            if extras::icon_button(ui, crate::theme::Icon::Settings, "Settings", &self.theme.icons).on_hover_text("Ctrl+,").clicked() {
-                self.settings_open = true;
-            }
-            if extras::icon_button(ui, crate::theme::Icon::Help, "", &self.theme.icons).on_hover_text("Keyboard shortcuts (F1)").clicked() {
-                self.help_open = true;
             }
         });
         if self.tab != TabId::Images {
@@ -1012,8 +1125,45 @@ impl App {
                 if ui.small_button(extras::icon_label_text(crate::theme::Icon::Games, "Games", &self.theme.icons)).on_hover_text("The folders you have opened and whether each is ready").clicked() {
                     self.games_open = true;
                 }
+                let proj_status = match self.project.label() {
+                    Some(name) => format!("Project: {name}"),
+                    None => "Project".to_string(),
+                };
+                if ui.small_button(extras::icon_label_text(crate::theme::Icon::Pack, &proj_status, &self.theme.icons)).on_hover_text("Manage the active Atlas SDK project workspace").clicked() {
+                    self.project_open = true;
+                }
                 if let Some(r) = &self.root {
-                    ui.weak(r.display().to_string());
+                    match &self.scope {
+                        OpenScope::Fastfile { zone, base_root } => {
+                            let zname = zone
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| zone.display().to_string());
+                            if let Some(base) = base_root.clone() {
+                                if ui
+                                    .small_button("Explore full game")
+                                    .on_hover_text(format!(
+                                        "Scan the full game install at {}",
+                                        base.display()
+                                    ))
+                                    .clicked()
+                                {
+                                    self.open_root(base);
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("Zone: {zname}"))
+                                    .strong()
+                                    .color(ui.visuals().hyperlink_color),
+                            )
+                            .on_hover_text(
+                                "Fastfile mode: opened without scanning the entire game install.",
+                            );
+                        }
+                        OpenScope::Game => {
+                            ui.weak(r.display().to_string());
+                        }
+                    }
                 }
             // which game the assets are for, from the IWI version bytes
             if let Some((v, n)) = self.versions.first().copied() {
@@ -1036,26 +1186,71 @@ This version's layout is not yet checked against real files here." }
             }
                 // the rest, from the left
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if let Some(s) = &self.scan {
-                        let (d, t) = (s.progress.done.load(Ordering::Relaxed), s.progress.total.load(Ordering::Relaxed));
+                    let active_jobs = self.jobs.snapshot();
+                    if let Some(primary) = active_jobs.first() {
                         ui.spinner();
-                        if t > 0 {
-                            ui.add(egui::ProgressBar::new(d as f32 / t as f32).desired_width(160.0).desired_height(bar_h - 2.0).text(format!("{d} / {t}")));
+                        let text = if primary.detail.is_empty() {
+                            primary.label.clone()
+                        } else {
+                            format!("{}: {}", primary.label, primary.detail)
+                        };
+                        let r = ui.label(egui::RichText::new(text).strong());
+                        if primary.total > 0 {
+                            let frac = (primary.done as f32 / primary.total as f32).clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(140.0)
+                                    .desired_height(bar_h - 2.0)
+                                    .text(format!("{} / {}", primary.done, primary.total)),
+                            );
+                        } else if let Some(s) = &self.scan {
+                            let (d, t) = (s.progress.done.load(Ordering::Relaxed), s.progress.total.load(Ordering::Relaxed));
+                            if t > 0 {
+                                ui.add(
+                                    egui::ProgressBar::new(d as f32 / t as f32)
+                                        .desired_width(140.0)
+                                        .desired_height(bar_h - 2.0)
+                                        .text(format!("{d} / {t}")),
+                                );
+                            }
                         }
-                    }
-                    let message: Option<String> = match self.tab {
-                        TabId::Images => self.batch_message.clone().or_else(|| Some(self.status.clone())),
-                        TabId::Animations => self.anims.message.clone(),
-                        TabId::Weapons => self.weapons.message.clone(),
-                        TabId::Maps => self.maps.message.clone(),
-                        TabId::Materials => self.materials.message.clone(),
-                        TabId::Sounds => self.sounds.message.clone(),
-                        TabId::Effects => self.effects.message.clone(),
-                        TabId::Data => self.data.message.clone(),
-                        TabId::Models => None,
-                    };
-                    if let Some(m) = message.filter(|m| !m.is_empty()) {
-                        ui.label(m);
+                        if active_jobs.len() > 1 {
+                            let extra = active_jobs.len() - 1;
+                            let tip = active_jobs
+                                .iter()
+                                .map(|j| {
+                                    let prog = if j.total > 0 {
+                                        format!(" ({}/{})", j.done, j.total)
+                                    } else {
+                                        String::new()
+                                    };
+                                    if j.detail.is_empty() {
+                                        format!("• {}{}", j.label, prog)
+                                    } else {
+                                        format!("• {}: {}{}", j.label, j.detail, prog)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.weak(format!("+{extra}")).on_hover_text(tip);
+                        } else if !primary.detail.is_empty() {
+                            r.on_hover_text(&primary.detail);
+                        }
+                    } else {
+                        let message: Option<String> = match self.tab {
+                            TabId::Images => self.batch_message.clone().or_else(|| Some(self.status.clone())),
+                            TabId::Animations => self.anims.message.clone(),
+                            TabId::Weapons => self.weapons.message.clone(),
+                            TabId::Maps => self.maps.message.clone(),
+                            TabId::Materials => self.materials.message.clone(),
+                            TabId::Sounds => self.sounds.message.clone(),
+                            TabId::Effects => self.effects.message.clone(),
+                            TabId::Data => self.data.message.clone(),
+                            TabId::Models => None,
+                        };
+                        if let Some(m) = message.filter(|m| !m.is_empty()) {
+                            ui.label(m);
+                        }
                     }
                     if self.tab == TabId::Images {
                         if let Some(cat) = &self.catalog {
@@ -1450,7 +1645,7 @@ impl App {
     fn drive_capture(&mut self, ctx: &egui::Context) {
         let Some(c) = &mut self.capture else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        if c.started.elapsed().as_secs() > 60 {
+        if c.started.elapsed().as_secs() > c.timeout_secs {
             eprintln!("capture timed out");
             std::process::exit(2);
         }
@@ -1468,7 +1663,7 @@ impl App {
             }
             return;
         }
-        if !models_tab {
+        if !models_tab && matches!(self.scope, OpenScope::Game) {
             let Some(cat) = self.catalog.clone() else { return };
             if let (Some(name), None) = (c.select.clone(), self.selected) {
                 if let Some(i) = cat.entries.iter().position(|e| e.name == name) {
@@ -1504,16 +1699,61 @@ impl App {
             return;
         }
         let since = *c.ready_since.get_or_insert_with(std::time::Instant::now);
-        if since.elapsed().as_millis() > 800 && !c.requested {
-            c.requested = true;
-            let (path, ctx2) = (c.path.clone(), ctx.clone());
-            ctx.request_screenshot(move |img| {
-                let [w, h] = img.size;
-                let res = image::save_buffer(&path, img.as_raw(), w as u32, h as u32, image::ColorType::Rgba8);
-                eprintln!("capture: {}x{} -> {} ({:?})", w, h, path.display(), res.is_ok());
-                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
-            });
+        if since.elapsed().as_millis() <= c.delay_ms as u128 {
+            return;
         }
+        if c.frames <= 1 {
+            if !c.requested {
+                c.requested = true;
+                let (path, ctx2) = (c.path.clone(), ctx.clone());
+                ctx.request_screenshot(move |img| {
+                    let [w, h] = img.size;
+                    let res = image::save_buffer(&path, img.as_raw(), w as u32, h as u32, image::ColorType::Rgba8);
+                    eprintln!("capture: {}x{} -> {} ({:?})", w, h, path.display(), res.is_ok());
+                    ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+            return;
+        }
+        if c.captured >= c.frames {
+            return;
+        }
+        if c.in_flight.load(Ordering::Acquire) {
+            ctx.request_repaint();
+            return;
+        }
+        let due = c.last_shot.is_none_or(|t| t.elapsed().as_millis() >= c.interval_ms as u128);
+        if !due {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
+        let idx = c.captured;
+        let orbit_step = c.orbit_step;
+        c.captured += 1;
+        c.last_shot = Some(std::time::Instant::now());
+        c.in_flight.store(true, Ordering::Release);
+        let dir = c.path.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("frame_{idx:04}.png"));
+        let done = c.captured >= c.frames;
+        let flag = Arc::clone(&c.in_flight);
+        let ctx2 = ctx.clone();
+        if let Some(deg) = orbit_step {
+            if idx > 0 {
+                self.mapview.orbit_yaw_by(deg);
+            }
+        }
+        ctx.request_screenshot(move |img| {
+            let [w, h] = img.size;
+            let res = image::save_buffer(&path, img.as_raw(), w as u32, h as u32, image::ColorType::Rgba8);
+            eprintln!("capture[{idx}]: {}x{} -> {} ({:?})", w, h, path.display(), res.is_ok());
+            flag.store(false, Ordering::Release);
+            if done {
+                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx2.request_repaint();
+            }
+        });
     }
 }
 
@@ -1645,15 +1885,41 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Dropping a folder onto the window opens it.
+        // Dropping a project folder, atlas-project.ini, or .atlasproj opens/imports it; any other folder opens it as a game.
         let dropped = ui.input(|i| i.raw.dropped_files.iter().find_map(|f| Some(f.path().to_path_buf())));
         if let Some(p) = dropped {
-            let dir = if p.is_dir() { p } else { p.parent().map(|d| d.to_path_buf()).unwrap_or(p) };
-            self.open_root(dir);
+            if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::project::PROJECT_ARCHIVE_EXT)) {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_title("Choose destination folder for imported project")
+                    .pick_folder()
+                {
+                    match crate::project::Workspace::import_archive(&p, &dest, false) {
+                        Ok(ws) => {
+                            self.open_project(&ws.root);
+                            self.project_open = true;
+                        }
+                        Err(e) => self.toast(ToastKind::Error, format!("Import failed: {e:#}")),
+                    }
+                }
+            } else if p.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::project::PROJECT_FILE)) {
+                self.open_project(&p);
+                self.project_open = true;
+            } else if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ff")) {
+                self.open_fastfile(p);
+            } else {
+                let dir = if p.is_dir() { p } else { p.parent().map(|d| d.to_path_buf()).unwrap_or(p) };
+                if dir.join(crate::project::PROJECT_FILE).is_file() {
+                    self.open_project(&dir);
+                    self.project_open = true;
+                } else {
+                    self.open_root(dir);
+                }
+            }
         }
         self.poll_scan();
         self.poll_thumbs();
         self.poll_preview();
+        self.poll_background(ui.ctx());
         if self.status == "Regenerating thumbnails…" && self.queue.idle() {
             self.status = "Thumbnails ready".to_string();
         }
@@ -1674,6 +1940,10 @@ impl eframe::App for App {
         self.drive_capture(ui.ctx());
         self.poll_batch();
         self.handle_shortcuts(ui.ctx());
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.palette.toggle();
+        }
+        self.palette_window(ui.ctx());
         if let Some((ok, m)) = self.convert.show(ui.ctx(), &self.theme.colors) {
             self.toast(if ok { ToastKind::Ok } else { ToastKind::Error }, m);
         }
@@ -1681,9 +1951,11 @@ impl eframe::App for App {
         self.settings_window(ui.ctx());
         self.help_window(ui.ctx());
         self.games_window(ui.ctx());
+        self.project_window(ui.ctx());
         self.log_window(ui.ctx());
 
         let layout = self.settings.layout.clone();
+        egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         if layout.tab_strip == crate::settings::TabStrip::Top {
             egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         }
@@ -1695,6 +1967,9 @@ impl eframe::App for App {
             self.mapview.release_cursor_lock(ui.ctx());
         }
         let dragging = ui.input(|i| i.pointer.any_released());
+        if self.root.is_none() && self.project.workspace.is_none() {
+            egui::CentralPanel::default().show(ui, |ui| self.welcome_ui(ui));
+        } else {
         match self.tab {
             TabId::Images => {
                 if layout.details_open {
@@ -1751,6 +2026,7 @@ impl eframe::App for App {
             TabId::Data => {
                 egui::CentralPanel::default().show(ui, |ui| self.data_ui(ui));
             }
+        }
         }
         if dragging && self.layout_edited {
             self.layout_edited = false;

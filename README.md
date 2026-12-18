@@ -189,6 +189,10 @@ Prints `exact`, or the asset, offset and reason where it stopped.
 
 `atlas --help` lists every command.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md): UI/UX consolidation, then the map editor, Radiant-style authoring and a live link with r1xo.
+
 ## Licence
 
 GPL-3.0, see [LICENSE](LICENSE). Credits in [ATTRIBUTION.md](ATTRIBUTION.md). No game assets included. Not affiliated with Tencent, Activision or Treyarch.

@@ -146,14 +146,16 @@ impl App {
         self.materials.rx = Some(rx);
         self.materials.for_root = Some(root.clone());
         self.materials.message = None;
+        let job = self.jobs.start("Loading materials");
         std::thread::spawn(move || {
+            let _job = job;
             let r = crate::export::weapon::collect_materials(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
             let _ = tx.send(r);
             ctx.request_repaint();
         });
     }
 
-    fn poll_zone_materials(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_zone_materials(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.materials.rx else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
         let Ok(res) = rx.try_recv() else { return };
