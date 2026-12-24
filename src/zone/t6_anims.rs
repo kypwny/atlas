@@ -21,7 +21,7 @@ pub struct T6Anim {
     pub streamed: bool,
 }
 
-fn raw_of(v: &View, hdr: u32, strings: &[String]) -> Option<(RawAnim, bool, u32)> {
+fn raw_of(v: &View<'_, '_>, hdr: u32, strings: &[String]) -> Option<(RawAnim, bool, u32)> {
     let m = |n: &str| v.member("XAnimParts", n);
     let u16f = |n: &str| v.u16(hdr + m(n)?);
     let name = v.cstr(v.ptr(hdr + m("name")?)?)?;
@@ -131,7 +131,7 @@ fn raw_of(v: &View, hdr: u32, strings: &[String]) -> Option<(RawAnim, bool, u32)
 /// Reads every animation of a zone.
 pub fn read_anims(zone: &ZoneImage) -> (Vec<T6Anim>, WalkReport) {
     let mut out: Vec<T6Anim> = Vec::new();
-    let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         if ty != "XAnimParts" {
             return;
         }

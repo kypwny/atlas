@@ -21,12 +21,12 @@ pub fn rule_for(name: &str) -> Option<Rule> {
 }
 
 /// `-1` ("data follows") when the stock pointer field is set, else null.
-fn follows(s: &Src, off: u32) -> u32 {
+fn follows(s: &Src<'_, '_>, off: u32) -> u32 {
     if s.has(off) { INLINE } else { 0 }
 }
 
 /// RawFile: name, compressedLen, len, data. Identical in QA; the data is `compressedLen` bytes when compressed, else `len + 1`.
-fn rawfile(s: &Src, o: &mut Out) -> Result<(), String> {
+fn rawfile(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let (compressed, len) = (s.u32(4), s.u32(8));
     let n = if compressed != 0 { compressed } else { len.wrapping_add(1) } as usize;
     let mut h = Hdr::new(16);
@@ -49,7 +49,7 @@ fn rawfile(s: &Src, o: &mut Out) -> Result<(), String> {
 }
 
 /// StringTable: name, columnCount, rowCount, values (cells of a string pointer and a hash). Identical in QA.
-fn string_table(s: &Src, o: &mut Out) -> Result<(), String> {
+fn string_table(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let (columns, rows) = (s.u32(4) as usize, s.u32(8) as usize);
     let count = columns * rows;
     let mut h = Hdr::new(16);
@@ -84,7 +84,7 @@ fn string_table(s: &Src, o: &mut Out) -> Result<(), String> {
 }
 
 /// LocalizeEntry: value, name (two strings). Identical in QA.
-fn localize(s: &Src, o: &mut Out) -> Result<(), String> {
+fn localize(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(8);
     h.u32(0, follows(s, 0));
     h.u32(4, follows(s, 4));
@@ -103,7 +103,7 @@ fn localize(s: &Src, o: &mut Out) -> Result<(), String> {
 /// record is the first 36 bytes of it. The QA collision map holds the triggers and the stages (IW5 moved them there), so they are
 /// handed over to `convert_clip` and the record carries none; the collision map also stores the record itself inline, and the
 /// asset is dropped when it did (`convert_clip::consumed`).
-fn map_ents(s: &Src, o: &mut Out) -> Result<(), String> {
+fn map_ents(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let chars = s.u32(8) as usize;
     let mut h = Hdr::new(36);
     h.u32(0, follows(s, 0));
@@ -151,7 +151,7 @@ fn map_ents(s: &Src, o: &mut Out) -> Result<(), String> {
 }
 
 /// ComWorld: name, isInUse, primaryLightCount, primaryLights (68 bytes each, the last word a name). Identical in QA.
-fn com_world(s: &Src, o: &mut Out) -> Result<(), String> {
+fn com_world(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let n = s.u32(8) as usize;
     let mut h = Hdr::new(16);
     h.u32(0, follows(s, 0));
@@ -186,7 +186,7 @@ fn com_world(s: &Src, o: &mut Out) -> Result<(), String> {
 
 /// FxWorld: name and the glass system (112 bytes at +4). Identical in QA: the glass definitions (36 bytes, referencing a physics
 /// preset and two materials), nine zero-filled runtime arrays that take no stream bytes, then the initial piece data.
-fn fx_world(s: &Src, o: &mut Out) -> Result<(), String> {
+fn fx_world(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let g = 4u32;
     let defs = s.u32(g + 8) as usize;
     let init_pieces = s.u32(g + 20) as usize;
@@ -234,7 +234,7 @@ fn fx_world(s: &Src, o: &mut Out) -> Result<(), String> {
 }
 
 /// GfxLightDef: name, attenuation (image, sampler state), lmapLookupStart. Identical in QA.
-fn light_def(s: &Src, o: &mut Out) -> Result<(), String> {
+fn light_def(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(16);
     h.u32(0, follows(s, 0));
     h.u32(8, s.u32(8));
@@ -248,7 +248,7 @@ fn light_def(s: &Src, o: &mut Out) -> Result<(), String> {
 }
 
 /// TracerDef: stock 112 bytes; QA 116 with an effect reference inserted at +8 (the rest moves up by 4).
-fn tracer(s: &Src, o: &mut Out) -> Result<(), String> {
+fn tracer(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(116);
     h.u32(0, follows(s, 0));
     h.raw(12, &s.bytes(8, 104));
@@ -263,14 +263,14 @@ fn tracer(s: &Src, o: &mut Out) -> Result<(), String> {
 
 /// XAnimParts (88 bytes in both games): a name, the delta tracks, the bone-name list, the notifications and the frame data. None of
 /// its pointers is a reusable one, so the stock stream of the asset is the QA stream.
-fn xanim(s: &Src, o: &mut Out) -> Result<(), String> {
+fn xanim(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     o.put(s.v.entry_stream());
     Ok(())
 }
 
 /// Font_s (24 bytes in both): name, pixelHeight, glyphCount, material, glowMaterial, glyphs (24 bytes each; a reusable pointer in
 /// stock zones).
-fn font(s: &Src, o: &mut Out) -> Result<(), String> {
+fn font(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let count = s.u32(8) as usize;
     let mut h = Hdr::new(24);
     h.u32(0, follows(s, 0));

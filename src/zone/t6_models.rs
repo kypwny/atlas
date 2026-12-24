@@ -211,7 +211,7 @@ const XS: [&str; 12] = ["tileMode", "vertListCount", "flags", "vertCount", "triC
 const MT: [&str; 8] = ["info", "textureCount", "textureTable", "stateBitsCount", "constantCount", "stateBitsEntry", "stateBitsTable", "constantTable"];
 
 impl Offsets {
-    fn new(v: &View) -> Option<Offsets> {
+    fn new(v: &View<'_, '_>) -> Option<Offsets> {
         let get = |s: &str, names: &[&str]| -> Option<Vec<u32>> { names.iter().map(|n| v.member(s, n)).collect() };
         let a = get("XModel", &XM)?;
         let b = get("XSurface", &XS)?;
@@ -246,7 +246,7 @@ pub fn read_zone_with(zone: &ZoneImage, want_models: bool, want_world: bool, wan
     let mut dyn_instances: Vec<super::t6_world::T6StaticInstance> = Vec::new();
     let mut dyn_brushes: Vec<super::t6_world::T6BrushPlacement> = Vec::new();
     let mut destructible_models: HashMap<String, (Option<u32>, Option<u32>)> = HashMap::new();
-    let mut hook = |v: &View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         if !matches!(ty, "XModel" | "Material" | "GfxImage")
             && !(want_world && matches!(ty, "GfxWorld" | "ComWorld" | "MapEnts"))
             && !(want_static && matches!(ty, "DestructibleDef" | "clipMap_t"))
@@ -391,7 +391,7 @@ pub(crate) fn read_named_models(zone: &ZoneImage, wanted: &std::collections::Has
     let mut images: HashMap<u32, (String, u32)> = HashMap::new();
     let mut offs: Option<Offsets> = None;
     let mut found = Vec::new();
-    let mut hook = |v: &View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         match ty {
             "GfxImage" => {
                 if let Some(off) = v.member("GfxImage", "name") {
@@ -439,7 +439,7 @@ pub fn read_models_file(path: &std::path::Path) -> Result<(T6Models, WalkReport)
     Ok(read_models(&zone))
 }
 
-fn read_material(v: &View, o: &Offsets, hdr: u32, images: &HashMap<u32, (String, u32)>) -> Option<T6Material> {
+fn read_material(v: &View<'_, '_>, o: &Offsets, hdr: u32, images: &HashMap<u32, (String, u32)>) -> Option<T6Material> {
     // MaterialInfo starts with the name (+0), sortKey at +9
     let name = v.cstr(v.ptr(hdr + o.mat[0])?)?;
     let count = v.u8(hdr + o.mat[1])? as u32;
@@ -637,7 +637,7 @@ pub fn read_weapons(path: &std::path::Path) -> Result<Vec<super::iw_assets::Weap
     let mut material_names: HashMap<u32, String> = HashMap::new();
     let mut effect_names: HashMap<u32, String> = HashMap::new();
 
-    let mut hook = |v: &View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         match ty {
             "XModel" => {
                 if let Some(n) = v.ptr(hdr).and_then(|p| v.cstr(p)) {
@@ -776,32 +776,458 @@ pub fn read_weapons(path: &std::path::Path) -> Result<Vec<super::iw_assets::Weap
     Ok(weapons)
 }
 
-/// Collects every `GfxImage` `(hash -> name)` mapping across all Black Ops II (`.ff`) zones under `root`,
-/// so IPAK entries can be displayed and looked up by their real names instead of `0x<hash>`.
+/// Collects every `GfxImage` `(hash -> name)` mapping across Black Ops II (`.ff`) zones under `root`,
+/// serving unchanged zones directly from on-disk [`crate::zone_cache::T6ImageNameCache`] and walking
+/// uncached zones in parallel with cooperative cancellation and live progress reporting.
 pub fn collect_image_names(root: &std::path::Path) -> HashMap<u32, String> {
+    collect_image_names_cancellable(root, None, None)
+}
+
+/// Cancellable, progress-reporting, disk-cached implementation of [`collect_image_names`].
+pub fn collect_image_names_cancellable(
+    root: &std::path::Path,
+    progress: Option<&crate::source::Progress>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> HashMap<u32, String> {
+    use crate::ifs_cache::fingerprint;
     use crate::zone::fastfile::{self, Family};
+    use crate::zone_cache::{T6ImageNameCache, cache_file, zone_key};
+    use std::sync::atomic::Ordering;
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return HashMap::new();
+    }
+
+    let cpath = cache_file("zone-t6img", root);
+    let prev = cpath.as_deref().map(T6ImageNameCache::load).unwrap_or_default();
+
+    // Localized BO2 sub-zones (`en_*`, `ja_*`, etc.) hold string tables and audio banks, never GfxImage hashes.
+    let skip_localized = |p: &std::path::Path| -> bool {
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { return false };
+        let lower = stem.to_ascii_lowercase();
+        const LOCALE_PFX: &[&str] = &[
+            "en_", "ja_", "fr_", "de_", "es_", "it_", "ru_", "pl_", "pt_", "ko_", "zh_",
+        ];
+        LOCALE_PFX.iter().any(|pfx| lower.starts_with(pfx))
+    };
+
+    let candidates: Vec<std::path::PathBuf> = crate::zone::export::survey_files_loose(root)
+        .into_iter()
+        .filter(|p| !skip_localized(p))
+        .filter(|p| {
+            fastfile::peek(p).is_ok_and(|pk| {
+                !pk.big_endian && pk.family == Family::Treyarch && pk.version == fastfile::VERSION_BO2
+            })
+        })
+        .collect();
+
+    if let Some(prog) = progress {
+        prog.total.fetch_add(candidates.len(), Ordering::Relaxed);
+    }
+
+    let mut next_cache = T6ImageNameCache::default();
     let mut out: HashMap<u32, String> = HashMap::new();
-    for path in crate::zone::export::survey_files(root) {
-        let Ok(p) = fastfile::peek(&path) else { continue };
-        if p.big_endian || p.family != Family::Treyarch || p.version != fastfile::VERSION_BO2 {
-            continue;
+    let mut to_walk: Vec<(std::path::PathBuf, String, Option<crate::ifs_cache::Fingerprint>)> = Vec::new();
+
+    for path in candidates {
+        if is_cancelled() {
+            return HashMap::new();
         }
-        let Ok(zone) = ZoneImage::open_shared(Game::T6, &path) else { continue };
-        let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
-            if ty != "GfxImage" {
+        let zkey = zone_key(root, &path);
+        let fp = fingerprint(&path);
+        if let Some(fp_val) = fp
+            && let Some((cached_fp, items)) = prev.zones.get(&zkey)
+            && *cached_fp == fp_val
+        {
+            for (h, n) in items {
+                out.entry(*h).or_insert_with(|| n.clone());
+            }
+            next_cache.zones.insert(zkey, (fp_val, items.clone()));
+            if let Some(prog) = progress {
+                prog.done.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            to_walk.push((path, zkey, fp));
+        }
+    }
+
+    if !to_walk.is_empty() && !is_cancelled() {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let chunk_sz = to_walk.len().div_ceil(threads).max(1);
+        let walked: Vec<Vec<(String, Option<crate::ifs_cache::Fingerprint>, Vec<(u32, String)>)>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = to_walk
+                    .chunks(chunk_sz)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut raw_buf = Vec::new();
+                            let mut local = Vec::with_capacity(chunk.len());
+                            for (path, zkey, fp) in chunk {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    break;
+                                }
+                                let mut pairs: Vec<(u32, String)> = Vec::new();
+                                if let Ok(zone) = ZoneImage::open_uncached_buf(Game::T6, path, &mut raw_buf) {
+                                    let mut seen_local = std::collections::HashSet::new();
+                                    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
+                                        if ty != "GfxImage" {
+                                            return;
+                                        }
+                                        let (Some(noff), Some(hoff)) =
+                                            (v.member("GfxImage", "name"), v.member("GfxImage", "hash"))
+                                        else {
+                                            return;
+                                        };
+                                        let Some(hash) = v.u32(hdr + hoff).filter(|&h| h != 0) else {
+                                            return;
+                                        };
+                                        let Some(name) = v.ptr(hdr + noff).and_then(|p| v.cstr(p)) else {
+                                            return;
+                                        };
+                                        let clean = name.trim_start_matches(',').to_ascii_lowercase();
+                                        if !clean.is_empty() && seen_local.insert(hash) {
+                                            pairs.push((hash, clean));
+                                        }
+                                    };
+                                    let _ = walk_with(Game::T6, &zone, Some(&mut hook));
+                                }
+                                if let Some(prog) = progress {
+                                    prog.done.fetch_add(1, Ordering::Relaxed);
+                                }
+                                local.push((zkey.clone(), *fp, pairs));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+
+        let mut dirty = false;
+        for (zkey, fp, pairs) in walked.into_iter().flatten() {
+            for (h, n) in &pairs {
+                out.entry(*h).or_insert_with(|| n.clone());
+            }
+            if let Some(fp_val) = fp {
+                next_cache.zones.insert(zkey, (fp_val, pairs));
+                dirty = true;
+            }
+        }
+        if dirty && !is_cancelled() && let Some(cp) = cpath.as_deref() {
+            let _ = next_cache.save(cp);
+        }
+    }
+
+    out
+}
+
+/// Reads both Black Ops II `WeaponVariantDef` bundles and `SndBank` sound aliases from `path` in a
+/// single `ZoneImage::open_uncached` + `walk_with` pass (halving T6 weapon-porter scan work).
+pub fn read_weapons_and_sounds(
+    path: &std::path::Path,
+) -> Result<(
+    Vec<crate::zone::iw_assets::WeaponBundle>,
+    Vec<crate::zone::iw_assets::SoundAliasDef>,
+)> {
+    let zone = ZoneImage::open_uncached(Game::T6, path)?;
+    let zname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut model_names: HashMap<u32, String> = HashMap::new();
+    let mut anim_names: HashMap<u32, String> = HashMap::new();
+    let mut effect_names: HashMap<u32, String> = HashMap::new();
+    let mut weapons: Vec<crate::zone::iw_assets::WeaponBundle> = Vec::new();
+    let mut aliases: Vec<crate::zone::iw_assets::SoundAliasDef> = Vec::new();
+
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| match ty {
+        "XModel" => {
+            if let Some(name) = v.ptr(hdr).and_then(|p| v.cstr(p)) {
+                model_names.insert(id, name.trim_start_matches(',').to_string());
+            }
+        }
+        "XAnimParts" => {
+            if let Some(noff) = v.member("XAnimParts", "name")
+                && let Some(name) = v.ptr(hdr + noff).and_then(|p| v.cstr(p))
+            {
+                anim_names.insert(id, name.trim_start_matches(',').to_string());
+            }
+        }
+        "FxEffectDef" => {
+            if let Some(noff) = v.member("FxEffectDef", "name")
+                && let Some(name) = v.ptr(hdr + noff).and_then(|p| v.cstr(p))
+            {
+                effect_names.insert(id, name.trim_start_matches(',').to_string());
+            }
+        }
+        "WeaponVariantDef" => {
+            let Some(noff) = v.member("WeaponVariantDef", "szInternalName") else { return };
+            let Some(name) = v.ptr(hdr + noff).and_then(|p| v.cstr(p)) else { return };
+            let name = name.trim_start_matches(',').to_string();
+            if name.is_empty() {
                 return;
             }
-            let (Some(noff), Some(hoff)) = (v.member("GfxImage", "name"), v.member("GfxImage", "hash")) else { return };
-            let Some(hash) = v.u32(hdr + hoff).filter(|&h| h != 0) else { return };
-            let Some(name) = v.ptr(hdr + noff).and_then(|p| v.cstr(p)) else { return };
-            let clean = name.trim_start_matches(',').to_ascii_lowercase();
-            if !clean.is_empty() {
-                out.entry(hash).or_insert(clean);
+            let display_name = v
+                .member("WeaponVariantDef", "szDisplayName")
+                .and_then(|off| v.ptr(hdr + off))
+                .and_then(|p| v.cstr(p))
+                .unwrap_or_default();
+            let wd = v
+                .member("WeaponVariantDef", "weapDef")
+                .and_then(|off| v.ptr(hdr + off))
+                .unwrap_or(0);
+            let record = v
+                .struct_size("WeaponDef")
+                .filter(|_| wd != 0)
+                .and_then(|sz| v.bytes(wd, sz as usize))
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            let mut b = crate::zone::iw_assets::WeaponBundle {
+                name,
+                display_name,
+                zone: zname.clone(),
+                game: "t6".into(),
+                record,
+                ..Default::default()
+            };
+            if let Some(aoff) = v.member("WeaponVariantDef", "szXAnims")
+                && let Some(arr) = v.ptr(hdr + aoff)
+                && arr != 0
+            {
+                for slot in 0..88u32 {
+                    if let Some(p) = v.ptr(arr + 4 * slot)
+                        && let Some(an) = v
+                            .cstr(p)
+                            .map(|s| s.trim_start_matches(',').to_string())
+                            .filter(|s| !s.is_empty())
+                        && !b.anims.iter().any(|x| x.anim_name == an)
+                    {
+                        b.anims.push(crate::zone::iw_assets::WeaponSlotAnim {
+                            slot: crate::zone::iw_assets::weap_anim_slot_name(slot as usize),
+                            anim_name: an,
+                        });
+                    } else if let Some(aid) = v.asset_id_at_slot(arr + 4 * slot)
+                        && let Some(an) = anim_names.get(&aid)
+                        && !an.is_empty()
+                        && !b.anims.iter().any(|x| x.anim_name == *an)
+                    {
+                        b.anims.push(crate::zone::iw_assets::WeaponSlotAnim {
+                            slot: crate::zone::iw_assets::weap_anim_slot_name(slot as usize),
+                            anim_name: an.clone(),
+                        });
+                    }
+                }
             }
-        };
-        let _ = walk_with(Game::T6, &zone, Some(&mut hook));
-    }
-    out
+            if let Some(hoff) = v.member("WeaponVariantDef", "hideTags")
+                && let Some(arr) = v.ptr(hdr + hoff)
+                && arr != 0
+            {
+                let strings = v.script_strings();
+                for i in 0..32u32 {
+                    if let Some(idx) = v.u16(arr + 2 * i)
+                        && idx != 0
+                        && let Some(tag) = strings.get(idx as usize).filter(|s| !s.is_empty())
+                    {
+                        b.hide_tags.push(tag.clone());
+                    }
+                }
+            }
+            if wd != 0 {
+                let push_models = |arr_ptr: u32, count: u32, out: &mut Vec<String>| {
+                    if arr_ptr == 0 {
+                        return;
+                    }
+                    for i in 0..count {
+                        if let Some(mid) = v.asset_id_at_slot(arr_ptr + 4 * i)
+                            && let Some(mn) = model_names.get(&mid)
+                            && !mn.is_empty()
+                            && !out.contains(mn)
+                        {
+                            out.push(mn.clone());
+                        }
+                    }
+                };
+                if let Some(goff) = v.member("WeaponDef", "gunXModel")
+                    && let Some(arr) = v.ptr(wd + goff)
+                {
+                    push_models(arr, 16, &mut b.viewmodels);
+                }
+                if let Some(woff) = v.member("WeaponDef", "worldModel")
+                    && let Some(arr) = v.ptr(wd + woff)
+                {
+                    push_models(arr, 16, &mut b.worldmodels);
+                }
+                if let Some(hoff) = v.member("WeaponDef", "handXModel")
+                    && let Some(mid) = v.asset_id_at_slot(wd + hoff)
+                    && let Some(mn) = model_names.get(&mid)
+                {
+                    b.hand_model = Some(mn.clone());
+                }
+                for (field, label) in [
+                    ("worldClipModel", "world_clip"),
+                    ("rocketModel", "rocket"),
+                    ("knifeModel", "knife"),
+                    ("worldKnifeModel", "world_knife"),
+                ] {
+                    if let Some(off) = v.member("WeaponDef", field)
+                        && let Some(mid) = v.asset_id_at_slot(wd + off)
+                        && let Some(mn) = model_names.get(&mid)
+                        && !mn.is_empty()
+                    {
+                        b.extra_models.push((label.to_string(), mn.clone()));
+                    }
+                }
+                if let (Some(koff), Some(moff)) = (
+                    v.member("WeaponDef", "notetrackSoundMapKeys"),
+                    v.member("WeaponDef", "notetrackSoundMapValues"),
+                ) {
+                    let strings = v.script_strings();
+                    let k_arr = v.ptr(wd + koff).unwrap_or(0);
+                    let v_arr = v.ptr(wd + moff).unwrap_or(0);
+                    if k_arr != 0 && v_arr != 0 {
+                        for i in 0..24u32 {
+                            let (Some(ki), Some(vi)) = (v.u16(k_arr + 2 * i), v.u16(v_arr + 2 * i))
+                            else {
+                                break;
+                            };
+                            if ki != 0
+                                && vi != 0
+                                && let (Some(k), Some(val)) =
+                                    (strings.get(ki as usize), strings.get(vi as usize))
+                                && !k.is_empty()
+                                && !val.is_empty()
+                            {
+                                b.notetrack_sounds.push((k.clone(), val.clone()));
+                            }
+                        }
+                    }
+                }
+                for field in [
+                    "fireSound",
+                    "fireSoundPlayer",
+                    "reloadSound",
+                    "reloadSoundPlayer",
+                    "reloadEmptySound",
+                    "reloadEmptySoundPlayer",
+                    "raiseSound",
+                    "firstRaiseSound",
+                    "putawaySound",
+                ] {
+                    if let Some(off) = v.member("WeaponDef", field)
+                        && let Some(s) = v
+                            .ptr(wd + off)
+                            .and_then(|p| v.cstr(p))
+                            .filter(|s| !s.is_empty())
+                    {
+                        b.sound_aliases.push((field.to_string(), s));
+                    }
+                }
+                for field in [
+                    "viewFlashEffect",
+                    "worldFlashEffect",
+                    "viewShellEjectEffect",
+                    "worldShellEjectEffect",
+                ] {
+                    if let Some(off) = v.member("WeaponDef", field)
+                        && let Some(aid) = v.asset_id_at_slot(wd + off)
+                        && let Some(fx) = effect_names.get(&aid)
+                    {
+                        b.effects.push((field.to_string(), fx.clone()));
+                    }
+                }
+            }
+            weapons.push(b);
+        }
+        "SndBank" => {
+            let (Some(ac_off), Some(al_off), Some(list_sz), Some(alias_sz)) = (
+                v.member("SndBank", "aliasCount"),
+                v.member("SndBank", "alias"),
+                v.struct_size("SndAliasList"),
+                v.struct_size("SndAlias"),
+            ) else {
+                return;
+            };
+            let list_count = v.u32(hdr + ac_off).unwrap_or(0).min(100_000);
+            let list_ptr = v.ptr(hdr + al_off).unwrap_or(0);
+            if list_count == 0 || list_ptr == 0 {
+                return;
+            }
+            let l_name_off = v.member("SndAliasList", "name").unwrap_or(0);
+            let l_head_off = v.member("SndAliasList", "head").unwrap_or(8);
+            let l_cnt_off = v.member("SndAliasList", "count").unwrap_or(12);
+            let a_name_off = v.member("SndAlias", "name").unwrap_or(0);
+            let a_sec_off = v.member("SndAlias", "secondaryName").unwrap_or(12);
+            let a_aid_off = v.member("SndAlias", "assetId").unwrap_or(16);
+            let a_file_off = v.member("SndAlias", "assetFileName").unwrap_or(20);
+            let a_flags_off = v.member("SndAlias", "flags").unwrap_or(24);
+            let a_vmin_off = v.member("SndAlias", "volMin").unwrap_or(60);
+            let a_vmax_off = v.member("SndAlias", "volMax").unwrap_or(62);
+            let a_pmin_off = v.member("SndAlias", "pitchMin").unwrap_or(64);
+            let a_pmax_off = v.member("SndAlias", "pitchMax").unwrap_or(66);
+            let a_dmin_off = v.member("SndAlias", "distMin").unwrap_or(68);
+            let a_dmax_off = v.member("SndAlias", "distMax").unwrap_or(70);
+            for i in 0..list_count {
+                let l = list_ptr + i * list_sz;
+                let list_name = v.ptr(l + l_name_off).and_then(|p| v.cstr(p)).unwrap_or_default();
+                let head = v.ptr(l + l_head_off).unwrap_or(0);
+                let cnt = v.u32(l + l_cnt_off).unwrap_or(0).min(64);
+                if head == 0 {
+                    continue;
+                }
+                for k in 0..cnt {
+                    let a = head + k * alias_sz;
+                    let alias_name = v
+                        .ptr(a + a_name_off)
+                        .and_then(|p| v.cstr(p))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| list_name.clone());
+                    if alias_name.is_empty() {
+                        continue;
+                    }
+                    let file_name = v.ptr(a + a_file_off).and_then(|p| v.cstr(p)).unwrap_or_default();
+                    let asset_id = v.u32(a + a_aid_off).unwrap_or(0);
+                    let flags = v.u32(a + a_flags_off).unwrap_or(0);
+                    let to_unit = |w: u16| f32::from(w) / 65535.0;
+                    aliases.push(crate::zone::iw_assets::SoundAliasDef {
+                        alias_name,
+                        sound_file: if !file_name.is_empty() {
+                            file_name
+                        } else if asset_id != 0 {
+                            format!("stream_{asset_id:08x}")
+                        } else {
+                            String::new()
+                        },
+                        is_streamed: (flags & 0x2) != 0,
+                        vol_min: v.u16(a + a_vmin_off).map(to_unit).unwrap_or(1.0),
+                        vol_max: v.u16(a + a_vmax_off).map(to_unit).unwrap_or(1.0),
+                        pitch_min: v
+                            .u16(a + a_pmin_off)
+                            .map(|w| f32::from(w) / 32768.0)
+                            .unwrap_or(1.0),
+                        pitch_max: v
+                            .u16(a + a_pmax_off)
+                            .map(|w| f32::from(w) / 32768.0)
+                            .unwrap_or(1.0),
+                        dist_min: v.u16(a + a_dmin_off).map(f32::from).unwrap_or(100.0),
+                        dist_max: v.u16(a + a_dmax_off).map(f32::from).unwrap_or(1000.0),
+                        looping: (flags & 1) != 0,
+                        secondary_alias: v
+                            .ptr(a + a_sec_off)
+                            .and_then(|p| v.cstr(p))
+                            .filter(|s| !s.is_empty()),
+                        zone: zname.clone(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    };
+    let _ = walk_with(Game::T6, &zone, Some(&mut hook));
+    Ok((weapons, aliases))
 }
 
 /// Reads Black Ops II `SndBank` assets from a single zone, returning:
@@ -812,7 +1238,7 @@ pub fn read_sound_bank_info(path: &std::path::Path) -> Result<(HashMap<u32, Stri
     let zname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut by_id: HashMap<u32, String> = HashMap::new();
     let mut aliases: Vec<crate::zone::iw_assets::SoundAliasDef> = Vec::new();
-    let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         if ty != "SndBank" {
             return;
         }
@@ -913,7 +1339,7 @@ pub fn collect_sound_bank_names(root: &std::path::Path) -> HashMap<u32, String> 
     out
 }
 
-fn read_model(v: &View, o: &Offsets, hdr: u32, materials: &HashMap<u32, T6Material>) -> Option<T6Model> {
+fn read_model(v: &View<'_, '_>, o: &Offsets, hdr: u32, materials: &HashMap<u32, T6Material>) -> Option<T6Model> {
     let x = |i: usize| hdr + o.xmodel[i];
     let name = v.cstr(v.ptr(x(0))?)?;
     let (num_bones, num_roots, num_surfs) = (v.u8(x(1))? as usize, v.u8(x(2))? as usize, v.u8(x(3))? as usize);
@@ -972,7 +1398,7 @@ fn read_model(v: &View, o: &Offsets, hdr: u32, materials: &HashMap<u32, T6Materi
     Some(model)
 }
 
-fn read_surface(v: &View, o: &Offsets, s: u32) -> Option<T6Surface> {
+fn read_surface(v: &View<'_, '_>, o: &Offsets, s: u32) -> Option<T6Surface> {
     let f = |i: usize| s + o.surf[i];
     let mut out = T6Surface { tile_mode: v.u8(f(0))? as i8, flags: v.u16(f(2))?, base_vert_index: v.u16(f(5))?, ..Default::default() };
     let (rigid_count, vert_count, tri_count) = (v.u8(f(1))? as usize, v.u16(f(3))? as usize, v.u16(f(4))? as usize);

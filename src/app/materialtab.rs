@@ -213,7 +213,7 @@ impl App {
                         self.models.build_index();
                     }
                     if self.root.is_none() {
-                        ui.weak("Open a game folder first.");
+                        crate::app::assetlist::empty_folder_state(ui, "Materials");
                     }
                 }
             });

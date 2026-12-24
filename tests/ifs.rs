@@ -45,6 +45,8 @@ fn the_scan_is_cached_between_opens() {
     let dir = std::env::temp_dir().join("atlas_ifs_cache_run");
     let _ = std::fs::remove_dir_all(&dir);
     // the variable is read when the store opens; this test is the only one in the file that sets it
+    // SAFETY: only this single-file integration test mutates `ATLAS_CACHE` before opening `IfsStore`.
+    #[expect(unsafe_code, reason = "isolated integration test sets ATLAS_CACHE to a temp directory")]
     unsafe { std::env::set_var("ATLAS_CACHE", &dir) };
     let scan = || {
         let t = Instant::now();

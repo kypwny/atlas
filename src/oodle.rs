@@ -31,10 +31,15 @@ pub struct Oodle {
     pub path: PathBuf,
 }
 
+// SAFETY: `OodleLZ_Decompress` is a stateless, thread-safe C function pointer.
+#[expect(unsafe_code, reason = "OodleLZ_Decompress function pointer is stateless and thread-safe across calls")]
 unsafe impl Send for Oodle {}
+// SAFETY: `OodleLZ_Decompress` keeps no mutable global state and may be called concurrently across threads.
+#[expect(unsafe_code, reason = "OodleLZ_Decompress function pointer is stateless and thread-safe across calls")]
 unsafe impl Sync for Oodle {}
 
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "Win32 kernel32 FFI for runtime-loading the user's own oo2core DLL")]
 mod sys {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
@@ -50,20 +55,24 @@ const SLACK: usize = 256;
 impl Oodle {
     /// Loads the library at `path`.
     #[cfg(windows)]
+    #[expect(unsafe_code, reason = "Win32 LoadLibraryW/GetProcAddress FFI to load the user's own oo2core DLL")]
     pub fn load(path: &Path) -> Result<Oodle> {
         use std::os::windows::ffi::OsStrExt;
         let abs = std::fs::canonicalize(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
         // canonicalize gives a \\?\ path; LoadLibraryW takes it as is
         wide.push(0);
+        // SAFETY: `wide` is NUL-terminated UTF-16 built from a canonicalized Windows path.
         let module = unsafe { sys::LoadLibraryW(wide.as_ptr()) };
         if module.is_null() {
             bail!("cannot load {}", path.display());
         }
+        // SAFETY: `module` is a valid non-null HMODULE and the symbol name is NUL-terminated ASCII.
         let f = unsafe { sys::GetProcAddress(module, b"OodleLZ_Decompress\0".as_ptr()) };
         if f.is_null() {
             bail!("{} has no OodleLZ_Decompress", path.display());
         }
+        // SAFETY: `f` is non-null and `OodleLZ_Decompress` matches the Win64 `DecompressFn` ABI signature.
         let decompress: DecompressFn = unsafe { std::mem::transmute(f) };
         Ok(Oodle { decompress, path: path.to_path_buf() })
     }
@@ -107,6 +116,7 @@ impl Oodle {
     }
 
     /// Decompresses one Oodle block of known raw size and appends the result to `out`.
+    #[expect(unsafe_code, reason = "calls the loaded OodleLZ_Decompress C symbol into reserved slack-padded memory")]
     pub fn decompress_append(&self, comp: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result<()> {
         if raw_len == 0 {
             return Ok(());
@@ -114,6 +124,7 @@ impl Oodle {
         out.reserve(raw_len + SLACK);
         let start = out.len();
         // fuzzSafe is off: the blocks are not marked as fuzz safe and Oodle then refuses them
+        // SAFETY: `comp` is valid for `comp.len()` bytes and `out` reserved `raw_len + SLACK` writable bytes past `start`.
         let r = unsafe {
             (self.decompress)(
                 comp.as_ptr(),
@@ -135,6 +146,7 @@ impl Oodle {
         if r != raw_len as isize {
             bail!("Oodle returned {r} for a block of {} compressed and {raw_len} raw bytes", comp.len());
         }
+        // SAFETY: `OodleLZ_Decompress` succeeded and initialized `raw_len` bytes starting at `start`.
         unsafe { out.set_len(start + raw_len) };
         Ok(())
     }

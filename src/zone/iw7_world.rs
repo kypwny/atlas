@@ -457,6 +457,7 @@ fn map_data_of_iw7_zone_with_mats(
     if surfaces.is_empty() {
         return None;
     }
+    let analytical_lights = lights.all().cloned().collect();
     Some(IwMapData {
         model: Model {
             name: world_name.unwrap_or_else(|| "map".into()),
@@ -466,6 +467,11 @@ fn map_data_of_iw7_zone_with_mats(
         textures,
         lights,
         world_surfaces,
+        scene_extras: crate::render_scene::WorldSceneExtras {
+            surfaces: Vec::new(),
+            analytical_lights,
+            inline_images: Vec::new(),
+        },
     })
 }
 

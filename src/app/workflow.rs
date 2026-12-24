@@ -10,34 +10,66 @@ use std::path::Path;
 
 /// Opens the folder that holds `path` in the file manager, selecting the file when it is one.
 pub(super) fn reveal(path: &Path) {
-    #[cfg(windows)]
-    {
-        use std::process::Command;
-        if path.is_file() {
-            let _ = Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
-        } else {
-            let _ = Command::new("explorer").arg(path).spawn();
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let dir = if path.is_file() {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-    }
+    crate::platform::reveal_path(path);
 }
 
 /// One zone file of the open folder.
 pub(super) struct ZoneRow {
     name: String,
+    rel: String,
     path: PathBuf,
     build: String,
     size: u64,
+    is_map: bool,
+    /// Present when this zone lives inside CoDOL `IIPS/*.ifs` and has not been materialized on disk yet.
+    ifs_zone: Option<String>,
+}
+
+/// Heuristic filter identifying fastfiles that hold playable 3D map geometry (`GfxWorld`) rather than
+/// localized string/audio overlays, loadscreens, script patches, UI, or shared engine post-gfx archives.
+#[must_use]
+pub(super) fn is_likely_map_zone(file_name: &str) -> bool {
+    let stem = file_name
+        .strip_suffix(".ff")
+        .or_else(|| file_name.strip_suffix(".FF"))
+        .unwrap_or(file_name)
+        .to_ascii_lowercase();
+    if stem.is_empty() {
+        return false;
+    }
+    const LOCALE_PREFIXES: &[&str] = &[
+        "en_", "ja_", "fr_", "de_", "es_", "it_", "ru_", "pl_", "pt_", "ko_", "zh_", "localized_",
+    ];
+    if LOCALE_PREFIXES.iter().any(|p| stem.starts_with(p)) {
+        return false;
+    }
+    const NON_MAP_PREFIXES: &[&str] = &[
+        "code_pre_gfx",
+        "code_post_gfx",
+        "common",
+        "patch",
+        "ui",
+        "so_",
+        "faction_",
+        "dlc0_load",
+        "dlc1_load",
+        "dlc2_load",
+        "dlc3_load",
+        "dlc4_load",
+        "default",
+    ];
+    if NON_MAP_PREFIXES.iter().any(|p| stem == *p || stem.starts_with(p)) {
+        return false;
+    }
+    if stem.ends_with("_load")
+        || stem.ends_with("_patch")
+        || stem.ends_with("_ui")
+        || stem.contains("_gump_")
+        || stem.contains("_load_")
+    {
+        return false;
+    }
+    !matches!(stem.as_str(), "dev" | "frontend" | "credits" | "global_mp" | "global_sp")
 }
 
 /// What a background zone job found.
@@ -50,15 +82,30 @@ enum MapJob {
     Message(String),
 }
 
-#[derive(Default)]
 pub(super) struct MapsState {
     rows: Vec<ZoneRow>,
     for_root: Option<PathBuf>,
     rows_rx: Option<Receiver<(PathBuf, Vec<ZoneRow>)>>,
     filter: String,
+    maps_only: bool,
     selected: Option<usize>,
     pub(super) message: Option<String>,
     rx: Option<Receiver<MapJob>>,
+}
+
+impl Default for MapsState {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            for_root: None,
+            rows_rx: None,
+            filter: String::new(),
+            maps_only: true,
+            selected: None,
+            message: None,
+            rx: None,
+        }
+    }
 }
 
 /// The asset list as zone builder CSV lines (`type,name`), with a comment header.
@@ -264,17 +311,21 @@ impl App {
         let job = self.jobs.start("Surveying map zones");
         std::thread::spawn(move || {
             let _job = job;
-            let files = zexport::survey_files(&root);
-            let total = files.len();
+            // Survey loose `.ff` files first without extracting all CoDOL `.ifs` archives upfront.
+            let files = zexport::survey_files_loose(&root);
+            let ifs_zones = crate::ifs::IfsStore::shared(&root)
+                .map(|s| s.zone_entries())
+                .unwrap_or_default();
+            let total = files.len() + ifs_zones.len();
             _job.set_progress(0, total);
+            let mut seen_names = std::collections::HashSet::new();
             let mut rows: Vec<ZoneRow> = files
                 .into_iter()
                 .enumerate()
                 .filter_map(|(idx, p)| {
                     _job.set_progress(idx + 1, total);
-                    if let Some(n) = p.file_name() {
-                        _job.set_detail(n.to_string_lossy().into_owned());
-                    }
+                    let fname = p.file_name()?.to_string_lossy().into_owned();
+                    _job.set_detail(fname.clone());
                     // the NX1 development build (`NXff0100` / `NXffu100`) is not a CoDOL/S1 fastfile: label it from its own header.
                     let build = match fastfile::peek(&p) {
                         Ok(peek) => fastfile::version_info(peek.family, peek.version)
@@ -294,15 +345,53 @@ impl App {
                             }
                         }
                     };
+                    let rel = p
+                        .strip_prefix(&root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    seen_names.insert(fname.to_ascii_lowercase());
+                    let is_map = is_likely_map_zone(&fname);
                     Some(ZoneRow {
-                        name: p.file_name()?.to_string_lossy().into_owned(),
+                        name: fname,
+                        rel,
                         build,
                         size: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
                         path: p,
+                        is_map,
+                        ifs_zone: None,
                     })
                 })
                 .collect();
-            rows.sort_by_key(|r| r.name.to_ascii_lowercase());
+            let base_done = rows.len();
+            for (k, (_, member, zone_key)) in ifs_zones.into_iter().enumerate() {
+                _job.set_progress(base_done + k + 1, total);
+                let fname = format!("{zone_key}.ff");
+                if !seen_names.insert(fname.to_ascii_lowercase()) {
+                    continue;
+                }
+                _job.set_detail(fname.clone());
+                let cached_path = crate::ifs::zone_cache_dir()
+                    .map(|d| d.join(&fname))
+                    .unwrap_or_else(|| root.join(&fname));
+                let size = std::fs::metadata(&cached_path).map(|m| m.len()).unwrap_or(0);
+                let is_map = is_likely_map_zone(&fname);
+                rows.push(ZoneRow {
+                    name: fname,
+                    rel: member.replace('\\', "/"),
+                    path: cached_path,
+                    build: "Call of Duty Online 3.19 (IIPS)".to_string(),
+                    size,
+                    is_map,
+                    ifs_zone: Some(zone_key),
+                });
+            }
+            rows.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.rel.cmp(&b.rel))
+            });
             let _ = tx.send((root, rows));
             ctx.request_repaint();
         });
@@ -375,10 +464,10 @@ impl App {
         let Some(root) = self.root.clone() else {
             return;
         };
-        let (path, name) = (
-            self.maps.rows[row].path.clone(),
-            self.maps.rows[row].name.clone(),
-        );
+        let Some(zr) = self.maps.rows.get(row) else {
+            return;
+        };
+        let (mut path, name, ifs_zone) = (zr.path.clone(), zr.name.clone(), zr.ifs_zone.clone());
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.maps.message = Some(format!("Reading {name} ..."));
@@ -386,6 +475,13 @@ impl App {
         let job = self.jobs.start(format!("Reading zone: {name}"));
         std::thread::spawn(move || {
             let _job = job;
+            if !path.is_file()
+                && let Some(zk) = ifs_zone.as_deref()
+                && let Some(store) = crate::ifs::IfsStore::shared(&root)
+                && let Some(extracted) = store.ensure_zone_file(zk)
+            {
+                path = extracted;
+            }
             let job = crate::zone_cache::codol_asset_list(&root, &path)
                 .map(|assets| work(assets, name))
                 .unwrap_or_else(|e| MapJob::Message(format!("{e:#}")));
@@ -416,21 +512,31 @@ impl App {
             }
         }
         if self.root.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label("Open a game folder first.");
-            });
+            crate::app::assetlist::empty_folder_state(ui, "Maps");
             return;
         }
+        let map_count = self.maps.rows.iter().filter(|r| r.is_map).count();
+        let total_count = self.maps.rows.len();
+        let has_non_maps = map_count > 0 && map_count < total_count;
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.maps.filter)
-                    .hint_text("filter zones…")
-                    .desired_width(220.0),
+                    .hint_text("Filter maps…")
+                    .desired_width(200.0),
             );
+            if has_non_maps {
+                ui.checkbox(&mut self.maps.maps_only, "Maps only").on_hover_text(
+                    "Hide localized overlays (en_*, ja_*), loadscreens (*_load), patches, UI, and common post-gfx zones that contain no 3D map world",
+                );
+            }
             if self.maps.rows_rx.is_some() {
                 ui.spinner();
             }
-            ui.weak(format!("{} zones", self.maps.rows.len()));
+            if has_non_maps && self.maps.maps_only {
+                ui.weak(format!("{map_count} maps ({total_count} zones)"));
+            } else {
+                ui.weak(format!("{total_count} zones"));
+            }
         });
         let words: Vec<String> = self
             .maps
@@ -438,11 +544,15 @@ impl App {
             .split_whitespace()
             .map(str::to_lowercase)
             .collect();
+        let filter_maps = has_non_maps && self.maps.maps_only;
         let shown: Vec<usize> = (0..self.maps.rows.len())
             .filter(|&i| {
-                words
-                    .iter()
-                    .all(|w| self.maps.rows[i].name.to_ascii_lowercase().contains(w))
+                let r = &self.maps.rows[i];
+                (!filter_maps || r.is_map)
+                    && words.iter().all(|w| {
+                        r.name.to_ascii_lowercase().contains(w)
+                            || r.rel.to_ascii_lowercase().contains(w)
+                    })
             })
             .collect();
         // actions for the selected zone
@@ -450,6 +560,23 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let busy = self.maps.rx.is_some();
             let can = selected.is_some() && !busy;
+            if ui
+                .add_enabled(
+                    selected.is_some() && self.mapview.rx.is_none(),
+                    egui::Button::new("View map"),
+                )
+                .on_hover_text(
+                    "Open the zone's 3D world geometry in the viewport (or double-click a row)",
+                )
+                .clicked()
+                && let Some(i) = selected
+            {
+                let (path, name) = (
+                    self.maps.rows[i].path.clone(),
+                    self.maps.rows[i].name.clone(),
+                );
+                self.open_map(path, name);
+            }
             if ui
                 .add_enabled(can, egui::Button::new("Pack its images into an IWD"))
                 .on_hover_text(
@@ -489,23 +616,9 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    selected.is_some() && self.mapview.rx.is_none(),
-                    egui::Button::new("View map"),
+                    selected.is_some_and(|i| self.maps.rows[i].path.is_file()),
+                    egui::Button::new("Show in folder"),
                 )
-                .on_hover_text(
-                    "Shows the zone's world geometry in the 3D viewer, a surface per material",
-                )
-                .clicked()
-                && let Some(i) = selected
-            {
-                let (path, name) = (
-                    self.maps.rows[i].path.clone(),
-                    self.maps.rows[i].name.clone(),
-                );
-                self.open_map(path, name);
-            }
-            if ui
-                .add_enabled(selected.is_some(), egui::Button::new("Show in folder"))
                 .clicked()
                 && let Some(i) = selected
             {
@@ -514,29 +627,37 @@ impl App {
         });
         ui.separator();
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        let mut open_double_clicked: Option<(PathBuf, String)> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, row_h, shown.len(), |ui, range| {
                 for k in range {
                     let i = shown[k];
                     let r = &self.maps.rows[i];
-                    let text = format!(
-                        "{:<44} {:>9}   {}",
-                        r.name,
-                        format!("{:.1} MB", r.size as f64 / 1048576.0),
-                        r.build
-                    );
-                    if ui
+                    let sz_label = if r.size > 0 {
+                        format!("{:.1} MB", r.size as f64 / 1_048_576.0)
+                    } else {
+                        "IIPS".to_string()
+                    };
+                    let text = format!("{:<40} {:>9}   {}", r.name, sz_label, r.build);
+                    let resp = ui
                         .selectable_label(
                             self.maps.selected == Some(i),
                             egui::RichText::new(text).monospace(),
                         )
-                        .clicked()
-                    {
+                        .on_hover_text(&r.rel);
+                    if resp.clicked() {
                         self.maps.selected = Some(i);
+                    }
+                    if resp.double_clicked() && self.mapview.rx.is_none() {
+                        self.maps.selected = Some(i);
+                        open_double_clicked = Some((r.path.clone(), r.name.clone()));
                     }
                 }
             });
+        if let Some((path, name)) = open_double_clicked {
+            self.open_map(path, name);
+        }
     }
 }
 

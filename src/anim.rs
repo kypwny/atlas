@@ -159,7 +159,7 @@ impl RawAnim {
         let mut tracks: Vec<BoneTrack> = self.bone_names.iter().map(|n| BoneTrack { name: n.clone(), rot: Rotation::None, trans: Translation::None }).collect();
 
         // frame numbers of a keyed track; `stored` is the key count minus one
-        let read_indices = |stored: u16, byte: &mut Cursor<u8>, short: &mut Cursor<i16>, idx: &mut Cursor<u16>| -> Result<Vec<u16>> {
+        let read_indices = |stored: u16, byte: &mut Cursor<'_, u8>, short: &mut Cursor<'_, i16>, idx: &mut Cursor<'_, u16>| -> Result<Vec<u16>> {
             let count = stored as usize + 1;
             if use_byte_indices {
                 return Ok(byte.take(count, "dataByte indices")?.iter().map(|&b| b as u16).collect());
@@ -206,7 +206,7 @@ impl RawAnim {
             bail!("rotation groups cover {bone} bones, not {total}");
         }
 
-        let float3 = |int: &mut Cursor<i32>, what: &str| -> Result<[f32; 3]> {
+        let float3 = |int: &mut Cursor<'_, i32>, what: &str| -> Result<[f32; 3]> {
             let v = int.take(3, what)?;
             Ok([f32::from_bits(v[0] as u32), f32::from_bits(v[1] as u32), f32::from_bits(v[2] as u32)])
         };

@@ -169,7 +169,7 @@ struct Others<'a> {
 
 /// Draws the solid brushes into `mesh`; the others go to `others` when given (and are skipped otherwise). Each brush's
 /// geometry is tagged with its object: `model` 0 is the world's brush list, any other value a sub model id.
-fn add_brushes(mesh: &mut Mesh, mut others: Option<Others>, brushes: &[Brush], color: [u8; 4], model: u32) {
+fn add_brushes(mesh: &mut Mesh, mut others: Option<Others<'_>>, brushes: &[Brush], color: [u8; 4], model: u32) {
     for (brush, b) in brushes.iter().enumerate() {
         let polys = brush_polygons(b);
         let target = if b.contents & CONTENTS_SOLID == 0 {

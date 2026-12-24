@@ -108,8 +108,8 @@ pub fn peek(path: &Path) -> Result<Peek> {
     let (family, signed) = match &head[..8] {
         b"IWff0100" => (Family::Iw, true),
         b"IWffu100" | b"IWffa100" => (Family::Iw, false),
-        // Treyarch's header has no signed/unsigned split in the magic
-        b"TAff0100" => (Family::Treyarch, false),
+        b"TAff0100" | b"ABff0100" => (Family::Treyarch, true),
+        b"TAffu100" => (Family::Treyarch, false),
         b"S1ffu100" => (Family::S1, false),
         b"S1ff0100" => (Family::S1, true),
         other => bail!("not a known fastfile ({:?})", String::from_utf8_lossy(other)),

@@ -34,6 +34,8 @@ pub enum Game {
     Iw5,
     /// Black Ops II.
     T6,
+    /// Future Warfare (NX1), Xbox 360 big-endian development build.
+    Nx1,
 }
 
 impl Game {
@@ -45,6 +47,7 @@ impl Game {
             "t5" | "bo1" => Some(Game::T5),
             "iw5" | "mw3" => Some(Game::Iw5),
             "t6" | "bo2" => Some(Game::T6),
+            "nx1" => Some(Game::Nx1),
             _ => None,
         }
     }
@@ -57,6 +60,7 @@ impl Game {
             Game::T5 => "t5",
             Game::Iw5 => "iw5",
             Game::T6 => "t6",
+            Game::Nx1 => "nx1",
         }
     }
 
@@ -87,6 +91,11 @@ impl ZoneImage {
                 let z = super::t6::open_named(raw, Some(name))?;
                 return Ok(ZoneImage { name: z.name.clone(), block_sizes: z.block_sizes.to_vec(), image: z.image });
             }
+            Game::Nx1 => {
+                let f = super::nx1::open(raw)?;
+                let (_, _, sizes) = f.xfile();
+                return Ok(ZoneImage { name: name.to_string(), block_sizes: sizes.to_vec(), image: f.image });
+            }
             Game::Iw3 => open_iw(raw, 5, 12)?,
             Game::T4 => open_iw(raw, 387, 12)?,
             Game::Iw4 => open_iw(raw, 276, 0x15)?,
@@ -96,13 +105,41 @@ impl ZoneImage {
         if image.len() < 8 + 4 * n {
             anyhow::bail!("zone image too small ({} bytes)", image.len());
         }
-        let block_sizes = (0..n).map(|i| u32::from_le_bytes(image[8 + 4 * i..12 + 4 * i].try_into().unwrap())).collect();
+        let block_sizes: Vec<u32> = (0..n).map(|i| u32::from_le_bytes(image[8 + 4 * i..12 + 4 * i].try_into().unwrap())).collect();
+        const MAX_BLOCK_BYTES: u32 = 512 << 20;
+        if let Some((i, &sz)) = block_sizes.iter().enumerate().find(|(_, sz)| **sz > MAX_BLOCK_BYTES) {
+            anyhow::bail!("zone block {i} size {sz} exceeds {MAX_BLOCK_BYTES} byte safety limit");
+        }
         Ok(ZoneImage { name: name.to_string(), image, block_sizes })
     }
 
     /// Opens a fastfile from disk and shares its inflated image across callers via the LRU zone cache.
     pub fn open_shared(game: Game, path: &std::path::Path) -> Result<std::sync::Arc<ZoneImage>> {
         super::open_schema_shared(game, path)
+    }
+
+    /// Opens a fastfile from disk without inserting it into the shared LRU zone cache.
+    /// Preferred for one-shot batch metadata scans so large SP zones never thrash `ZONE_CACHE`.
+    pub fn open_uncached(game: Game, path: &std::path::Path) -> Result<ZoneImage> {
+        let mut raw = Vec::new();
+        Self::open_uncached_buf(game, path, &mut raw)
+    }
+
+    /// Like [`Self::open_uncached`], reusing `raw_buf` across files in a worker thread to avoid
+    /// repeated multi-megabyte heap allocations during batch metadata scans.
+    pub fn open_uncached_buf(game: Game, path: &std::path::Path, raw_buf: &mut Vec<u8>) -> Result<ZoneImage> {
+        use std::io::Read;
+        raw_buf.clear();
+        let mut file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+        if let Ok(m) = file.metadata() {
+            let cap = (m.len() as usize).min(256 << 20);
+            if raw_buf.capacity() < cap {
+                let _ = raw_buf.try_reserve(cap.saturating_sub(raw_buf.len()));
+            }
+        }
+        file.read_to_end(raw_buf).with_context(|| path.display().to_string())?;
+        let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Self::open(game, &stem, raw_buf).with_context(|| format!("opening {}", path.display()))
     }
 }
 
@@ -174,7 +211,8 @@ fn open_iw(raw: &[u8], version: u32, header: usize) -> Result<Vec<u8>> {
         anyhow::bail!("fastfile version {v} (expected {version})");
     }
     let body = &raw[header..];
-    let mut image = Vec::with_capacity(body.len().saturating_mul(3));
+    // Cap upfront reservation so large SP zones grow cleanly instead of triggering multi-GB reallocs.
+    let mut image = Vec::with_capacity(body.len().saturating_mul(2).min(64 << 20));
     if signed {
         if &body[..8] != b"IWffs100" {
             anyhow::bail!("signed fastfile without its authentication block");
@@ -265,6 +303,8 @@ struct Member {
     reusable: bool,
     cond: Option<Expr>,
     blk: Option<u8>,
+    /// Block override when expression evaluates non-zero (used by NX1 Xbox 360 zones).
+    bc: Option<(Expr, u8)>,
     aa: Option<Expr>,
     leaf: bool,
     ign: bool,
@@ -307,6 +347,10 @@ pub struct Schema {
     has_depends: bool,
     /// Pointer size in the zone (4, or 8 for the 64-bit builds).
     ptr: usize,
+    /// Multi-byte values in the zone are big-endian (Xbox 360 NX1).
+    be: bool,
+    /// Blocks whose header size the loader does not account for (runtime allocations of other code).
+    unchecked: Vec<bool>,
 }
 
 fn expr_from(v: &Value) -> Result<Expr> {
@@ -354,6 +398,10 @@ impl Schema {
                     reusable: m["re"] == 1,
                     cond: opt_expr(&m["c"])?,
                     blk: m["blk"].as_u64().map(|b| b as u8),
+                    bc: match m.get("bc") {
+                        Some(v) if !v.is_null() => Some((expr_from(&v[0])?, v[1].as_u64().unwrap() as u8)),
+                        _ => None,
+                    },
                     aa: opt_expr(&m["aa"])?,
                     leaf: m["leaf"] == 1,
                     ign: m["ign"] == 1,
@@ -396,17 +444,26 @@ impl Schema {
             default_temp: first_default(0),
             has_depends,
             ptr: root["ptr"].as_u64().unwrap_or(4) as usize,
+            be: root["be"] == 1,
+            unchecked: root["blocks"].as_array().unwrap().iter().map(|b| b["unchecked"] == 1).collect(),
         })
     }
 
     fn load(game: Game) -> Result<Schema> {
-        let text = match game {
-            Game::T6 => include_str!("schema/t6.json"),
-            Game::Iw3 => include_str!("schema/iw3.json"),
-            Game::T4 => include_str!("schema/t4.json"),
-            Game::Iw4 => include_str!("schema/iw4.json"),
-            Game::T5 => include_str!("schema/t5.json"),
-            Game::Iw5 => include_str!("schema/iw5.json"),
+        let external = if game == Game::Nx1 {
+            std::env::var("ATLAS_NX1_SCHEMA").ok().and_then(|p| std::fs::read_to_string(p).ok())
+        } else {
+            None
+        };
+        let text = match (game, external.as_deref()) {
+            (Game::Nx1, Some(ext)) => ext,
+            (Game::Nx1, None) => include_str!("schema/nx1.json"),
+            (Game::T6, _) => include_str!("schema/t6.json"),
+            (Game::Iw3, _) => include_str!("schema/iw3.json"),
+            (Game::T4, _) => include_str!("schema/t4.json"),
+            (Game::Iw4, _) => include_str!("schema/iw4.json"),
+            (Game::T5, _) => include_str!("schema/t5.json"),
+            (Game::Iw5, _) => include_str!("schema/iw5.json"),
         };
         Self::load_text(text, game == Game::T6)
     }
@@ -418,6 +475,7 @@ impl Schema {
         static IW4: OnceLock<Schema> = OnceLock::new();
         static T5: OnceLock<Schema> = OnceLock::new();
         static IW5: OnceLock<Schema> = OnceLock::new();
+        static NX1: OnceLock<Schema> = OnceLock::new();
         let cell = match game {
             Game::T6 => &T6,
             Game::Iw3 => &IW3,
@@ -425,6 +483,7 @@ impl Schema {
             Game::Iw4 => &IW4,
             Game::T5 => &T5,
             Game::Iw5 => &IW5,
+            Game::Nx1 => &NX1,
         };
         cell.get_or_init(|| Schema::load(game).expect("zone schema"))
     }
@@ -615,6 +674,7 @@ struct Walker<'a> {
     shift: u32,
     mask: u32,
     psz: usize,
+    be: bool,
     /// Shift of the block number in a pointer as it is stored in the stream.
     sshift: u32,
     following: u64,
@@ -645,13 +705,15 @@ struct Walker<'a> {
     script_strings: (u32, usize),
     /// Index in the zone's asset list of the entry being loaded.
     top_index: usize,
+    /// Stream offset where the entry being loaded starts.
+    top_start: usize,
     /// Block operations and offset pointers, when a walk is recorded.
     rec: Option<Box<Rec>>,
 }
 
 /// Receives each asset as soon as it is loaded: a read-only view of the memory, the structure's name, the header address and
 /// the asset's id (unique in the zone).
-pub type AssetHook<'h> = dyn FnMut(&View, &str, u32, u32) + 'h;
+pub type AssetHook<'h> = dyn FnMut(&View<'_, '_>, &str, u32, u32) + 'h;
 
 /// Read access to the loader's memory for an [`AssetHook`]. Addresses are the walker's own encoding (block and offset); the
 /// pointers inside loaded structures are already converted to it, and `0` is null.
@@ -705,6 +767,10 @@ impl View<'_, '_> {
     pub fn top_index(&self) -> usize {
         self.0.top_index
     }
+    /// Stream bytes of the entry being loaded, from its start to the current position.
+    pub fn entry_stream(&self) -> &[u8] {
+        self.0.img.get(self.0.top_start..self.0.pos).unwrap_or(&[])
+    }
     /// The zone's script strings (bone names and the like are indices into this list).
     pub fn script_strings(&self) -> Vec<String> {
         let (arr, n) = self.0.script_strings;
@@ -732,14 +798,32 @@ impl<'a> Walker<'a> {
         let mut sizes = vec![0usize; n];
         let mut mem = Vec::new();
         for i in 0..n {
-            sizes[i] = zone.block_sizes[i] as usize;
-            mem.push(if s.blocks[i].1 == 0 || s.blocks[i].1 == 3 { vec![0u8; sizes[i]] } else { Vec::new() });
+            let block_sz = zone.block_sizes[i] as usize;
+            let kind = s.blocks[i].1;
+            let (actual_sz, buf) = if (kind == 0 || kind == 3) && block_sz <= (512 << 20) {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(block_sz).is_ok() {
+                    v.resize(block_sz, 0);
+                    (block_sz, v)
+                } else {
+                    (0, Vec::new())
+                }
+            } else if kind != 0 && kind != 3 && block_sz <= (512 << 20) {
+                // Runtime (`kind == 1`) and delay (`kind == 2`) blocks consume zero stream bytes,
+                // so `mem[i]` stays empty while `sizes[i]` retains the header's virtual capacity.
+                (block_sz, Vec::new())
+            } else {
+                (0, Vec::new())
+            };
+            sizes[i] = actual_sz;
+            mem.push(buf);
         }
         Walker {
             s,
             _game: game,
             shift: s.shift,
             psz: s.ptr,
+            be: s.be,
             sshift: s.shift,
             following: if s.ptr == 8 { u64::MAX } else { 0xFFFF_FFFF },
             mask: (1u32 << s.shift) - 1,
@@ -765,6 +849,7 @@ impl<'a> Walker<'a> {
             ref_id: HashMap::new(),
             script_strings: (0, 0),
             top_index: 0,
+            top_start: 0,
             rec: None,
         }
     }
@@ -964,7 +1049,12 @@ impl<'a> Walker<'a> {
         }
         let mut v = 0u64;
         for i in 0..size {
-            v |= (self.mem[b][o + i] as u64) << (8 * i);
+            let byte = self.mem[b][o + i] as u64;
+            if self.be {
+                v = (v << 8) | byte;
+            } else {
+                v |= byte << (8 * i);
+            }
         }
         Ok(v)
     }
@@ -994,7 +1084,11 @@ impl<'a> Walker<'a> {
             return Ok(());
         }
         let mut bytes = [0u8; 8];
-        bytes[..4].copy_from_slice(&v.to_le_bytes());
+        if self.be {
+            bytes[..4].copy_from_slice(&v.to_be_bytes());
+        } else {
+            bytes[..4].copy_from_slice(&v.to_le_bytes());
+        }
         self.mem[b][o..o + self.psz].copy_from_slice(&bytes[..self.psz]);
         Ok(())
     }
@@ -1399,7 +1493,13 @@ impl<'a> Walker<'a> {
     }
 
     fn load_member_block(&mut self, mc: &Mc, lt: Load) -> Res {
-        let pushed = match mc.m.blk {
+        let mut blk = mc.m.blk;
+        if let Some((e, b)) = &mc.m.bc
+            && self.eval(e)? != 0
+        {
+            blk = Some(*b);
+        }
+        let pushed = match blk {
             Some(b) if b as usize != self.s.default_normal => {
                 self.push_block(b as usize);
                 true
@@ -1459,6 +1559,9 @@ impl<'a> Walker<'a> {
                 // ConvertOffsetToAliasNative: the slot at that offset holds the real pointer
                 let a = self.offset_ref(slot, p, self.psz)?;
                 let v = self.rdp(a)? as u32;
+                if let Some(&id) = self.id_at.get(&a) {
+                    self.ref_id.insert(slot, id);
+                }
                 self.wrp(slot, v)
             }
         } else if zt == 1 {
@@ -1499,6 +1602,12 @@ impl<'a> Walker<'a> {
         if in_temp && zt == 2 {
             let v = self.rdp(slot)? as u32;
             self.wrp(to_insert, v)?;
+        }
+        // Announce model-surface records while their temp-block header is still live (used by convert_model).
+        if self.hook.is_some() && in_temp {
+            if let Some(t) = mc.m.ty.filter(|&t| self.s.structs[t].name == "XModelSurfs") {
+                self.notify_asset(t, a, slot, to_insert);
+            }
         }
         Ok(())
     }
@@ -1961,12 +2070,21 @@ impl<'a> Walker<'a> {
         if base + list_len > self.img.len() {
             return fail("zone too short for the asset list");
         }
-        let count_at = |i: usize| u32::from_le_bytes(self.img[base + 2 * psz * i..base + 2 * psz * i + 4].try_into().unwrap()) as usize;
+        let be = self.be;
+        let count_at = |i: usize| {
+            let b: [u8; 4] = self.img[base + 2 * psz * i..base + 2 * psz * i + 4].try_into().unwrap();
+            (if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }) as usize
+        };
         let ptr_at = |i: usize| {
             let o = base + 2 * psz * i + psz;
-            let mut b = [0u8; 8];
-            b[..psz].copy_from_slice(&self.img[o..o + psz]);
-            u64::from_le_bytes(b)
+            if be {
+                let b: [u8; 4] = self.img[o..o + 4].try_into().unwrap();
+                u32::from_be_bytes(b) as u64
+            } else {
+                let mut b = [0u8; 8];
+                b[..psz].copy_from_slice(&self.img[o..o + psz]);
+                u64::from_le_bytes(b)
+            }
         };
         let (string_count, strings) = (count_at(0), ptr_at(0));
         let (depend_count, depends) = if self.s.has_depends { (count_at(1), ptr_at(1)) } else { (0, 0) };
@@ -2002,6 +2120,7 @@ impl<'a> Walker<'a> {
                 let start = self.pos;
                 zone_asset_types.push((i, ty));
                 self.top_index = i;
+                self.top_start = start;
                 if self.s.skip.contains(&ty) {
                     self.assets.push(WalkedAsset { index: i, ty, name: String::new(), reference: true, start, end: self.pos });
                     report.assets_walked = i + 1;
@@ -2098,7 +2217,7 @@ fn walk_impl<'a>(game: Game, zone: &'a ZoneImage, hook: Option<&'a mut AssetHook
                 if report.temp_peak > want {
                     report.mismatches.push(format!("{} peaks at {} (header says {})", schema.blocks[b].0, report.temp_peak, want));
                 }
-            } else if report.block_end[b] != want {
+            } else if report.block_end[b] != want && !schema.unchecked.get(b).copied().unwrap_or(false) {
                 report.mismatches.push(format!("{} ends at {} (header says {})", schema.blocks[b].0, report.block_end[b], want));
             }
         }
@@ -2140,10 +2259,10 @@ pub fn command(game: Option<Game>, args: &[String]) -> Result<()> {
         Some(g) => g,
         None => {
             if args.is_empty() {
-                anyhow::bail!("usage: atlas --zonewalk iw3|t4|iw4|t5|iw5|t6 FILE|FOLDER [-v] [--dump DIR]");
+                anyhow::bail!("usage: atlas --zonewalk iw3|t4|iw4|t5|iw5|t6|nx1 FILE|FOLDER [-v] [--dump DIR]");
             }
             let g = args.remove(0);
-            Game::parse(&g).with_context(|| format!("unknown game {g:?} (iw3, t4, iw4, t5, iw5 or t6)"))?
+            Game::parse(&g).with_context(|| format!("unknown game {g:?} (iw3, t4, iw4, t5, iw5, t6 or nx1)"))?
         }
     };
     let args = &args[..];
@@ -2358,5 +2477,14 @@ mod tests {
             assert_eq!(rep.data.rawfiles[0].0, "test.cfg");
             assert_eq!(rep.data.rawfiles[0].1, b"hello");
         }
+    }
+
+    #[test]
+    fn merged_nx1_schema_loads_big_endian_and_unchecked_flags() {
+        assert_eq!(Game::parse("nx1"), Some(Game::Nx1));
+        assert_eq!(Game::Nx1.name(), "nx1");
+        let s = Schema::get(Game::Nx1);
+        assert!(s.be, "NX1 schema must be big-endian");
+        assert_eq!(s.unchecked.len(), s.blocks.len());
     }
 }

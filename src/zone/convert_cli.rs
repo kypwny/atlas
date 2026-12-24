@@ -32,10 +32,12 @@ impl Fmt {
             "iw3" | "cod4" => Some(Fmt::Iw3),
             "iw4" | "mw2" => Some(Fmt::Iw4),
             "iw5" | "mw3" => Some(Fmt::Iw5),
-            "codol" | "qa" | "codo" => Some(Fmt::Codol),
-            // 3.19.26.22 (fastfile 461): the same format, the version is a setting of the CoDOL converter
-            "codol319" | "319" => {
-                super::convert_zone::set_target_version(super::fastfile::VERSION_319);
+            "codol" | "codo" | "codol319" | "codol-3.19" | "319" => {
+                super::convert_zone::set_target_build(super::convert_zone::CodolBuild::V319);
+                Some(Fmt::Codol)
+            }
+            "codol-qa" | "codolqa" | "qa" => {
+                super::convert_zone::set_target_build(super::convert_zone::CodolBuild::Qa423);
                 Some(Fmt::Codol)
             }
             "nx1" => Some(Fmt::Nx1),
@@ -166,8 +168,7 @@ fn iw4_to_codol(input: &Input) -> Result<HopOut> {
 
 /// The IW4 -> Call of Duty Online hop, with the strings of the zone the chain started from (`ncs`) merged into the 319 lists.
 pub(crate) fn iw4_to_codol_with_pools(input: &Input, ncs: Option<&super::ncs::Ncs>) -> Result<HopOut> {
-    let z = input.zone_image();
-    let stock = super::convert_walk::ZoneImage { name: z.name, image: z.image, block_sizes: z.block_sizes };
+    let stock = input.zone_image();
     let c = convert_zone::convert_image_with_ncs(&stock, ncs)?;
     Ok(HopOut { image: c.image, stats: c.stats, nulled: c.nulled, warnings: c.warnings, assets: c.assets, canon: Vec::new() })
 }

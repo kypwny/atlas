@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "atlas"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -406,6 +406,7 @@ dependencies = [
  "glam 0.34.3",
  "image",
  "lewton",
+ "libloading",
  "lz4_flex",
  "ogg 0.9.2",
  "opus-pure",

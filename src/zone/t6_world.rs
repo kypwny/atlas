@@ -70,7 +70,8 @@ impl T6Atmosphere {
 
 /// Full decoded Black Ops II map payload ready for the 3D viewer: world geometry first,
 /// followed by placed static models, with per-surface material render states, envMapParms,
-/// IPAK image hashes (lowercase image name -> `u32` IPAK key), atmosphere, and map lights.
+/// IPAK image hashes (lowercase image name -> `u32` IPAK key), atmosphere, map lights, and
+/// game-client world surface extras (lightmap UVs, multi-layer blend weights, inline lightmaps).
 pub struct T6MapData {
     pub model: Model,
     pub names: Vec<String>,
@@ -83,6 +84,7 @@ pub struct T6MapData {
     pub skybox_name: Option<String>,
     /// Number of leading surfaces in `model.surfaces` belonging to the world BSP (the rest are static models).
     pub world_surfaces: usize,
+    pub scene_extras: crate::render_scene::WorldSceneExtras,
 }
 
 const VERTEX_BYTES: usize = 36;
@@ -94,6 +96,7 @@ pub struct T6WorldSurface {
     /// First index and triangle count in `T6World::indices`.
     pub base_index: u32,
     pub tri_count: u16,
+    pub lightmap_index: u8,
     pub material: Option<T6Material>,
     pub mins: [f32; 3],
     pub maxs: [f32; 3],
@@ -164,6 +167,8 @@ pub struct T6World {
     pub atmosphere: Option<T6Atmosphere>,
     /// Name of `GfxWorld::skyBoxModel` when set.
     pub skybox_name: Option<String>,
+    /// Primary lightmap image names (`GfxWorldDraw::lightmaps[i].primary`).
+    pub lightmaps: Vec<Option<String>>,
 }
 
 /// Converts a `[x, y, z, w]` quaternion (as stored in `GfxPlacement`) into an orthonormal 3x3 axis matrix.
@@ -278,7 +283,7 @@ pub(crate) fn parse_map_entities(entity_string: &str) -> (Vec<T6BrushPlacement>,
     (brushes, entities)
 }
 
-fn read_atmosphere(v: &View, hdr: u32) -> Option<T6Atmosphere> {
+fn read_atmosphere(v: &View<'_, '_>, hdr: u32) -> Option<T6Atmosphere> {
     let parse = hdr + v.member("GfxWorld", "sunParse")?;
     let sun = parse + v.member("SunLightParseParams", "initWorldSun")?;
     let fog = parse + v.member("SunLightParseParams", "initWorldFog")?;
@@ -298,7 +303,7 @@ fn read_atmosphere(v: &View, hdr: u32) -> Option<T6Atmosphere> {
 }
 
 /// Decodes the `GfxWorld` whose header is at `hdr` (called from the walker's hook).
-pub(crate) fn read_world(v: &View, hdr: u32, materials: &HashMap<u32, T6Material>, want_static: bool) -> Option<T6World> {
+pub(crate) fn read_world(v: &View<'_, '_>, hdr: u32, materials: &HashMap<u32, T6Material>, want_static: bool) -> Option<T6World> {
     let m = |s: &str, n: &str| v.member(s, n);
     let draw = hdr + m("GfxWorld", "draw")?;
     let size0 = v.u32(draw + m("GfxWorldDraw", "vertexDataSize0")?)? as usize;
@@ -321,6 +326,27 @@ pub(crate) fn read_world(v: &View, hdr: u32, materials: &HashMap<u32, T6Material
     }
     w.vertex_data = v.bytes(vd0, size0)?.to_vec();
     w.indices = v.bytes(indices_ptr, index_count * 2)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    if let (Some(lmc_off), Some(lms_off), Some(lm_stride), Some(pri_off), Some(img_name_off)) = (
+        m("GfxWorldDraw", "lightmapCount"),
+        m("GfxWorldDraw", "lightmaps"),
+        v.struct_size("GfxLightmapArray"),
+        m("GfxLightmapArray", "primary"),
+        m("GfxImage", "name"),
+    ) {
+        let lmc = v.u32(draw + lmc_off).unwrap_or(0).min(256);
+        let lms = v.ptr(draw + lms_off).unwrap_or(0);
+        if lms != 0 && lm_stride > 0 {
+            for i in 0..lmc {
+                let p_img = v.ptr(lms + i * lm_stride + pri_off).unwrap_or(0);
+                let lname = (p_img != 0)
+                    .then(|| v.ptr(p_img + img_name_off).and_then(|p| v.cstr(p)))
+                    .flatten()
+                    .map(|n| n.trim_start_matches(['*', ',']).to_ascii_lowercase())
+                    .filter(|n| !n.is_empty());
+                w.lightmaps.push(lname);
+            }
+        }
+    }
     let count = v.u32(hdr + m("GfxWorld", "surfaceCount")?)?;
     let dpvs = hdr + m("GfxWorld", "dpvs")?;
     let static_sc = m("GfxWorldDpvsStatic", "staticSurfaceCount").and_then(|o| v.u32(dpvs + o)).unwrap_or(count);
@@ -374,6 +400,7 @@ pub(crate) fn read_world(v: &View, hdr: u32, materials: &HashMap<u32, T6Material
     }
     let size = v.struct_size("GfxSurface")?;
     let (tris, material, bounds) = (m("GfxSurface", "tris")?, m("GfxSurface", "material")?, m("GfxSurface", "bounds")?);
+    let lm_idx_off = m("GfxSurface", "lightmapIndex");
     let (vo0, tri_count, base) = (m("srfTriangles_t", "vertexDataOffset0")?, m("srfTriangles_t", "triCount")?, m("srfTriangles_t", "baseIndex")?);
     for i in 0..count {
         let s = surfaces + i * size;
@@ -381,6 +408,7 @@ pub(crate) fn read_world(v: &View, hdr: u32, materials: &HashMap<u32, T6Material
             vertex_offset: v.u32(s + tris + vo0)?,
             base_index: v.u32(s + tris + base)?,
             tri_count: v.u16(s + tris + tri_count)?,
+            lightmap_index: lm_idx_off.and_then(|o| v.u8(s + o)).unwrap_or(31),
             material: v.asset_id_at_slot(s + material).and_then(|id| materials.get(&id)).cloned(),
             ..Default::default()
         };
@@ -393,7 +421,7 @@ pub(crate) fn read_world(v: &View, hdr: u32, materials: &HashMap<u32, T6Material
     Some(w)
 }
 
-fn light_at(v: &View, at: u32, primary: bool, name: Option<String>) -> Option<MapLight> {
+fn light_at(v: &View<'_, '_>, at: u32, primary: bool, name: Option<String>) -> Option<MapLight> {
     // ComPrimaryLight (196 bytes) and GfxHeroLight (56 bytes) start alike: type, three bytes, colour, direction, origin, radius, cosHalfFovOuter
     // and cosHalfFovInner (at 44, 48 in the primary light, 40, 44, 48 in the hero light)
     let sname = if primary { "ComPrimaryLight" } else { "GfxHeroLight" };
@@ -416,7 +444,7 @@ fn light_at(v: &View, at: u32, primary: bool, name: Option<String>) -> Option<Ma
 }
 
 /// Reads the primary lights of the `ComWorld` whose header is at `hdr` (called from the walker's hook).
-pub(crate) fn read_com_lights(v: &View, hdr: u32, out: &mut MapLights) {
+pub(crate) fn read_com_lights(v: &View<'_, '_>, hdr: u32, out: &mut MapLights) {
     let Some(count) = v.member("ComWorld", "primaryLightCount").and_then(|o| v.u32(hdr + o)) else { return };
     let Some(ptr) = v.member("ComWorld", "primaryLights").and_then(|o| v.ptr(hdr + o)) else { return };
     let Some(size) = v.struct_size("ComPrimaryLight") else { return };
@@ -435,7 +463,7 @@ pub(crate) fn read_com_lights(v: &View, hdr: u32, out: &mut MapLights) {
 }
 
 /// Reads the hero-only lights and the sun's light index of the `GfxWorld` whose header is at `hdr`.
-pub(crate) fn read_hero_lights(v: &View, hdr: u32, out: &mut MapLights) {
+pub(crate) fn read_hero_lights(v: &View<'_, '_>, hdr: u32, out: &mut MapLights) {
     out.sun_index = v.member("GfxWorld", "sunPrimaryLightIndex").and_then(|o| v.u32(hdr + o));
     let Some(count) = v.member("GfxWorld", "heroLightCount").and_then(|o| v.u32(hdr + o)) else { return };
     let Some(ptr) = v.member("GfxWorld", "heroLights").and_then(|o| v.ptr(hdr + o)) else { return };
@@ -449,6 +477,35 @@ pub(crate) fn read_hero_lights(v: &View, hdr: u32, out: &mut MapLights) {
             None => break,
         }
     }
+}
+
+fn vertex_lmap_uv(b: &[u8]) -> [f32; 2] {
+    let lm = u32::from_le_bytes([b[32], b[33], b[34], b[35]]);
+    [
+        half_to_f32((lm & 0xFFFF) as u16),
+        half_to_f32((lm >> 16) as u16),
+    ]
+}
+
+fn multi_layer_or_foliage(mat_lc: &str, mdl_lc: &str, tech_lc: &str) -> bool {
+    mat_lc.starts_with('*')
+        || [
+            "foliage", "sway", "tree", "palm", "frond", "leaf", "leaves", "bush", "shrub",
+            "fern", "vine", "ivy", "plant", "grass", "weed", "hedge", "canopy",
+        ]
+        .iter()
+        .any(|kw| tech_lc.contains(kw) || mat_lc.contains(kw) || mdl_lc.contains(kw))
+}
+
+fn second_color_layer(mat: Option<&T6Material>) -> Option<String> {
+    let m = mat?;
+    let primary = m.color.as_deref().unwrap_or("");
+    m.textures
+        .iter()
+        .filter(|(sem, _)| *sem == 2 || (0xC..=0x1B).contains(sem))
+        .map(|(_, img)| img)
+        .find(|img| !img.eq_ignore_ascii_case(primary))
+        .cloned()
 }
 
 fn vertex(b: &[u8]) -> Vertex {
@@ -725,12 +782,14 @@ impl T6World {
     /// per-material render states (`alpha_test`, `blend`, `cull`, `polygon_offset`), `envMapParms`,
     /// and the `image_name -> ipak_hash` map needed to load streamed textures from `zone/all/*.ipak`.
     pub fn to_map_data(&self, with_static: bool, static_lod: usize, lights: MapLights) -> T6MapData {
-        let mut by_world_mat: HashMap<String, usize> = HashMap::new();
+        use crate::render_scene::{WorldSceneExtras, WorldSurfaceExtra};
+        let mut by_world_mat: HashMap<(String, u8), usize> = HashMap::new();
         let mut names: Vec<String> = Vec::new();
         let mut textures: Vec<SurfaceTextures> = Vec::new();
         let mut states: Vec<Option<MaterialState>> = Vec::new();
         let mut env: Vec<Option<[f32; 4]>> = Vec::new();
         let mut surfaces: Vec<Surface> = Vec::new();
+        let mut surf_extras: Vec<WorldSurfaceExtra> = Vec::new();
         let mut image_hashes: HashMap<String, u32> = HashMap::new();
 
         let mut record_hashes = |mat: Option<&T6Material>| {
@@ -785,11 +844,13 @@ impl T6World {
             }
             record_hashes(s.material.as_ref());
             let name = s.material.as_ref().map(|m| m.name.trim_start_matches(',').to_string()).unwrap_or_else(|| "unknown".into());
-            // BO2 multi-layer materials (`*1n_128(base:layer2)`) pack layer blend weights into vertex RGBA,
-            // not a colour tint — multiplying by them turns concrete/terrain bright magenta or yellow.
+            // BO2 multi-layer materials (`*1n_128(base:layer2)`) pack layer blend weights into vertex RGBA;
+            // keep `color` neutral for preview shaders while storing the real layer weight + second layer texture in `surf_extras`.
             let multi_layer = name.starts_with('*');
+            let col2 = multi_layer.then(|| second_color_layer(s.material.as_ref())).flatten();
+            let lmap_name = self.lightmaps.get(s.lightmap_index as usize).cloned().flatten();
             let (tint, is_water) = tint_for(&name, s.material.as_ref(), true);
-            let slot = *by_world_mat.entry(name.clone()).or_insert_with(|| {
+            let slot = *by_world_mat.entry((name.clone(), s.lightmap_index)).or_insert_with(|| {
                 names.push(name.clone());
                 let mut stex = s.material.as_ref().map(|m| SurfaceTextures { color: m.color.clone(), normal: m.normal.clone(), spec: m.spec.clone(), ..Default::default() }).unwrap_or_default();
                 if is_water {
@@ -800,18 +861,29 @@ impl T6World {
                 let ep = s.material.as_ref().and_then(|m| m.env_map_parms).or_else(|| is_water.then_some([0.12, 0.78, 2.5, 1.0]));
                 env.push(ep);
                 surfaces.push(Surface { vertices: Vec::new(), indices: Vec::new(), rigid: Vec::new(), blend_counts: [0; 4], blend: Vec::new(), header: [0; 84] });
+                surf_extras.push(WorldSurfaceExtra {
+                    lightmap: lmap_name,
+                    color2: col2,
+                    is_water,
+                    ..WorldSurfaceExtra::default()
+                });
                 surfaces.len() - 1
             });
             let out = &mut surfaces[slot];
+            let ext = &mut surf_extras[slot];
             let mut remap: HashMap<u16, u32> = HashMap::new();
             for &i in ix {
                 let new = *remap.entry(i).or_insert_with(|| {
                     let o = s.vertex_offset as usize + i as usize * VERTEX_BYTES;
-                    let mut vx = vertex(&self.vertex_data[o..o + VERTEX_BYTES]);
+                    let raw_v = &self.vertex_data[o..o + VERTEX_BYTES];
+                    let mut vx = vertex(raw_v);
+                    let weight = if multi_layer { 255u8.saturating_sub(vx.color[3]) } else { 0 };
                     if multi_layer {
                         vx.color = [255, 255, 255, 255];
                     }
                     vx.color = apply_tint(vx.color, tint);
+                    ext.lmap_uvs.push(vertex_lmap_uv(raw_v));
+                    ext.layer_weights.push(weight);
                     out.vertices.push(vx);
                     out.vertices.len() as u32 - 1
                 });
@@ -843,8 +915,10 @@ impl T6World {
                 record_hashes(s.material.as_ref());
                 let name = s.material.as_ref().map(|m| m.name.trim_start_matches(',').to_string()).unwrap_or_else(|| "unknown".into());
                 let multi_layer = name.starts_with('*');
+                let col2 = multi_layer.then(|| second_color_layer(s.material.as_ref())).flatten();
+                let lmap_name = self.lightmaps.get(s.lightmap_index as usize).cloned().flatten();
                 let (tint, is_water) = tint_for(&name, s.material.as_ref(), true);
-                let slot = *by_world_mat.entry(name.clone()).or_insert_with(|| {
+                let slot = *by_world_mat.entry((name.clone(), s.lightmap_index)).or_insert_with(|| {
                     names.push(name.clone());
                     let mut stex = s.material.as_ref().map(|m| SurfaceTextures { color: m.color.clone(), normal: m.normal.clone(), spec: m.spec.clone(), ..Default::default() }).unwrap_or_default();
                     if is_water {
@@ -855,14 +929,23 @@ impl T6World {
                     let ep = s.material.as_ref().and_then(|m| m.env_map_parms).or_else(|| is_water.then_some([0.12, 0.78, 2.5, 1.0]));
                     env.push(ep);
                     surfaces.push(Surface { vertices: Vec::new(), indices: Vec::new(), rigid: Vec::new(), blend_counts: [0; 4], blend: Vec::new(), header: [0; 84] });
+                    surf_extras.push(WorldSurfaceExtra {
+                        lightmap: lmap_name,
+                        color2: col2,
+                        is_water,
+                        ..WorldSurfaceExtra::default()
+                    });
                     surfaces.len() - 1
                 });
                 let out = &mut surfaces[slot];
+                let ext = &mut surf_extras[slot];
                 let mut remap: HashMap<u16, u32> = HashMap::new();
                 for &i in ix {
                     let new = *remap.entry(i).or_insert_with(|| {
                         let o = s.vertex_offset as usize + i as usize * VERTEX_BYTES;
-                        let mut vx = vertex(&self.vertex_data[o..o + VERTEX_BYTES]);
+                        let raw_v = &self.vertex_data[o..o + VERTEX_BYTES];
+                        let mut vx = vertex(raw_v);
+                        let weight = if multi_layer { 255u8.saturating_sub(vx.color[3]) } else { 0 };
                         vx.pos = place(vx.pos);
                         vx.normal = turn(vx.normal);
                         vx.tangent = turn(vx.tangent);
@@ -870,6 +953,8 @@ impl T6World {
                             vx.color = [255, 255, 255, 255];
                         }
                         vx.color = apply_tint(vx.color, tint);
+                        ext.lmap_uvs.push(vertex_lmap_uv(raw_v));
+                        ext.layer_weights.push(weight);
                         out.vertices.push(vx);
                         out.vertices.len() as u32 - 1
                     });
@@ -902,7 +987,15 @@ impl T6World {
                     let mat = m.materials.get(lod.surf_index as usize + k).and_then(|x| x.as_ref());
                     record_hashes(mat);
                     let name = mat.map(|x| x.name.trim_start_matches(',').to_string()).unwrap_or_else(|| "unknown".into());
-                    let multi_layer = name.starts_with('*');
+                    let lower_mat = name.to_ascii_lowercase();
+                    let lower_mdl = m.name.to_ascii_lowercase();
+                    let tech_lc = mat
+                        .and_then(|x| x.techset.as_deref())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    // BO2 wind-sway foliage XModels store 3D branch/frond sway phase & stiffness in vertex RGB
+                    // rather than albedo vertex tint; strip non-tint RGB weights so palm fronds/trees render true green.
+                    let wind_weights_in_vcol = multi_layer_or_foliage(&lower_mat, &lower_mdl, &tech_lc);
                     let (tint, is_water) = tint_for(&name, mat, false);
                     let slot = *by_static_mat.entry(name.clone()).or_insert_with(|| {
                         names.push(name.clone());
@@ -921,13 +1014,15 @@ impl T6World {
                         tangent: turn(v.tangent),
                         binormal_sign: v.binormal_sign,
                         uv: v.uv,
-                        color: apply_tint(if multi_layer { [255, 255, 255, 255] } else { v.color }, tint),
+                        color: apply_tint(if wind_weights_in_vcol { [255, 255, 255, v.color[3]] } else { v.color }, tint),
                     }));
                     out.indices.extend(s.triangles.iter().flat_map(|t| t.map(|i| base + i as u32)));
                 }
             }
         }
 
+        surf_extras.resize_with(surfaces.len(), WorldSurfaceExtra::default);
+        let analytical_lights: Vec<MapLight> = lights.all().cloned().collect();
         T6MapData {
             model: Model { name: if self.name.is_empty() { "map".into() } else { self.name.clone() }, surfaces },
             names,
@@ -939,12 +1034,59 @@ impl T6World {
             atmosphere: self.atmosphere,
             skybox_name: self.skybox_name.clone(),
             world_surfaces,
+            scene_extras: WorldSceneExtras {
+                surfaces: surf_extras,
+                analytical_lights,
+                inline_images: Vec::new(),
+            },
         }
     }
 }
 
+/// Decodes inline `GfxImageLoadDef` textures (such as baked map `*lightmap*_primary` atlases) into [`crate::modeltex::TexImage`].
+pub fn decode_inline_zone_tex_images(
+    game: super::schema_walk::Game,
+    path: &std::path::Path,
+) -> Vec<(String, crate::modeltex::TexImage)> {
+    let Ok(inlines) = super::iw_assets::read_inline_images(game, path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in inlines {
+        let Ok(hdr) = crate::iwi::Header::parse(&item.iwi_bytes) else {
+            continue;
+        };
+        if hdr.map_type() != crate::iwi::MapType::Tex2D {
+            continue;
+        }
+        let mut mips = Vec::new();
+        for lvl in 0..hdr.mip_count() {
+            if let Ok(decoded) = crate::iwi::decode_level(&item.iwi_bytes, &hdr, lvl)
+                && let Some(rgba) = decoded.faces.into_iter().next()
+            {
+                mips.push(crate::modeltex::MipLevel {
+                    width: decoded.width,
+                    height: decoded.height,
+                    rgba,
+                });
+            }
+        }
+        if !mips.is_empty() {
+            out.push((
+                item.name,
+                crate::modeltex::TexImage {
+                    mips,
+                    clamp_u: (hdr.flags & 0x10) != 0,
+                    clamp_v: (hdr.flags & 0x20) != 0,
+                },
+            ));
+        }
+    }
+    out
+}
+
 /// Opens a Black Ops II fastfile and returns the full viewer [`T6MapData`] (world + placed static models,
-/// material render states, IPAK image hashes, and lights) along with the walk report.
+/// material render states, IPAK image hashes, embedded lightmaps, and lights) along with the walk report.
 pub fn map_data_of_t6_file(path: &std::path::Path, with_static: bool, static_lod: usize) -> anyhow::Result<(Option<T6MapData>, WalkReport)> {
     let zone = ZoneImage::open_shared(Game::T6, path)?;
     let (mut models, report) = super::t6_models::read_zone_with(&zone, false, true, with_static);
@@ -954,7 +1096,11 @@ pub fn map_data_of_t6_file(path: &std::path::Path, with_static: bool, static_lod
             w.resolve_companion_models(dir, path);
         }
     }
-    Ok((models.world.map(|w| w.to_map_data(with_static, static_lod, lights)), report))
+    let mut map_data = models.world.map(|w| w.to_map_data(with_static, static_lod, lights));
+    if let Some(d) = map_data.as_mut() {
+        d.scene_extras.inline_images = decode_inline_zone_tex_images(Game::T6, path);
+    }
+    Ok((map_data, report))
 }
 
 /// Walks a Black Ops II zone and returns the map it holds, with its material names and their textures; `None` when the zone has

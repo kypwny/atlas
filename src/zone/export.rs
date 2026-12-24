@@ -209,6 +209,7 @@ pub fn zone_weapons(zone: &Zone, zone_name: &str) -> Vec<super::iw_assets::Weapo
             sound_aliases: w.sound_aliases,
             effects: w.effects,
             materials: w.materials,
+            record: w.record,
         })
         .collect()
 }
@@ -277,6 +278,7 @@ pub fn zone_weapons_aliases_localize(
             sound_aliases: w.sound_aliases,
             effects: w.effects,
             materials: w.materials,
+            record: w.record,
         })
         .collect();
     let aliases = replay
@@ -440,8 +442,9 @@ pub fn find_key(root: &Path) -> Result<ArchiveKey> {
     bail!("no executable or c1_keys.bin with the archive key was found in {} (looked at {} files)", root.display(), candidates.len())
 }
 
-/// Every `.ff` under `client_shipRetail/<language>/`, plus any directly in the folder.
-pub fn zone_files(root: &Path) -> Vec<PathBuf> {
+/// Loose `.ff` files under `client_shipRetail/<language>/` and directly in `root`, without
+/// extracting members from `IIPS/*.ifs` archives.
+pub fn zone_files_loose(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut scan = |dir: &Path| {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -462,6 +465,13 @@ pub fn zone_files(root: &Path) -> Vec<PathBuf> {
             scan(&l);
         }
     }
+    out.sort();
+    out
+}
+
+/// Every `.ff` under `client_shipRetail/<language>/`, plus any directly in the folder.
+pub fn zone_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = zone_files_loose(root);
     // Zones that exist only in the installation's IIPS archives: extract each once into the cache and list that local
     // file, so every reader keeps working with paths. Loose files win over archive members with the same name.
     if let Some(store) = crate::ifs::IfsStore::shared(root) {
@@ -483,6 +493,30 @@ pub struct ZoneSurvey {
     pub by_version: Vec<((Family, u32), usize)>,
     /// Files that are not fastfiles of a known family.
     pub unreadable: usize,
+}
+
+/// Every loose `.ff` a survey looks at without extracting members from `IIPS/*.ifs`.
+pub fn survey_files_loose(root: &Path) -> Vec<PathBuf> {
+    let mut out = zone_files_loose(root);
+    let zone = root.join("zone");
+    let mut dirs = vec![zone.clone()];
+    if let Ok(rd) = std::fs::read_dir(&zone) {
+        let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        subs.sort();
+        dirs.extend(subs);
+    }
+    for d in dirs {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ff")) && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Every `.ff` a survey looks at: the CoDOL layout (`zone_files`) plus Treyarch's `zone/<language>/` folders.
@@ -510,18 +544,33 @@ pub fn survey_files(root: &Path) -> Vec<PathBuf> {
 }
 
 pub fn survey(root: &Path) -> ZoneSurvey {
-    let files = survey_files(root);
+    let files = survey_files_loose(root);
     let mut counts: BTreeMap<(Family, u32), usize> = BTreeMap::new();
     let mut unreadable = 0;
+    let mut seen_stems: HashSet<String> = HashSet::new();
     for f in &files {
+        if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
+            seen_stems.insert(stem.to_ascii_lowercase());
+        }
         match super::fastfile::peek(f) {
             Ok(p) => *counts.entry((p.family, p.version)).or_default() += 1,
             Err(_) => unreadable += 1,
         }
     }
+    let mut total = files.len();
+    if let Some(store) = crate::ifs::IfsStore::shared(root) {
+        for (_, _, zone) in store.zone_entries() {
+            if seen_stems.insert(zone.to_ascii_lowercase()) {
+                *counts
+                    .entry((Family::Iw, super::fastfile::VERSION_319))
+                    .or_default() += 1;
+                total += 1;
+            }
+        }
+    }
     let mut by_version: Vec<_> = counts.into_iter().collect();
     by_version.sort_by(|a, b| b.1.cmp(&a.1));
-    ZoneSurvey { total: files.len(), by_version, unreadable }
+    ZoneSurvey { total, by_version, unreadable }
 }
 
 /// Replays every zone of a game folder and returns the model index text. `progress` is (zones done, zones total).

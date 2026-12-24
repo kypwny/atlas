@@ -32,7 +32,7 @@ pub fn rule_for(name: &str) -> Option<Rule> {
 
 /// The stock game world (the glass data; in single-player maps the path nodes) has no loader in the QA build: its directory entry
 /// carries no payload, and nothing refers to it, so the asset is left out.
-fn no_payload(_s: &Src, _o: &mut Out) -> Result<(), String> {
+fn no_payload(_s: &Src<'_, '_>, _o: &mut Out) -> Result<(), String> {
     Err("QA has no loader for this type".into())
 }
 
@@ -50,7 +50,7 @@ fn insert_defaults() -> Vec<u8> {
     b
 }
 
-fn need(s: &Src, ptr: u32, count: usize, stride: usize, what: &str) -> Result<Vec<u8>, String> {
+fn need(s: &Src<'_, '_>, ptr: u32, count: usize, stride: usize, what: &str) -> Result<Vec<u8>, String> {
     if count == 0 || !s.has(ptr) {
         return Ok(Vec::new());
     }
@@ -71,7 +71,7 @@ fn inline_words(data: &mut [u8], stride: usize, offs: &[usize]) {
     }
 }
 
-fn gfx_world(s: &Src, o: &mut Out) -> Result<(), String> {
+fn gfx_world(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let n = |off: u32| s.u32(off) as usize;
     let (planes, nodes, surfaces, skies, lights, cells) = (n(8), n(12), n(16), n(20), n(32), n(52));
     let nz = |off: u32| s.has(off);

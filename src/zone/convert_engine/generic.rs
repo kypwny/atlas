@@ -299,6 +299,7 @@ impl Conv {
     }
 
     /// The source walker, valid while an entry is being converted (`convert_entry`).
+    #[expect(unsafe_code, reason = "w_ptr is only read inside convert_entry while the borrowed Walker is live")]
     pub(crate) fn w(&self) -> &'static Walker<'static> {
         // SAFETY: `w_ptr` is set from a live `&Walker` at the start of `convert_entry` and the reference never outlives that call:
         // nothing keeps it, and every user of `w()` runs inside the conversion of the entry.
@@ -1694,9 +1695,10 @@ type Stats = BTreeMap<u32, (usize, BTreeMap<String, usize>)>;
 
 impl Conv {
     /// Converts the asset the entry `i` of the source's asset list loaded (the walker has just finished it).
-    fn convert_entry(&mut self, w: &Walker, i: usize, top: &mut Vec<TopAsset>, stats: &mut Stats) {
+    #[expect(unsafe_code, reason = "lifetime erased strictly for the synchronous scope of convert_entry")]
+    fn convert_entry(&mut self, w: &Walker<'_>, i: usize, top: &mut Vec<TopAsset>, stats: &mut Stats) {
         // SAFETY: see `w()`; the lifetime is only erased for the duration of this call
-        self.w_ptr = unsafe { std::mem::transmute::<*const Walker, *const Walker<'static>>(w as *const Walker) };
+        self.w_ptr = unsafe { std::mem::transmute::<*const Walker<'_>, *const Walker<'static>>(w as *const Walker<'_>) };
         self.cur_entry = i;
         self.forget_temp();
         for e in &w.events[self.events.len()..] {
@@ -1749,7 +1751,7 @@ pub fn convert_zone_s(game: Game, source: &'static Schema, zone: &ZoneImage, syn
     let mut top: Vec<TopAsset> = Vec::new();
     let mut strings: Vec<Vec<u8>> = Vec::new();
     {
-        let mut cb = |w: &Walker, i: usize| {
+        let mut cb = |w: &Walker<'_>, i: usize| {
             if strings.is_empty() {
                 let (arr, n) = w.script_strings;
                 for k in 0..n {

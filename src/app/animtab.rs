@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 pub(super) struct AnimState {
-    anims: Vec<ExtractedAnim>,
+    pub(super) anims: Vec<ExtractedAnim>,
     for_root: Option<PathBuf>,
     filter: String,
     applied: Option<(String, crate::settings::SortKey, crate::settings::SortDir, usize)>,
@@ -84,7 +84,7 @@ impl AnimState {
 }
 
 impl App {
-    fn start_anim_scan(&mut self) {
+    pub(super) fn start_anim_scan(&mut self) {
         let Some(root) = self.root.clone() else { return };
         if self.anims.rx.is_some() {
             return;
@@ -227,9 +227,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll_anims(&ctx);
         if self.root.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label("Open a game folder first.");
-            });
+            crate::app::assetlist::empty_folder_state(ui, "Animations");
             return;
         }
         if self.anims.anims.is_empty() && self.anims.rx.is_none() && self.anims.for_root != self.root {
@@ -410,6 +408,8 @@ struct Compat {
 /// The mini-viewer: which models the selected animation drives (by bone name), the chosen one, and playback.
 struct Preview {
     cands: Vec<PreviewModel>,
+    /// Precomputed sorted FNV-1a bone signatures parallel to `cands` for `O(n + m)` compatibility matching.
+    cand_sigs: Vec<crate::rig::SkeletonSig>,
     /// Identity of the model index / zone models `cands` was made from.
     cand_key: usize,
     /// The animation `compat` was made for.
@@ -458,6 +458,7 @@ impl Preview {
             tex_tx,
             tex_rx,
             cands: Vec::new(),
+            cand_sigs: Vec::new(),
             cand_key: 0,
             compat_for: None,
             compat: Vec::new(),
@@ -487,6 +488,7 @@ impl Preview {
 
     fn reset(&mut self) {
         self.cands.clear();
+        self.cand_sigs.clear();
         self.cand_key = 0;
         self.compat_for = None;
         self.compat.clear();
@@ -502,29 +504,39 @@ impl Preview {
         self.tex_requested.clear();
     }
 
-    /// Works out which candidates the animation drives.
+    /// Works out which candidates the animation drives using precomputed [`crate::rig::SkeletonSig`]
+    /// intersections (zero per-candidate lowercase String allocations).
     fn find_compatible(&mut self, anim: Option<&crate::anim::Animation>) {
         self.compat.clear();
         if let Some(a) = anim {
-            let all_names: Vec<String> = a.tracks.iter().map(|t| t.name.to_ascii_lowercase()).collect();
-            let non_origin: Vec<&String> = all_names.iter().filter(|n| n.as_str() != "tag_origin").collect();
-            let check_names: Vec<&str> = if non_origin.is_empty() {
-                all_names.iter().map(String::as_str).collect()
+            let has_non_origin = a.tracks.iter().any(|t| !t.name.eq_ignore_ascii_case("tag_origin"));
+            let anim_sig = if has_non_origin {
+                crate::rig::SkeletonSig::from_names(
+                    a.tracks
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .filter(|n| !n.eq_ignore_ascii_case("tag_origin")),
+                )
             } else {
-                non_origin.into_iter().map(String::as_str).collect()
+                crate::rig::SkeletonSig::from_names(a.tracks.iter().map(|t| t.name.as_str()))
             };
-            let total = check_names.len();
+            let total = anim_sig.sorted_hashes.len();
+            let anim_had_origin = has_non_origin && a.tracks.len() > total;
+            let origin_hash = crate::rig::bone_hash("tag_origin");
             if total > 0 {
                 for (i, c) in self.cands.iter().enumerate() {
-                    let matched = check_names.iter().filter(|n| c.bones.contains(**n)).count();
+                    let Some(csig) = self.cand_sigs.get(i) else { continue };
+                    let (matched, _) = anim_sig.match_against(csig);
                     if matched == 0 {
                         continue;
                     }
                     let anim_cover = matched as f32 / total as f32;
-                    let model_non_origin = c.bones.len().saturating_sub(usize::from(c.bones.contains("tag_origin") && total < all_names.len())).max(1);
+                    let model_has_origin = anim_had_origin && csig.sorted_hashes.binary_search(&origin_hash).is_ok();
+                    let model_non_origin = csig.sorted_hashes.len().saturating_sub(usize::from(model_has_origin)).max(1);
                     let model_cover = matched as f32 / model_non_origin as f32;
                     let strong = anim_cover >= 0.5 || (matched >= 4 && model_cover >= 0.5);
                     self.compat.push(Compat { cand: i, matched, total, strong });
+                    let _ = c;
                 }
                 let cands = &self.cands;
                 self.compat.sort_by(|a, b| {
@@ -566,28 +578,49 @@ impl Preview {
 
     /// Starts decoding the images the model's surfaces use that the viewer does not have yet, and uploads those that
     /// have arrived.
-    fn load_textures(&mut self, ctx: &egui::Context) {
+    fn load_textures(
+        &mut self,
+        ctx: &egui::Context,
+        ifs_store: Option<Arc<crate::ifs::IfsStore>>,
+    ) {
         while let Ok((name, r)) = self.tex_rx.try_recv() {
             if let (Ok(img), Some(v)) = (&r, &mut self.viewer) {
                 v.upload_texture(&name, img);
             }
         }
-        let (Some(images), Some(viewer), Some(m)) = (self.images.clone(), self.viewer.as_ref(), self.model.as_ref()) else { return };
-        if !self.textured {
+        let (Some(viewer), Some(m)) = (self.viewer.as_ref(), self.model.as_ref()) else { return };
+        let images = self.images.clone();
+        if !self.textured || (images.is_none() && ifs_store.is_none()) {
             return;
         }
-        for name in m.tex.iter().flat_map(|t| [&t.color, &t.normal, &t.spec]).flatten() {
-            let key = name.to_ascii_lowercase();
-            if viewer.has_texture(&key) || !self.tex_requested.insert(key.clone()) {
-                continue;
-            }
-            let (tx, ctx, images) = (self.tex_tx.clone(), ctx.clone(), Arc::clone(&images));
-            std::thread::spawn(move || {
-                let r = crate::modeltex::load_image(&images, &key).map_err(|e| format!("{e:#}"));
-                let _ = tx.send((key, r));
-                ctx.request_repaint();
+        let mut wanted: Vec<String> = m
+            .tex
+            .iter()
+            .flat_map(|t| [&t.color, &t.normal, &t.spec])
+            .flatten()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        wanted.retain(|key| !viewer.has_texture(key) && self.tex_requested.insert(key.clone()));
+        if wanted.is_empty() {
+            return;
+        }
+        if let Some(ifs) = &ifs_store {
+            wanted.sort_by_key(|k| {
+                let clean = k.strip_prefix(',').unwrap_or(k);
+                ifs.resolve_image(clean).map_or(usize::MAX, |(a, _)| a)
             });
         }
+        let (tx, ctx) = (self.tex_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for key in wanted {
+                let r = crate::modeltex::load_image_or_ifs(images.as_deref(), ifs_store.as_deref(), &key)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send((key, r));
+                ctx.request_repaint();
+            }
+        });
     }
 }
 
@@ -615,6 +648,11 @@ impl App {
         if pv.cand_key != index_key {
             pv.reset();
             pv.cands = models.preview_models();
+            pv.cand_sigs = pv
+                .cands
+                .iter()
+                .map(|c| crate::rig::SkeletonSig::from_names(c.bones.iter().map(String::as_str)))
+                .collect();
             pv.cand_key = index_key;
         }
         let anim = sel.and_then(|i| anims.get(i)).and_then(|e| e.anim.as_ref().ok());
@@ -839,9 +877,11 @@ impl App {
             pv.uploaded = false;
         }
         pv.images = models.images();
-        pv.load_textures(ui.ctx());
+        let ifs_store = self.root.as_deref().and_then(crate::ifs::IfsStore::shared);
+        pv.load_textures(ui.ctx(), ifs_store);
         let mut tex = None;
         if let (Some(v), Some(m)) = (&mut pv.viewer, &mut pv.model) {
+            v.set_backend(self.settings.renderer);
             if !pv.uploaded {
                 if pv.textured {
                     v.set_model(Some(&m.base), &m.tex, &m.states, &m.env);

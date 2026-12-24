@@ -100,3 +100,15 @@ pub fn count_label(ui: &mut egui::Ui, shown: usize, total: usize, extra: &str) {
     ui.weak(format!("{shown} of {total} {extra}"));
 }
 
+/// Shared empty-state placeholder when no game folder or project is open yet.
+pub fn empty_folder_state(ui: &mut egui::Ui, tab_label: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.strong(format!("No game folder open for {tab_label}"));
+            ui.add_space(4.0);
+            ui.weak("Use File -> Open folder… or open a project workspace.");
+        });
+    });
+}
+

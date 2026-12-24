@@ -187,6 +187,369 @@ pub fn model_of_zone(zone: &super::Zone) -> Option<(Model, Vec<String>, Vec<Surf
     map_of_zone(zone).map(|(m, n, t, _)| (m, n, t))
 }
 
+/// Full viewer-ready CoDOL map payload: world BSP surfaces (`0..world_surfaces`) followed by
+/// placed static `XModel` instances (inline and streamed from `main/models` / `IIPS/*.ifs`),
+/// decoded `MaterialState` render flags, `envMapParms`, lightmap UVs, and map lights.
+pub struct CodolMapData {
+    pub model: Model,
+    pub names: Vec<String>,
+    pub textures: Vec<SurfaceTextures>,
+    pub states: Vec<Option< crate::modelindex::MaterialState>>,
+    pub env: Vec<Option<[f32; 4]>>,
+    pub lights: MapLights,
+    pub world_surfaces: usize,
+    pub scene_extras: crate::render_scene::WorldSceneExtras,
+}
+
+fn env_parms_of_codol_mat(m: &super::replay::MatRec) -> Option<[f32; 4]> {
+    for c in m.constants.chunks_exact(32) {
+        let end = c[4..16].iter().position(|&b| b == 0).unwrap_or(12);
+        if &c[4..4 + end] == b"envMapParms" {
+            let f = |o: usize| f32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);
+            return Some([f(16), f(20), f(24), f(28)]);
+        }
+    }
+    None
+}
+
+/// Replays a CoDOL zone and builds a complete [`CodolMapData`] including placed static `XModel`s
+/// (both inline zone geometry and streamed `main/models` / `.ifs` files beneath `root`).
+pub fn map_data_of_zone(zone: &super::Zone, root: Option<&std::path::Path>) -> Option<CodolMapData> {
+    use crate::modelindex::MaterialState;
+    use crate::render_scene::{WorldSceneExtras, WorldSurfaceExtra};
+
+    let mut r = super::replay::Replay::new(zone).ok()?;
+    for i in 0..zone.assets.len() {
+        let _ = r.replay_asset(zone, i);
+    }
+    let w = r.rec.world.take()?;
+    let rec = &r.rec;
+    let tex_by_mat = material_textures(rec);
+    let mut state_by_mat: HashMap<String, Option<MaterialState>> = HashMap::new();
+    let mut env_by_mat: HashMap<String, Option<[f32; 4]>> = HashMap::new();
+    for m in &rec.materials {
+        if let Some(n) = &m.name {
+            state_by_mat
+                .entry(n.clone())
+                .or_insert_with(|| MaterialState::decode(&m.header, &m.state_bits));
+            env_by_mat
+                .entry(n.clone())
+                .or_insert_with(|| env_parms_of_codol_mat(m));
+        }
+    }
+
+    // Build world BSP surfaces while preserving 44-byte `lmapCoord` (`+28..+36`) and water flags.
+    let (vat, vcount) = w.vertices;
+    let (iat, icount) = w.indices;
+    let image = &zone.data;
+    let mut by_world_mat: HashMap<String, usize> = HashMap::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut textures: Vec<SurfaceTextures> = Vec::new();
+    let mut states: Vec<Option<MaterialState>> = Vec::new();
+    let mut env: Vec<Option<[f32; 4]>> = Vec::new();
+    let mut surfaces: Vec<Surface> = Vec::new();
+    let mut surf_extras: Vec<WorldSurfaceExtra> = Vec::new();
+
+    for (record, material) in &w.surfaces {
+        if record + 24 > image.len() {
+            continue;
+        }
+        let (first, triangles, base) = (
+            u32_at(image, record + 4) as usize,
+            u16_at(image, record + 10) as usize,
+            u32_at(image, record + 12) as usize,
+        );
+        if triangles == 0 || base + 3 * triangles > icount || first >= vcount {
+            continue;
+        }
+        let indices: Vec<u32> = (0..3 * triangles)
+            .map(|k| u32::from(u16_at(image, iat + 2 * (base + k))))
+            .collect();
+        if indices.iter().any(|&i| first + i as usize >= vcount) {
+            continue;
+        }
+        let raw_name = material.clone().unwrap_or_else(|| "unknown".into());
+        let clean_name = raw_name.trim_start_matches(',').to_string();
+        let lower = clean_name.to_ascii_lowercase();
+        let is_water = lower.contains("water") || lower.contains("ocean") || lower.contains("river");
+        let slot = *by_world_mat.entry(clean_name.clone()).or_insert_with(|| {
+            names.push(clean_name.clone());
+            let mut st = tex_by_mat
+                .get(&raw_name)
+                .or_else(|| tex_by_mat.get(&clean_name))
+                .cloned()
+                .unwrap_or_default();
+            if is_water
+                && st
+                    .color
+                    .as_deref()
+                    .is_some_and(|c| c.contains("$white") || c.contains("_waves"))
+            {
+                st.color = None;
+            }
+            textures.push(st);
+            states.push(
+                state_by_mat
+                    .get(&raw_name)
+                    .or_else(|| state_by_mat.get(&clean_name))
+                    .copied()
+                    .flatten(),
+            );
+            env.push(
+                env_by_mat
+                    .get(&raw_name)
+                    .or_else(|| env_by_mat.get(&clean_name))
+                    .copied()
+                    .flatten()
+                    .or_else(|| is_water.then_some([0.12, 0.78, 2.5, 1.0])),
+            );
+            surfaces.push(Surface {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                rigid: Vec::new(),
+                blend_counts: [0; 4],
+                blend: Vec::new(),
+                header: [0; 84],
+            });
+            surf_extras.push(WorldSurfaceExtra {
+                is_water,
+                ..WorldSurfaceExtra::default()
+            });
+            surfaces.len() - 1
+        });
+        let s = &mut surfaces[slot];
+        let ext = &mut surf_extras[slot];
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        for &i in &indices {
+            let new = *remap.entry(i).or_insert_with(|| {
+                let o = vat + 44 * (first + i as usize);
+                ext.lmap_uvs
+                    .push([f32_at(image, o + 28), f32_at(image, o + 32)]);
+                ext.layer_weights.push(0);
+                s.vertices.push(Vertex {
+                    pos: [f32_at(image, o), f32_at(image, o + 4), f32_at(image, o + 8)],
+                    binormal_sign: f32_at(image, o + 12),
+                    color: [image[o + 16], image[o + 17], image[o + 18], image[o + 19]],
+                    uv: [f32_at(image, o + 20), f32_at(image, o + 24)],
+                    normal: unpack_unit(u32_at(image, o + 36)),
+                    tangent: unpack_unit(u32_at(image, o + 40)),
+                });
+                s.vertices.len() as u32 - 1
+            });
+            s.indices.push(new);
+        }
+    }
+    let world_surfaces = surfaces.len();
+
+    // Instance placed static `XModel`s (`w.static_models`): both inline zone meshes and streamed `main/models` / `.ifs` files.
+    if !w.static_models.is_empty() {
+        let model_cat = root.map(|rt| {
+            let providers = crate::modelsource::discover(rt);
+            crate::modelsource::scan(providers)
+        });
+        let mut stream_lookup: HashMap<String, usize> = HashMap::new();
+        if let Some(cat) = &model_cat {
+            for (idx, e) in cat.entries.iter().enumerate() {
+                stream_lookup.entry(e.name.to_ascii_lowercase()).or_insert(idx);
+            }
+        }
+        let mut resolved_models: HashMap<String, Option<(Model, Vec<String>)>> = HashMap::new();
+        for mrec in &rec.models {
+            let Some(mname) = mrec
+                .name
+                .as_ref()
+                .map(|n| n.trim_start_matches(',').to_ascii_lowercase())
+            else {
+                continue;
+            };
+            if resolved_models.contains_key(&mname) {
+                continue;
+            }
+            let surfs_start = if mrec.lod_start[0] >= 0 {
+                Some(mrec.lod_start[0] as usize)
+            } else {
+                rec.aliases.get(&(3, mrec.lod_ref[0])).copied()
+            };
+            // 1. Try inline zone LOD0 geometry (`rec.surf_meshes`)
+            let mut mesh_model: Option<Model> = surfs_start
+                .and_then(|st| rec.surf_meshes.get(&st))
+                .and_then(|meshes| {
+                    let mut msurfs = Vec::new();
+                    for sm in meshes {
+                        let (Some((v, nv)), Some((t, nt))) = (sm.vertices, sm.triangles) else {
+                            continue;
+                        };
+                        if let Some(sf) = crate::model::surface_from_zone(
+                            image.get(sm.header..sm.header + 84)?,
+                            image.get(v..v + 32 * nv)?,
+                            image.get(t..t + 6 * nt)?,
+                        ) {
+                            msurfs.push(sf);
+                        }
+                    }
+                    (!msurfs.is_empty()).then(|| Model {
+                        name: mname.clone(),
+                        surfaces: msurfs,
+                    })
+                });
+            // 2. Try streamed LOD0 file from `main/models` or `IIPS/*.ifs`
+            if mesh_model.is_none()
+                && let Some(cat) = &model_cat
+            {
+                let stream_file = surfs_start
+                    .and_then(|st| rec.surfs.get(&st))
+                    .and_then(|s| s.as_deref())
+                    .map(|s| s.trim_start_matches(',').to_ascii_lowercase())
+                    .unwrap_or_else(|| mname.clone());
+                if let Some(&eidx) = stream_lookup
+                    .get(&stream_file)
+                    .or_else(|| stream_lookup.get(&mname))
+                    && let Some(entry) = cat.entries.get(eidx)
+                    && let Some(prov) = cat.providers.get(entry.provider)
+                    && let Ok(bytes) = prov.read(&entry.key)
+                    && let Ok(parsed) = Model::parse(&bytes)
+                {
+                    mesh_model = Some(parsed);
+                }
+            }
+            if let Some(mm) = mesh_model {
+                let mat_names: Vec<String> = (0..mm.surfaces.len())
+                    .map(|k| {
+                        let st = mrec
+                            .mat_start
+                            .get(k)
+                            .and_then(|&s| usize::try_from(s).ok())
+                            .or_else(|| {
+                                mrec.mat_ref
+                                    .get(k)
+                                    .and_then(|rf| rec.aliases.get(&(5, *rf)))
+                                    .copied()
+                            });
+                        st.and_then(|s| rec.material_by_start.get(&s))
+                            .and_then(|&mi| rec.materials.get(mi))
+                            .and_then(|mt| mt.name.clone())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    })
+                    .collect();
+                resolved_models.insert(mname, Some((mm, mat_names)));
+            } else {
+                resolved_models.insert(mname, None);
+            }
+        }
+
+        let mut by_static_mat: HashMap<String, usize> = HashMap::new();
+        for (at, model_opt) in &w.static_models {
+            if *at + 52 > image.len() {
+                continue;
+            }
+            let Some(mkey) = model_opt
+                .as_ref()
+                .map(|n| n.trim_start_matches(',').to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let Some(Some((mm, mat_names))) = resolved_models.get(&mkey) else {
+                continue;
+            };
+            let f = |idx: usize| f32_at(image, at + 4 * idx);
+            let origin = [f(0), f(1), f(2)];
+            let axis = [
+                [f(3), f(4), f(5)],
+                [f(6), f(7), f(8)],
+                [f(9), f(10), f(11)],
+            ];
+            let scale = f(12);
+            if !scale.is_finite() || scale <= 0.001 {
+                continue;
+            }
+            let place = |p: [f32; 3]| -> [f32; 3] {
+                std::array::from_fn(|c| {
+                    origin[c] + scale * (p[0] * axis[0][c] + p[1] * axis[1][c] + p[2] * axis[2][c])
+                })
+            };
+            let turn = |p: [f32; 3]| -> [f32; 3] {
+                std::array::from_fn(|c| p[0] * axis[0][c] + p[1] * axis[1][c] + p[2] * axis[2][c])
+            };
+            for (si, sf) in mm.surfaces.iter().enumerate() {
+                if sf.vertices.is_empty() || sf.indices.is_empty() {
+                    continue;
+                }
+                let raw_mat = mat_names
+                    .get(si)
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_string());
+                let clean_mat = raw_mat.trim_start_matches(',').to_string();
+                let slot = *by_static_mat.entry(clean_mat.clone()).or_insert_with(|| {
+                    names.push(clean_mat.clone());
+                    textures.push(
+                        tex_by_mat
+                            .get(&raw_mat)
+                            .or_else(|| tex_by_mat.get(&clean_mat))
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                    states.push(
+                        state_by_mat
+                            .get(&raw_mat)
+                            .or_else(|| state_by_mat.get(&clean_mat))
+                            .copied()
+                            .flatten(),
+                    );
+                    env.push(
+                        env_by_mat
+                            .get(&raw_mat)
+                            .or_else(|| env_by_mat.get(&clean_mat))
+                            .copied()
+                            .flatten(),
+                    );
+                    surfaces.push(Surface {
+                        vertices: Vec::new(),
+                        indices: Vec::new(),
+                        rigid: Vec::new(),
+                        blend_counts: [0; 4],
+                        blend: Vec::new(),
+                        header: [0; 84],
+                    });
+                    surf_extras.push(WorldSurfaceExtra::default());
+                    surfaces.len() - 1
+                });
+                let dst_s = &mut surfaces[slot];
+                let base_v = dst_s.vertices.len() as u32;
+                dst_s.vertices.extend(sf.vertices.iter().map(|v| Vertex {
+                    pos: place(v.pos),
+                    normal: turn(v.normal),
+                    tangent: turn(v.tangent),
+                    binormal_sign: v.binormal_sign,
+                    uv: v.uv,
+                    color: v.color,
+                }));
+                dst_s.indices.extend(sf.indices.iter().map(|&idx| base_v + idx));
+            }
+        }
+    }
+
+    let lights = std::mem::take(&mut r.rec.lights);
+    let analytical_lights: Vec<MapLight> = lights.all().cloned().collect();
+    surf_extras.resize_with(surfaces.len(), WorldSurfaceExtra::default);
+    Some(CodolMapData {
+        model: Model {
+            name: w.name.unwrap_or_else(|| "map".into()),
+            surfaces,
+        },
+        names,
+        textures,
+        states,
+        env,
+        lights,
+        world_surfaces,
+        scene_extras: WorldSceneExtras {
+            surfaces: surf_extras,
+            analytical_lights,
+            inline_images: Vec::new(),
+        },
+    })
+}
+
 /// Like [`model_of_zone`], with the lights the walk met (the Com world's primary lights and the GfxWorld's hero lights).
 pub fn map_of_zone(zone: &super::Zone) -> Option<(Model, Vec<String>, Vec<SurfaceTextures>, MapLights)> {
     let mut r = super::replay::Replay::new(zone).ok()?;

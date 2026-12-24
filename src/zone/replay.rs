@@ -305,6 +305,8 @@ pub struct WeaponRec {
     pub sound_aliases: Vec<(String, String)>,
     pub effects: Vec<(String, String)>,
     pub materials: Vec<(String, String)>,
+    /// Raw weapon definition record bytes when captured during replay.
+    pub record: Vec<u8>,
 }
 
 /// A sound alias entry recorded during replay.
@@ -1925,10 +1927,11 @@ impl<'a> Replay<'a> {
             }
         }
         if self.apply {
+            let record = self.src.get(h..h + 0xe28).map(<[u8]>::to_vec).unwrap_or_default();
             if !wrec.name.is_empty() {
+                wrec.record.clone_from(&record);
                 self.rec.weapons.push(wrec);
             }
-            let record = self.src[h..h + 0xe28].to_vec();
             self.rec.data.push(DataRec::Weapon { name: record_name, display, record });
         }
         self.pop()
@@ -2103,7 +2106,12 @@ impl<'a> Replay<'a> {
             }
         }
         if self.apply && !wrec.name.is_empty() {
+            let record = self.src.get(h..h + SIZE).map(<[u8]>::to_vec).unwrap_or_default();
+            wrec.record.clone_from(&record);
+            let rec_name = Some(wrec.name.clone());
+            let rec_disp = (!wrec.display_name.is_empty()).then(|| wrec.display_name.clone());
             self.rec.weapons.push(wrec);
+            self.rec.data.push(DataRec::Weapon { name: rec_name, display: rec_disp, record });
         }
         self.pop()
     }

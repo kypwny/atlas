@@ -34,22 +34,33 @@ pub(super) struct MapLoaded {
     t6_atmosphere: Option<T6Atmosphere>,
     /// Leading world BSP surfaces (anything from `world_surfaces..names.len()` is a placed static model).
     world_surfaces: usize,
+    scene_extras: crate::render_scene::WorldSceneExtras,
+    map_fx: Option<crate::map_fx::MapFxRuntime>,
 }
 
 impl MapLoaded {
     fn simple((model, names, textures, lights): (Model, Vec<String>, Vec<SurfaceTextures>, MapLights)) -> Self {
         let world_surfaces = names.len();
-        Self { model, names, textures, states: Vec::new(), env: Vec::new(), image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights, t6_atmosphere: None, world_surfaces }
+        Self { model, names, textures, states: Vec::new(), env: Vec::new(), image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights, t6_atmosphere: None, world_surfaces, scene_extras: Default::default(), map_fx: None }
     }
 
     fn from_iw(d: crate::zone::iw_world::IwMapData) -> Self {
-        Self { model: d.model, names: d.names, textures: d.textures, states: Vec::new(), env: Vec::new(), image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights: d.lights, t6_atmosphere: None, world_surfaces: d.world_surfaces }
+        Self { model: d.model, names: d.names, textures: d.textures, states: Vec::new(), env: Vec::new(), image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights: d.lights, t6_atmosphere: None, world_surfaces: d.world_surfaces, scene_extras: d.scene_extras, map_fx: None }
+    }
+
+    fn from_codol(d: crate::zone::world::CodolMapData) -> Self {
+        Self { model: d.model, names: d.names, textures: d.textures, states: d.states, env: d.env, image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights: d.lights, t6_atmosphere: None, world_surfaces: d.world_surfaces, scene_extras: d.scene_extras, map_fx: None }
     }
 }
 
 pub(super) type MapResult = Result<MapLoaded, String>;
-/// What the reading thread sends back: the map, and the editable map source or collision layer when the zone has them.
-pub(super) type MapMessage = (MapResult, Option<MapEdit>, Option<mapscene::Layer>);
+/// What the reading thread sends back: the map, and the editable map source + prebuilt editor layers when the zone has them.
+pub(super) type MapMessage = (
+    MapResult,
+    Option<MapEdit>,
+    Option<mapscene::Layer>,
+    Vec<mapscene::Layer>,
+);
 
 /// Non-rendered utility/editor materials hidden by default so they do not obscure the map.
 fn is_utility_material(name: &str) -> bool {
@@ -73,6 +84,45 @@ enum Tex {
     Done,
 }
 
+/// Computes per-part `[min, max]` AABBs once when building an editor layer so [`MapView::pick`]
+/// prunes >99% of parts in `O(parts)` slab tests before touching triangles.
+fn compute_part_bounds(surface: &crate::model::Surface, parts: &[mapscene::Part]) -> Vec<([f32; 3], [f32; 3])> {
+    parts
+        .iter()
+        .map(|p| {
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            if let Some(slice) = surface.vertices.get(p.vertices.clone()) {
+                for v in slice {
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(v.pos[a]);
+                        hi[a] = hi[a].max(v.pos[a]);
+                    }
+                }
+            }
+            (lo, hi)
+        })
+        .collect()
+}
+
+/// Fast ray-vs-AABB slab intersection returning entry distance `t >= 0.0` (or `0.0` if origin is inside).
+fn ray_aabb(o: [f32; 3], inv_d: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> Option<f32> {
+    if !(lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
+        return None;
+    }
+    let (mut tmin, mut tmax) = (0.0f32, f32::INFINITY);
+    for a in 0..3 {
+        let t0 = (lo[a] - o[a]) * inv_d[a];
+        let t1 = (hi[a] - o[a]) * inv_d[a];
+        let (near, far) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        tmin = tmin.max(near);
+        tmax = tmax.min(far);
+        if tmax < tmin {
+            return None;
+        }
+    }
+    Some(tmin)
+}
+
 /// One editor layer appended to the world model, with the object every run of it belongs to.
 pub(super) struct LayerInfo {
     pub(super) name: &'static str,
@@ -80,6 +130,8 @@ pub(super) struct LayerInfo {
     pub(super) surface: usize,
     pub(super) triangles: usize,
     parts: Vec<mapscene::Part>,
+    /// Precomputed world-space AABBs parallel to `parts` for accelerated picking.
+    part_bounds: Vec<([f32; 3], [f32; 3])>,
 }
 
 /// What a gizmo drag does.
@@ -295,6 +347,12 @@ pub(super) struct MapView {
     terrain: Option<mapscene::Layer>,
     /// Cached Rapier collision world built lazily from `doc.source().world`.
     collision_cache: Option<Arc<crate::physics::CollisionWorld>>,
+    /// Cached entity target <-> targetname wiring graph (rebuilt only on entity edits).
+    wiring_cache: Option<crate::zone::spatial::TargetWiring>,
+    /// Cached AI pathnode navigation graph (rebuilt only on entity edits).
+    nav_cache: Option<crate::zone::spatial::NavGraph>,
+    /// Last map-loading error shown inline in the viewport and as an error toast.
+    last_error: Option<String>,
     /// The selected editable object, the one under the pointer, and the gizmo drag in progress.
     pub(super) selection: Option<Object>,
     hover_object: Option<Object>,
@@ -318,6 +376,11 @@ pub(super) struct MapView {
     cursor_grab_applied: bool,
     skip_next_mouse_delta: bool,
     fly_speed: f32,
+    /// Show the calibrated `Z = 0` Vulkan reference grid overlay.
+    show_grid: bool,
+    scene_extras: crate::render_scene::WorldSceneExtras,
+    map_fx: Option<crate::map_fx::MapFxRuntime>,
+    show_fx: bool,
 }
 
 impl MapView {
@@ -392,24 +455,37 @@ impl MapView {
     }
 
     /// The editable object at a viewport pixel (origin top left, `size` in pixels), from the editor layers only.
+    /// Uses per-part AABB slab pruning before testing triangles inside each hit part.
     fn pick(&self, pixel: [f32; 2], size: (u32, u32)) -> Option<Object> {
         let model = self.model.as_ref()?;
         let (origin, dir) = self.camera.ray(pixel, size);
         let (o, d) = (origin.to_array(), dir.to_array());
+        let inv_d = [
+            if d[0].abs() > 1e-8 { 1.0 / d[0] } else { f32::INFINITY },
+            if d[1].abs() > 1e-8 { 1.0 / d[1] } else { f32::INFINITY },
+            if d[2].abs() > 1e-8 { 1.0 / d[2] } else { f32::INFINITY },
+        ];
         let mut best: Option<(f32, Object)> = None;
         for info in &self.layers {
             if info.parts.is_empty() || !self.visible.get(info.surface).copied().unwrap_or(true) {
                 continue;
             }
             let Some(surface) = model.surfaces.get(info.surface) else { continue };
-            for (triangle, ix) in surface.indices.chunks_exact(3).enumerate() {
-                let at = |k: u32| surface.vertices[k as usize].pos;
-                let Some(t) = ray_triangle(o, d, at(ix[0]), at(ix[1]), at(ix[2])) else { continue };
-                if best.as_ref().is_some_and(|(bt, _)| t >= *bt) {
-                    continue;
+            for (pi, part) in info.parts.iter().enumerate() {
+                if let Some(&(lo, hi)) = info.part_bounds.get(pi) {
+                    let Some(t_box) = ray_aabb(o, inv_d, lo, hi) else { continue };
+                    if best.as_ref().is_some_and(|(bt, _)| t_box >= *bt) {
+                        continue;
+                    }
                 }
-                if let Some(part) = info.parts.iter().find(|p| p.triangles.contains(&triangle)) {
-                    best = Some((t, part.object));
+                for tri in part.triangles.clone() {
+                    let base = tri * 3;
+                    let Some(ix) = surface.indices.get(base..base + 3) else { continue };
+                    let at = |k: u32| surface.vertices[k as usize].pos;
+                    let Some(t) = ray_triangle(o, d, at(ix[0]), at(ix[1]), at(ix[2])) else { continue };
+                    if best.as_ref().is_none_or(|(bt, _)| t < *bt) {
+                        best = Some((t, part.object));
+                    }
                 }
             }
         }
@@ -445,10 +521,10 @@ impl MapView {
             let Some(surface) = mapscene::entity_marker_surface(entity, &self.chrome) else { return };
             (surface, mapscene::entity_group(entity))
         };
-        let (surface_index, range) = {
-            let Some(info) = self.layers.iter().find(|l| l.name == layer_name) else { return };
-            let Some(part) = info.parts.iter().find(|p| p.object == Object::Entity(index)) else { return };
-            (info.surface, part.vertices.clone())
+        let (layer_idx, part_idx, surface_index, range) = {
+            let Some((li, info)) = self.layers.iter().enumerate().find(|(_, l)| l.name == layer_name) else { return };
+            let Some((pi, part)) = info.parts.iter().enumerate().find(|(_, p)| p.object == Object::Entity(index)) else { return };
+            (li, pi, info.surface, part.vertices.clone())
         };
         if range.len() != surface.vertices.len() {
             return;
@@ -457,6 +533,16 @@ impl MapView {
         let model = std::sync::Arc::make_mut(model);
         let Some(target) = model.surfaces.get_mut(surface_index) else { return };
         target.vertices[range].clone_from_slice(&surface.vertices);
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for v in &surface.vertices {
+            for a in 0..3 {
+                lo[a] = lo[a].min(v.pos[a]);
+                hi[a] = hi[a].max(v.pos[a]);
+            }
+        }
+        if let Some(b) = self.layers[layer_idx].part_bounds.get_mut(part_idx) {
+            *b = (lo, hi);
+        }
         if let Some(viewer) = &mut self.viewer {
             viewer.update_surface(surface_index, target);
         }
@@ -469,10 +555,10 @@ impl MapView {
             let Some(model) = doc.source().models.get(index) else { return };
             mapscene::static_box_surface(model, &self.chrome)
         };
-        let (surface_index, range) = {
-            let Some(info) = self.layers.iter().find(|l| l.name == "static models") else { return };
-            let Some(part) = info.parts.iter().find(|p| p.object == Object::Static(index)) else { return };
-            (info.surface, part.vertices.clone())
+        let (layer_idx, part_idx, surface_index, range) = {
+            let Some((li, info)) = self.layers.iter().enumerate().find(|(_, l)| l.name == "static models") else { return };
+            let Some((pi, part)) = info.parts.iter().enumerate().find(|(_, p)| p.object == Object::Static(index)) else { return };
+            (li, pi, info.surface, part.vertices.clone())
         };
         if range.len() != boxed.vertices.len() {
             return;
@@ -481,6 +567,16 @@ impl MapView {
         let model = std::sync::Arc::make_mut(model);
         let Some(surface) = model.surfaces.get_mut(surface_index) else { return };
         surface.vertices[range].clone_from_slice(&boxed.vertices);
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for v in &boxed.vertices {
+            for a in 0..3 {
+                lo[a] = lo[a].min(v.pos[a]);
+                hi[a] = hi[a].max(v.pos[a]);
+            }
+        }
+        if let Some(b) = self.layers[layer_idx].part_bounds.get_mut(part_idx) {
+            *b = (lo, hi);
+        }
         if let Some(viewer) = &mut self.viewer {
             viewer.update_surface(surface_index, surface);
         }
@@ -497,9 +593,11 @@ impl MapView {
         Some(world)
     }
 
-    /// Invalidates the cached Rapier collision world after brush/structural edits.
+    /// Invalidates the cached Rapier collision world and entity spatial graphs after structural edits.
     pub(super) fn invalidate_collision(&mut self) {
         self.collision_cache = None;
+        self.wiring_cache = None;
+        self.nav_cache = None;
     }
 
     /// Rebuilds the editor layers appended to the world after a structural edit or an undo: the surface count changed, so the
@@ -524,7 +622,8 @@ impl MapView {
                 continue;
             }
             let on = layer.name.starts_with("entities") && layer.name != "entities: path nodes" || layer.name == "static models";
-            self.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts });
+            let part_bounds = compute_part_bounds(&layer.surface, &layer.parts);
+            self.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts, part_bounds });
             self.names.push(format!("[{}]", layer.name));
             self.visible.push(on);
             model.surfaces.push(layer.surface);
@@ -562,6 +661,8 @@ impl MapView {
                     Some((_, value)) => *value = text,
                     None => entity.keys.push(("origin".to_string(), text)),
                 }
+                self.wiring_cache = None;
+                self.nav_cache = None;
                 self.preview_entity(index);
             }
             Object::Brush { .. } => {}
@@ -822,6 +923,8 @@ impl MapView {
                         *v = value;
                     }
                 }
+                self.wiring_cache = None;
+                self.nav_cache = None;
             }
             InspectorAction::RemoveKey(entity, key) => {
                 let Some(doc) = self.doc.as_mut() else { return };
@@ -832,6 +935,8 @@ impl MapView {
                     }
                 }
                 self.key_choice = None;
+                self.wiring_cache = None;
+                self.nav_cache = None;
             }
             InspectorAction::AddKey(key, value) => {
                 let Some(Object::Entity(entity)) = self.selection else { return };
@@ -846,6 +951,8 @@ impl MapView {
                 }
                 self.new_key.clear();
                 self.new_value.clear();
+                self.wiring_cache = None;
+                self.nav_cache = None;
             }
         }
     }
@@ -902,6 +1009,9 @@ impl Default for MapView {
             base_surfaces: 0,
             terrain: None,
             collision_cache: None,
+            wiring_cache: None,
+            nav_cache: None,
+            last_error: None,
             selection: None,
             hover_object: None,
             drag: None,
@@ -916,6 +1026,10 @@ impl Default for MapView {
             cursor_grab_applied: false,
             skip_next_mouse_delta: false,
             fly_speed: 500.0,
+            show_grid: false,
+            scene_extras: Default::default(),
+            map_fx: None,
+            show_fx: true,
         }
     }
 }
@@ -997,10 +1111,20 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
     use crate::zone::schema_walk::Game as SchemaGame;
     // Future Warfare (NX1, Xbox 360 development build): `NXff0100` / `NXffu100`.
     if std::fs::File::open(path).and_then(|mut f| { use std::io::Read; let mut m = [0u8; 8]; f.read_exact(&mut m)?; Ok(m) }).is_ok_and(|m| m.starts_with(b"NXff")) {
-        return crate::zone::iw_world::map_data_of_nx1_file(path)?.context("the zone has no world").map(MapLoaded::from_iw);
+        let mut loaded = crate::zone::iw_world::map_data_of_nx1_file(path)?.context("the zone has no world").map(MapLoaded::from_iw)?;
+        loaded.map_fx = crate::map_fx::load_for_map(path, root);
+        return Ok(loaded);
     }
-    // Black Ops II (TAff0100): load world + placed static models, material states, envMapParms, and IPAK image hashes.
-    if std::fs::File::open(path).and_then(|mut f| { use std::io::Read; let mut m = [0u8; 8]; f.read_exact(&mut m)?; Ok(m) }).is_ok_and(|m| m.starts_with(b"TAff")) {
+    // Black Ops II (`TAff0100`, `TAffu100`, `ABff0100`): load world + placed static models, material states, envMapParms, and IPAK image hashes.
+    if std::fs::File::open(path)
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut m = [0u8; 8];
+            f.read_exact(&mut m)?;
+            Ok(m)
+        })
+        .is_ok_and(|m| m.starts_with(b"TAff") || &m == b"ABff0100")
+    {
         let (data, report) = crate::zone::t6_world::map_data_of_t6_file(path, true, 0)?;
         let d = data.with_context(|| format!("the zone has no world ({} of {} assets walked)", report.assets_walked, report.assets_total))?;
         let mut ipak_dirs = Vec::new();
@@ -1012,6 +1136,7 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
         ipak_dirs.push(root.to_path_buf());
         let store = T6ImageStore::open(&ipak_dirs);
         let ipak_store = (store.archives() > 0).then(|| Arc::new(store));
+        let map_fx = crate::map_fx::load_for_map(path, root);
         return Ok(MapLoaded {
             model: d.model,
             names: d.names,
@@ -1025,25 +1150,31 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
             lights: d.lights,
             t6_atmosphere: d.atmosphere,
             world_surfaces: d.world_surfaces,
+            scene_extras: d.scene_extras,
+            map_fx,
         });
     }
     let peek = fastfile::peek(path)?;
     // Call of Duty 4, World at War, stock Modern Warfare 2, Black Ops 1 and Modern Warfare 3 zones go through the schema walker.
     if !peek.big_endian && peek.family == fastfile::Family::Iw {
+        let attach_fx = |mut loaded: MapLoaded| -> MapLoaded {
+            loaded.map_fx = crate::map_fx::load_for_map(path, root);
+            loaded
+        };
         if peek.version == 5 {
-            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::Iw3, path)?.context("the zone has no world").map(MapLoaded::from_iw);
+            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::Iw3, path)?.context("the zone has no world").map(MapLoaded::from_iw).map(attach_fx);
         }
         if peek.version == fastfile::VERSION_T4 {
-            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::T4, path)?.context("the zone has no world").map(MapLoaded::from_iw);
+            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::T4, path)?.context("the zone has no world").map(MapLoaded::from_iw).map(attach_fx);
         }
         if peek.version == stock::VERSION_IW4_PC {
-            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::Iw4, path)?.context("the zone has no world").map(MapLoaded::from_iw);
+            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::Iw4, path)?.context("the zone has no world").map(MapLoaded::from_iw).map(attach_fx);
         }
         if peek.version == fastfile::VERSION_T5 {
-            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::T5, path)?.context("the zone has no world").map(MapLoaded::from_iw);
+            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::T5, path)?.context("the zone has no world").map(MapLoaded::from_iw).map(attach_fx);
         }
         if peek.version == 1 {
-            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::Iw5, path)?.context("the zone has no world").map(MapLoaded::from_iw);
+            return crate::zone::iw_world::map_data_of_iw_file(SchemaGame::Iw5, path)?.context("the zone has no world").map(MapLoaded::from_iw).map(attach_fx);
         }
         if peek.version == crate::zone::iw6::VERSION_IW6 {
             let mut loaded = crate::zone::iw6_world::map_data_of_iw6_file(path)?
@@ -1054,6 +1185,7 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
                 root.to_path_buf(),
                 vec![path.to_path_buf()],
             )));
+            loaded.map_fx = crate::map_fx::load_for_map(path, root);
             return Ok(loaded);
         }
         if peek.version == crate::zone::iw7::VERSION_IW7 {
@@ -1065,6 +1197,7 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
                 root.to_path_buf(),
                 vec![path.to_path_buf()],
             )));
+            loaded.map_fx = crate::map_fx::load_for_map(path, root);
             return Ok(loaded);
         }
     }
@@ -1080,29 +1213,240 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
     }
     let key = zexport::find_key(root)?;
     let zone = Zone::open_shared(path, &key)?;
-    world::map_of_zone(&zone).context("the zone has no world").map(MapLoaded::simple)
+    let mut loaded = world::map_data_of_zone(&zone, Some(root))
+        .context("the zone has no world")
+        .map(MapLoaded::from_codol)?;
+    loaded.map_fx = crate::map_fx::load_for_map(path, root);
+    Ok(loaded)
+}
+
+/// Headless full-map render (world BSP + placed static models + textures + atmosphere + lights + live FX)
+/// shared between CLI `--renderworld` and automated multi-renderer smoke checks.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn render_world_headless(
+    root: &std::path::Path,
+    zone_arg: &std::path::Path,
+    size: (u32, u32),
+    backend: crate::render_scene::RenderBackend,
+    shading: Shading,
+    yaw_rad: Option<f32>,
+    pitch_rad: Option<f32>,
+    zoom: f32,
+    with_fx: bool,
+) -> Result<(u32, u32, Vec<u8>, String)> {
+    let mut zone_path = if zone_arg.is_file() {
+        zone_arg.to_path_buf()
+    } else {
+        let target = zone_arg
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        zexport::survey_files_loose(root)
+            .into_iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target))
+            })
+            .unwrap_or_else(|| zone_arg.to_path_buf())
+    };
+    if !zone_path.is_file()
+        && let Some(store) = crate::ifs::IfsStore::shared(root)
+        && let Some(stem) = zone_arg.file_stem().and_then(|s| s.to_str())
+        && let Some(extracted) = store.ensure_zone_file(stem)
+    {
+        zone_path = extracted;
+    }
+    let loaded = load_map(&zone_path, root)?;
+    let visible: Vec<bool> = loaded.names.iter().map(|n| !is_utility_material(n)).collect();
+    let frame_vis: Vec<bool> = visible
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v && (loaded.world_surfaces == 0 || i < loaded.world_surfaces))
+        .collect();
+    let bounds = framing_bounds(&loaded.model, &frame_vis).or_else(|| framing_bounds(&loaded.model, &visible));
+    let mut camera = Camera::default();
+    if let Some((lo, hi)) = bounds {
+        camera.fit(lo, hi);
+    }
+    if let Some(y) = yaw_rad {
+        camera.yaw = y;
+    }
+    if let Some(p) = pitch_rad {
+        camera.pitch = p;
+    }
+    camera.dist /= zoom.max(0.01);
+    let extent = bounds.map_or(1000.0, |(lo, hi)| {
+        ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt()
+    });
+    let atmosphere = loaded.lights.sun().map(|s| {
+        if let Some(a) = &loaded.t6_atmosphere {
+            a.to_viewer(s.direction, s.color, extent)
+        } else {
+            let p = s.color[0].max(s.color[1]).max(s.color[2]);
+            let sun_color = if p > 1e-4 {
+                [s.color[0] / p, s.color[1] / p, s.color[2] / p]
+            } else {
+                [1.0, 0.96, 0.90]
+            };
+            Atmosphere {
+                sun_dir: s.direction,
+                sun_color,
+                sky_color: [0.14, 0.26, 0.48],
+                fog_color: [0.24, 0.30, 0.38],
+                fog_start: (extent * 0.25).clamp(400.0, 2500.0),
+                fog_dist: (extent * 1.8).max(6000.0),
+                fog_opacity: 0.36,
+            }
+        }
+    });
+
+    let mut v = Viewer::headless()?;
+    v.set_backend(backend);
+    v.set_world_extras(loaded.scene_extras.clone());
+    let has_states = loaded.states.iter().any(Option::is_some);
+    let cull = if has_states { Cull::Material } else { Cull::None };
+
+    // Load referenced textures from loose IWD / IPAK / IW6 / IW7 / IFS stores.
+    let ifs_store = crate::ifs::IfsStore::shared(root);
+    let cat = {
+        let providers = if ifs_store.is_some() {
+            crate::source::discover_without_ifs(root)
+        } else {
+            crate::source::discover(root)
+        };
+        (!providers.is_empty()).then(|| crate::source::scan(providers, &crate::source::Progress::default()))
+    };
+    let mut wanted: Vec<String> = loaded
+        .textures
+        .iter()
+        .flat_map(|t| [&t.color, &t.normal, &t.spec])
+        .flatten()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    wanted.extend(
+        loaded
+            .scene_extras
+            .surfaces
+            .iter()
+            .flat_map(|e| [&e.lightmap, &e.color2])
+            .flatten()
+            .map(|n| n.to_ascii_lowercase()),
+    );
+    if with_fx
+        && let Some(fx) = &loaded.map_fx
+    {
+        wanted.extend(fx.wanted_images.iter().cloned());
+    }
+    wanted.sort();
+    wanted.dedup();
+    if let Some(ifs) = &ifs_store {
+        // Read IFS-backed textures in archive order so ifs_helper opens each archive at most once.
+        wanted.sort_by_key(|k| {
+            let clean = k.strip_prefix(',').unwrap_or(k);
+            ifs.resolve_image(clean).map_or(usize::MAX, |(a, _)| a)
+        });
+    }
+    let mut tex_loaded = 0usize;
+    for key in &wanted {
+        if v.has_texture(key) {
+            tex_loaded += 1;
+            continue;
+        }
+        let clean = key.strip_prefix(',').unwrap_or(key);
+        let img = loaded
+            .iw6_store
+            .as_ref()
+            .and_then(|s| s.tex_image(clean).ok())
+            .or_else(|| loaded.iw7_store.as_ref().and_then(|s| s.tex_image(clean).ok()))
+            .or_else(|| cat.as_ref().and_then(|c| modeltex::load_image(c, clean).ok()))
+            .or_else(|| ifs_store.as_ref().and_then(|s| s.tex_image(clean).ok()))
+            .or_else(|| {
+                let &h = loaded.image_hashes.get(clean)?;
+                loaded
+                    .ipak_store
+                    .as_ref()
+                    .and_then(|s| s.tex_image(h).ok())
+                    .or_else(|| {
+                        cat.as_ref()
+                            .and_then(|c| modeltex::load_image(c, &format!("0x{h:08x}")).ok())
+                    })
+            });
+        if let Some(img) = img {
+            v.upload_texture(key, &img);
+            tex_loaded += 1;
+        }
+    }
+
+    v.set_model(Some(&loaded.model), &loaded.textures, &loaded.states, &loaded.env);
+    v.set_atmosphere(atmosphere);
+    v.set_features(true, true);
+    let mut fx_count = 0usize;
+    let mut map_fx = loaded.map_fx;
+    if with_fx
+        && let Some(fx) = &mut map_fx
+    {
+        fx_count = fx.placements.len();
+        let batches = fx.step_and_draw(&camera, true);
+        v.set_fx(&batches);
+    }
+    let _ = v.render(size, &camera, shading, cull, false, &visible);
+    let (rw, rh, rgba) = v.read_back().context("headless readback failed")?;
+    let summary = format!(
+        "driver={} surfaces={} ({} world, {} static) tris={} tex={}/{} fx={} [{:.2} ms, {} draws, {} culled]",
+        v.active_driver_label(),
+        loaded.model.surfaces.len(),
+        loaded.world_surfaces,
+        loaded.model.surfaces.len().saturating_sub(loaded.world_surfaces),
+        loaded.model.triangle_count(),
+        tex_loaded,
+        wanted.len(),
+        fx_count,
+        v.last_render_ms(),
+        v.last_draw_calls(),
+        v.last_culled_draws(),
+    );
+    Ok((rw, rh, rgba, summary))
 }
 
 /// The editable source of a map (collision brushes, static models, entities) when the zone is a CoDOL QA / 3.19 one.
-fn load_source(path: &std::path::Path, root: &std::path::Path, terrain_base: [u8; 3]) -> (Option<MapEdit>, Option<mapscene::Layer>) {
-    let Ok(peek) = fastfile::peek(path) else { return (None, None) };
+/// Precomputes [`mapscene::layers`] on the background worker thread so the UI thread stays stutter-free.
+fn load_source(
+    path: &std::path::Path,
+    root: &std::path::Path,
+    chrome: &crate::theme::MarkerColors,
+) -> (Option<MapEdit>, Option<mapscene::Layer>, Vec<mapscene::Layer>) {
+    let Ok(peek) = fastfile::peek(path) else {
+        return (None, None, Vec::new());
+    };
     if peek.version != fastfile::VERSION_QA && peek.version != fastfile::VERSION_319 {
-        return (None, None);
+        return (None, None, Vec::new());
+    };
+    let Ok(key) = zexport::find_key(root) else {
+        return (None, None, Vec::new());
+    };
+    let Ok(document) = MapEdit::open(path, &key) else {
+        return (None, None, Vec::new());
+    };
+    let terrain = crate::zone::terrain::read(document.zone())
+        .ok()
+        .map(|t| mapscene::terrain_layer(&t, chrome.terrain_base));
+    let mut source_layers = mapscene::layers(document.source(), chrome);
+    if let Some(t) = &terrain {
+        source_layers.push(t.clone());
     }
-    let Ok(key) = zexport::find_key(root) else { return (None, None) };
-    let Ok(document) = MapEdit::open(path, &key) else { return (None, None) };
-    let terrain = crate::zone::terrain::read(document.zone()).ok().map(|t| mapscene::terrain_layer(&t, terrain_base));
-    (Some(document), terrain)
+    (Some(document), terrain, source_layers)
 }
 
 impl App {
     /// Reads the map of the zone at `path` in the background and shows it when it is ready.
-    pub(super) fn open_map(&mut self, path: PathBuf, name: String) {
+    pub(super) fn open_map(&mut self, mut path: PathBuf, name: String) {
         let Some(root) = self.root.clone() else { return };
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.mapview.active = true;
         self.mapview.title = name.clone();
+        self.mapview.last_error = None;
         self.mapview.model = None;
         self.mapview.uploaded = false;
         self.mapview.markers.clear();
@@ -1113,25 +1457,41 @@ impl App {
         self.mapview.rx = Some(rx);
         self.mapview.doc = None;
         self.mapview.validation = None;
+        self.mapview.scene_extras = Default::default();
+        self.mapview.map_fx = None;
+        self.mapview.invalidate_collision();
         log::log(format!("reading the map of {name}"));
-        let terrain_base = self.mapview.chrome.terrain_base;
+        let chrome = self.mapview.chrome.clone();
         let job = self.jobs.start(format!("Loading map {name}"));
         job.set_progress(0, 2);
         job.set_detail("world geometry");
+        let zone_stem = name
+            .strip_suffix(".ff")
+            .or_else(|| name.strip_suffix(".FF"))
+            .unwrap_or(&name)
+            .to_string();
         std::thread::spawn(move || {
             let _job = job;
             // A panic in a reader must not leave the view waiting on a channel nobody sends to: deliver it as the result.
             let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !path.is_file()
+                    && let Some(store) = crate::ifs::IfsStore::shared(&root)
+                {
+                    _job.set_detail("extracting zone from IIPS");
+                    if let Some(extracted) = store.ensure_zone_file(&zone_stem) {
+                        path = extracted;
+                    }
+                }
                 let r = load_map(&path, &root).map_err(|e| format!("{e:#}"));
                 _job.set_progress(1, 2);
-                let (source, terrain) = if r.is_ok() {
+                let (source, terrain, prebuilt_layers) = if r.is_ok() {
                     _job.set_detail("editor source & collision");
-                    load_source(&path, &root, terrain_base)
+                    load_source(&path, &root, &chrome)
                 } else {
-                    (None, None)
+                    (None, None, Vec::new())
                 };
                 _job.set_progress(2, 2);
-                (r, source, terrain)
+                (r, source, terrain, prebuilt_layers)
             }))
             .unwrap_or_else(|payload| {
                 let why = payload
@@ -1139,7 +1499,7 @@ impl App {
                     .copied()
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("no panic message");
-                (Err(format!("the map reader crashed: {why}")), None, None)
+                (Err(format!("the map reader crashed: {why}")), None, None, Vec::new())
             });
             let _ = tx.send(message);
             ctx.request_repaint();
@@ -1151,25 +1511,33 @@ impl App {
             let Some(rx) = &self.mapview.rx else { return };
             rx.try_recv()
         };
-        let (result, document, terrain) = match message {
+        let (result, document, terrain, prebuilt_layers) = match message {
             Ok(message) => message,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.mapview.rx = None;
-                log::log(format!("map {}: the reader thread ended without a result", self.mapview.title));
-                self.mapview.title = format!("{}: the map reader stopped", self.mapview.title);
+                let err = format!("{}: the map reader stopped unexpectedly", self.mapview.title);
+                log::log(&err);
+                self.mapview.last_error = Some(err.clone());
+                self.toast(super::ToastKind::Error, err);
                 return;
             }
         };
         self.mapview.rx = None;
         match result {
             Ok(loaded) => {
-                let MapLoaded { mut model, mut names, textures, states, env, image_hashes, ipak_store, iw6_store, iw7_store, lights, t6_atmosphere, world_surfaces } = loaded;
+                self.mapview.last_error = None;
+                let MapLoaded { mut model, mut names, textures, states, env, image_hashes, ipak_store, iw6_store, iw7_store, lights, t6_atmosphere, world_surfaces, scene_extras, map_fx } = loaded;
                 let static_end = names.len();
                 let has_states = states.iter().any(|s| s.is_some());
                 self.mapview.surface_tex = textures;
                 self.mapview.surface_states = states;
                 self.mapview.surface_env = env;
+                self.mapview.scene_extras = scene_extras;
+                if let Some(fx) = &map_fx {
+                    log::log(format!("map {}: {} live FX emitters ({} FX textures)", self.mapview.title, fx.placements.len(), fx.wanted_images.len()));
+                }
+                self.mapview.map_fx = map_fx;
                 self.mapview.image_hashes = Arc::new(image_hashes);
                 self.mapview.ipak_store = ipak_store;
                 self.mapview.iw6_store = iw6_store;
@@ -1220,18 +1588,15 @@ impl App {
                 // the editor layers go behind the world's surfaces (after the framing above, which only looks at the world); the point
                 // entities and static models start on, the collision solids off (they lie on top of the drawn world)
                 if let Some(doc) = &document {
-                    let mut source_layers = mapscene::layers(doc.source(), &self.mapview.chrome);
-                    if let Some(t) = terrain {
-                        source_layers.push(t);
-                    }
-                    self.mapview.terrain = source_layers.iter().find(|l| l.name == "collision: terrain").cloned();
-                    for layer in source_layers {
+                    self.mapview.terrain = terrain;
+                    for layer in prebuilt_layers {
                         let triangles = layer.surface.indices.len() / 3;
                         if triangles == 0 {
                             continue;
                         }
                         let on = layer.name.starts_with("entities") && layer.name != "entities: path nodes" || layer.name == "static models";
-                        self.mapview.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts });
+                        let part_bounds = compute_part_bounds(&layer.surface, &layer.parts);
+                        self.mapview.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts, part_bounds });
                         names.push(format!("[{}]", layer.name));
                         visible.push(on);
                         model.surfaces.push(layer.surface);
@@ -1258,47 +1623,80 @@ impl App {
                 }
             }
             Err(e) => {
-                log::log(format!("map {}: {e}", self.mapview.title));
-                self.mapview.title = format!("{}: {e}", self.mapview.title);
+                let err_msg = format!("{}: {e}", self.mapview.title);
+                log::log(format!("map {err_msg}"));
+                self.mapview.last_error = Some(err_msg.clone());
+                self.toast(super::ToastKind::Error, err_msg);
             }
         }
     }
 
-    /// Decodes the images the map's materials name (worker threads) once the viewer and either the image catalogue or BO2 IPAK store exist.
+    /// Decodes the images the map's materials name (worker threads) once the viewer and any texture source exist.
     fn request_map_textures(&mut self) {
         let Some(tx) = self.mapview.tex_tx.clone() else { return };
         let images = self.catalog.clone();
         let ipaks = self.mapview.ipak_store.clone();
         let iw6s = self.mapview.iw6_store.clone();
         let iw7s = self.mapview.iw7_store.clone();
-        if self.mapview.viewer.is_none() || (images.is_none() && ipaks.is_none() && iw6s.is_none() && iw7s.is_none()) {
+        let ifs_store = self.root.as_deref().and_then(crate::ifs::IfsStore::shared);
+        if self.mapview.viewer.is_none()
+            || (images.is_none() && ipaks.is_none() && iw6s.is_none() && iw7s.is_none() && ifs_store.is_none())
+        {
             return;
         }
         let mut wanted: Vec<String> = self.mapview.surface_tex.iter().flat_map(|t| [&t.color, &t.normal, &t.spec]).flatten().map(|n| n.to_ascii_lowercase()).collect();
+        wanted.extend(
+            self.mapview
+                .scene_extras
+                .surfaces
+                .iter()
+                .flat_map(|e| [&e.lightmap, &e.color2])
+                .flatten()
+                .map(|n| n.to_ascii_lowercase()),
+        );
+        if let Some(fx) = &self.mapview.map_fx {
+            wanted.extend(fx.wanted_images.iter().cloned());
+        }
         wanted.sort();
         wanted.dedup();
-        wanted.retain(|k| !self.mapview.tex_state.contains_key(k));
+        let has_tex = |k: &str| {
+            self.mapview.tex_state.contains_key(k)
+                || self.mapview.viewer.as_ref().is_some_and(|v| v.has_texture(k))
+        };
+        wanted.retain(|k| !has_tex(k));
         if wanted.is_empty() {
             return;
+        }
+        if let Some(ifs) = &ifs_store {
+            wanted.sort_by_key(|k| {
+                let clean = k.strip_prefix(',').unwrap_or(k);
+                ifs.resolve_image(clean).map_or(usize::MAX, |(a, _)| a)
+            });
         }
         for k in &wanted {
             self.mapview.tex_state.insert(k.clone(), Tex::Loading);
         }
         let hashes = Arc::clone(&self.mapview.image_hashes);
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8);
+        let threads = if ifs_store.is_some() {
+            // Single sequential worker keeps IFS archive opens monotonic (1 open per archive instead of helper thrashing).
+            1
+        } else {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8)
+        };
         let per = wanted.len().div_ceil(threads).max(1);
         let total_tex = wanted.len();
         let tex_job = Arc::new(self.jobs.start(format!("Decoding map textures ({total_tex})")));
         let tex_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tex_job.set_progress(0, total_tex);
         for chunk in wanted.chunks(per) {
-            let (chunk, tx, images, ipaks, iw6s, iw7s, hashes, ctx, job, done) = (
+            let (chunk, tx, images, ipaks, iw6s, iw7s, ifs_store, hashes, ctx, job, done) = (
                 chunk.to_vec(),
                 tx.clone(),
                 images.clone(),
                 ipaks.clone(),
                 iw6s.clone(),
                 iw7s.clone(),
+                ifs_store.clone(),
                 Arc::clone(&hashes),
                 self.ctx.clone(),
                 Arc::clone(&tex_job),
@@ -1321,6 +1719,11 @@ impl App {
                         }
                         if let Some(cat) = &images {
                             if let Ok(img) = modeltex::load_image(cat, clean) {
+                                return Ok(img);
+                            }
+                        }
+                        if let Some(store) = &ifs_store {
+                            if let Ok(img) = store.tex_image(clean) {
                                 return Ok(img);
                             }
                         }
@@ -1380,6 +1783,9 @@ impl App {
         }
         if !self.mapview.uploaded {
             if let Some(v) = &mut self.mapview.viewer {
+                v.set_backend(self.settings.renderer);
+                v.set_model(None, &[], &[], &[]);
+                v.set_world_extras(self.mapview.scene_extras.clone());
                 v.set_model(self.mapview.model.as_deref(), &self.mapview.surface_tex, &self.mapview.surface_states, &self.mapview.surface_env);
                 v.set_lights(self.mapview.markers.clone());
                 v.set_atmosphere(if self.mapview.use_sun { self.mapview.atmosphere } else { None });
@@ -1427,6 +1833,7 @@ impl App {
         if let Some(base) = explore_root {
             self.open_root(base);
         }
+        let mut renderer_changed = false;
         let mv = &mut self.mapview;
         ui.horizontal_wrapped(|ui| {
             ui.strong(&mv.title);
@@ -1442,6 +1849,12 @@ impl App {
                 ui.weak(format!("{state}: {} entities, {} static models, {brushes} brushes", s.entities.len(), s.models.len()))
                     .on_hover_text("The map's edit source: the collision brushes, static models and entities read from this zone.");
             }
+            renderer_changed |= viewer::renderer_dropdown_ui(
+                ui,
+                "map_renderer",
+                &mut self.settings.renderer,
+                mv.viewer.as_mut(),
+            );
             egui::ComboBox::from_id_salt("map_shading").selected_text(Shading::ALL.iter().find(|(s, _)| *s == mv.shading).map_or("", |x| x.1)).show_ui(ui, |ui| {
                 for (s, name) in Shading::ALL {
                     ui.selectable_value(&mut mv.shading, s, name);
@@ -1472,6 +1885,10 @@ impl App {
                     v.set_atmosphere(if mv.use_sun { mv.atmosphere } else { None });
                 }
             }
+            if let Some(fx) = &mv.map_fx {
+                ui.checkbox(&mut mv.show_fx, format!("FX ({})", fx.placements.len()))
+                    .on_hover_text("Simulate and render live in-map ambient particle FX (createfx + MapEnts)");
+            }
             let nf = ui.checkbox(&mut mv.use_normal, "Normal").changed();
             let sf = ui.checkbox(&mut mv.use_spec, "Spec").changed();
             if nf || sf {
@@ -1480,6 +1897,22 @@ impl App {
                 }
             }
             ui.checkbox(&mut mv.wire, "Wireframe");
+            ui.checkbox(&mut mv.show_grid, "Grid").on_hover_text("Show calibrated Z=0 reference ground grid");
+            ui.separator();
+            for (preset, label) in viewer::CameraPreset::ALL {
+                if ui.small_button(label).on_hover_text("Snap camera orientation").clicked() {
+                    preset.apply(&mut mv.camera);
+                }
+            }
+            if ui.small_button("Frame").on_hover_text("Frame selected object or map bounds (Home)").clicked() {
+                if let Some((lo, hi)) = mv.selection.and_then(|sel| mv.doc.as_ref().and_then(|d| mapscene::object_bounds(d.source(), sel, &mv.chrome))) {
+                    mv.camera.fit([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32, hi[1] as f32, hi[2] as f32]);
+                } else if let Some(m) = &mv.model {
+                    if let Some((lo, hi)) = framing_bounds(m, &mv.visible) {
+                        mv.camera.fit(lo, hi);
+                    }
+                }
+            }
             let count = |c: LightClass| mv.markers.iter().filter(|m| m.class == c).count();
             let shown = mv.markers.len() - count(LightClass::Sun);
             ui.checkbox(&mut mv.show_lights, format!("Lights ({shown})")).on_hover_text("Marks each light of the map: a diamond for omni and spot lights (a spot also shows its axis), a square for hero-only lights, an arrow towards the sun. Hover a marker for its values and reach.");
@@ -1522,10 +1955,16 @@ impl App {
                 mv.drag = None;
                 mv.layers.clear();
                 mv.terrain = None;
+                mv.map_fx = None;
+                mv.scene_extras = Default::default();
                 mv.viewer = None;
             }
             ui.weak(format!("{} · Click: select · Drag: orbit · F: fly · Esc: clear", self.settings.camera_style.hint()));
         });
+        if renderer_changed {
+            self.save_settings();
+        }
+        let mv = &mut self.mapview;
         super::mapeditor::tool_palette_strip(mv, ui);
         let ctx = ui.ctx().clone();
         if mv.cursor_locked && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !ctx.input(|i| i.focused)) {
@@ -1535,6 +1974,15 @@ impl App {
         let rect = resp.rect;
         if !mv.cursor_locked && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             mv.set_cursor_locked(&ctx, true);
+        }
+        if !mv.cursor_locked && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            if let Some((lo, hi)) = mv.selection.and_then(|sel| mv.doc.as_ref().and_then(|d| mapscene::object_bounds(d.source(), sel, &mv.chrome))) {
+                mv.camera.fit([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32, hi[1] as f32, hi[2] as f32]);
+            } else if let Some(m) = &mv.model {
+                if let Some((lo, hi)) = framing_bounds(m, &mv.visible) {
+                    mv.camera.fit(lo, hi);
+                }
+            }
         }
         if !mv.cursor_locked {
             let gizmo = mv.gizmo(rect, size);
@@ -1684,7 +2132,18 @@ impl App {
         let view = LightView { show: mv.show_lights, mask: mv.light_mask, highlight };
         let tex = match &mut mv.viewer {
             Some(v) if mv.model.is_some() => {
+                v.set_backend(self.settings.renderer);
+                if mv.show_fx
+                    && let Some(fx) = &mut mv.map_fx
+                {
+                    let batches = fx.step_and_draw(&mv.camera, false);
+                    v.set_fx(&batches);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else {
+                    v.set_fx(&[]);
+                }
                 v.set_light_view(view);
+                v.set_grid(mv.show_grid, 64.0, 2048.0);
                 v.render(size, &mv.camera, mv.shading, mv.cull, mv.wire, &mv.visible)
             }
             _ => None,
@@ -1695,12 +2154,16 @@ impl App {
                 if !mv.cursor_locked {
                     let project = |p: [f32; 3]| mv.camera.project(p, size).map(|q| Pos2::new(rect.min.x + q[0], rect.min.y + q[1]));
                     let markers = &self.theme.markers;
+                    let tcols = &self.theme.colors;
+                    let col_accent = crate::app::extras::col3(tcols.accent);
+                    let col_warn = crate::app::extras::col3(tcols.warning);
+                    let col_ok = crate::app::extras::col3(tcols.success);
                     let painter = ui.painter();
 
                     // Rapier collision debug wireframe overlay
                     if mv.editor.show_collision_debug {
                         if let Some(world) = mv.collision_cache.as_ref() {
-                            let stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(80, 220, 255, 110));
+                            let stroke = egui::Stroke::new(1.0, col_accent.gamma_multiply(0.45));
                             for &(a, b) in world.debug_wireframe_lines().iter().take(4800) {
                                 if let (Some(pa), Some(pb)) = (project(a.into()), project(b.into())) {
                                     painter.line_segment([pa, pb], stroke);
@@ -1712,22 +2175,24 @@ impl App {
                     // Live target <-> targetname wiring lines for selected entity
                     if let (Some(Object::Entity(ent_idx)), Some(doc)) = (mv.selection, mv.doc.as_ref()) {
                         let source = doc.source();
-                        let wiring = crate::zone::spatial::TargetWiring::build(&source.entities);
+                        let wiring = mv
+                            .wiring_cache
+                            .get_or_insert_with(|| crate::zone::spatial::TargetWiring::build(&source.entities));
                         if let Some(src_pos) = source.entities.get(ent_idx).and_then(crate::zone::spatial::parse_origin) {
                             if let Some(ps) = project(src_pos.into()) {
                                 if let Some(outs) = wiring.outgoing.get(&ent_idx) {
-                                    let stroke = egui::Stroke::new(2.0, Color32::from_rgb(255, 200, 60));
+                                    let stroke = egui::Stroke::new(2.0, col_warn);
                                     for &dst in outs {
                                         if let Some(dp) = source.entities.get(dst).and_then(crate::zone::spatial::parse_origin) {
                                             if let Some(pd) = project(dp.into()) {
                                                 painter.line_segment([ps, pd], stroke);
-                                                painter.circle_filled(pd, 4.0, Color32::from_rgb(255, 200, 60));
+                                                painter.circle_filled(pd, 4.0, col_warn);
                                             }
                                         }
                                     }
                                 }
                                 if let Some(incs) = wiring.incoming.get(&ent_idx) {
-                                    let stroke = egui::Stroke::new(1.5, Color32::from_rgb(90, 210, 255));
+                                    let stroke = egui::Stroke::new(1.5, col_accent);
                                     for &src in incs {
                                         if let Some(sp) = source.entities.get(src).and_then(crate::zone::spatial::parse_origin) {
                                             if let Some(p_in) = project(sp.into()) {
@@ -1744,8 +2209,10 @@ impl App {
                     if mv.editor.volume_filters.show_pathnodes {
                         if let Some(doc) = mv.doc.as_ref() {
                             if mv.editor.nav_summary.is_some() {
-                                let g = crate::zone::spatial::NavGraph::from_entities(&doc.source().entities, 256.0);
-                                let edge_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 240, 140, 110));
+                                let g = mv.nav_cache.get_or_insert_with(|| {
+                                    crate::zone::spatial::NavGraph::from_entities(&doc.source().entities, 256.0)
+                                });
+                                let edge_stroke = egui::Stroke::new(1.0, col_ok.gamma_multiply(0.45));
                                 for (u, node) in g.nodes.iter().enumerate() {
                                     let Some(pu) = project(node.origin.into()) else { continue };
                                     for &(v, _) in &node.neighbors {
@@ -1760,7 +2227,7 @@ impl App {
                                     let s = mv.editor.nav_start.unwrap_or(0).min(g.nodes.len() - 1);
                                     let e = mv.editor.nav_goal.unwrap_or(g.nodes.len() - 1).min(g.nodes.len() - 1);
                                     if let Some((path, _)) = g.a_star(s, e) {
-                                        let path_stroke = egui::Stroke::new(3.0, Color32::from_rgb(80, 255, 120));
+                                        let path_stroke = egui::Stroke::new(3.0, col_ok);
                                         for w in path.windows(2) {
                                             if let (Some(pa), Some(pb)) = (project(g.nodes[w[0]].origin.into()), project(g.nodes[w[1]].origin.into())) {
                                                 painter.line_segment([pa, pb], path_stroke);
@@ -1778,8 +2245,8 @@ impl App {
                         for tgt in &pv.targets {
                             let cur = pv.current_origin(tgt);
                             if let (Some(pb), Some(pc)) = (project(tgt.base_origin.into()), project(cur.into())) {
-                                painter.line_segment([pb, pc], egui::Stroke::new(2.0, Color32::from_rgb(255, 140, 40)));
-                                painter.circle_filled(pc, 6.0, Color32::from_rgb(255, 140, 40));
+                                painter.line_segment([pb, pc], egui::Stroke::new(2.0, col_warn));
+                                painter.circle_filled(pc, 6.0, col_warn);
                             }
                         }
                     }
@@ -1790,10 +2257,25 @@ impl App {
                         for em in &mv.editor.audio_preview.emitters {
                             if let Some(p) = project(em.origin.into()) {
                                 let gain = em.attenuation(cam_pos, mv.editor.audio_preview.falloff);
-                                let alpha = (60.0 + gain * 195.0) as u8;
-                                painter.circle_stroke(p, 5.0 + gain * 6.0, egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(120, 180, 255, alpha)));
+                                painter.circle_stroke(p, 5.0 + gain * 6.0, egui::Stroke::new(1.5, col_accent.gamma_multiply(0.25 + gain * 0.75)));
                             }
                         }
+                    }
+
+                    // Shared 3D orientation triad gizmo & subtle render stats badge.
+                    viewer::draw_orientation_triad(painter, rect, &mv.camera, markers);
+                    if let Some(v) = &mv.viewer {
+                        let stats = format!(
+                            "{} · {:.1} ms · {} draws",
+                            v.active_backend().code().to_uppercase(),
+                            v.last_render_ms(),
+                            v.last_draw_calls()
+                        );
+                        let galley = painter.layout_no_wrap(stats, egui::FontId::monospace(10.0), crate::app::extras::col(tcols.weak_text));
+                        let at = Pos2::new(rect.left() + 8.0, rect.top() + 8.0);
+                        let bg = crate::app::extras::col(tcols.panel_fill).gamma_multiply(0.78);
+                        painter.rect_filled(Rect::from_min_size(at - egui::vec2(4.0, 2.0), galley.size() + egui::vec2(8.0, 4.0)), 4.0, bg);
+                        painter.galley(at, galley, crate::app::extras::col(tcols.weak_text));
                     }
 
                     if let Some(selection) = mv.selection {
@@ -1844,8 +2326,22 @@ impl App {
             None => {
                 let colors = &self.theme.colors;
                 ui.painter().rect_filled(rect, 0.0, crate::app::extras::rgb(self.theme.markers.viewport_bg));
-                let msg = if mv.viewer.is_none() { "The GPU renderer is not available" } else if mv.rx.is_some() { "reading the map…" } else { "no map" };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(16.0), crate::app::extras::col(colors.weak_text));
+                let (msg, col) = if mv.viewer.is_none() {
+                    ("The GPU renderer is not available", crate::app::extras::col(colors.error))
+                } else if mv.rx.is_some() {
+                    ("Loading map…", crate::app::extras::col(colors.weak_text))
+                } else if let Some(err) = mv.last_error.as_deref() {
+                    (err, crate::app::extras::col(colors.error))
+                } else {
+                    ("Select a map zone on the left to view it in 3D.", crate::app::extras::col(colors.weak_text))
+                };
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(15.0),
+                    col,
+                );
             }
         }
     }
@@ -1942,5 +2438,18 @@ mod tests {
         assert_eq!(selection_from_spec("static:9", Some(&source)), None);
         assert_eq!(selection_from_spec("brush:1:4", Some(&source)), None);
         assert_eq!(selection_from_spec("nonsense", Some(&source)), None);
+    }
+
+    #[test]
+    fn ray_aabb_hits_and_misses_cleanly() {
+        let lo = [10.0, -5.0, -5.0];
+        let hi = [20.0, 5.0, 5.0];
+        // Ray along +X from origin hits near face at t = 10.
+        let t = ray_aabb([0.0, 0.0, 0.0], [1.0, f32::INFINITY, f32::INFINITY], lo, hi);
+        assert!((t.unwrap() - 10.0).abs() < 1e-4);
+        // Ray pointing away misses.
+        assert!(ray_aabb([0.0, 0.0, 0.0], [-1.0, f32::INFINITY, f32::INFINITY], lo, hi).is_none());
+        // Ray offset in Y misses.
+        assert!(ray_aabb([0.0, 50.0, 0.0], [1.0, f32::INFINITY, f32::INFINITY], lo, hi).is_none());
     }
 }

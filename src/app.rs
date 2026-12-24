@@ -24,11 +24,13 @@ mod effecttab;
 pub(crate) mod jobs;
 mod mapeditor;
 mod mapview;
+pub use mapview::render_world_headless;
 mod materialtab;
 mod menubar;
 mod palette;
 mod projectui;
 mod soundtab;
+mod weapon_inspector;
 mod weapontab;
 mod welcome;
 mod workflow;
@@ -218,6 +220,9 @@ fn spawn_workers(ctx: egui::Context, queue: Arc<JobQueue>, tx: Sender<ThumbResul
     }
 }
 
+/// Maximum number of decoded image thumbnails kept resident as GPU textures at once.
+const MAX_THUMBS: usize = 512;
+
 enum Thumb {
     Ready(TextureHandle),
     Failed,
@@ -342,6 +347,7 @@ fn mode_id(m: Mode) -> u8 {
 
 struct ScanState {
     progress: Arc<Progress>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     rx: Receiver<Catalog>,
 }
 
@@ -432,7 +438,8 @@ struct App {
     visible: Vec<usize>,
     formats_seen: Vec<Format>,
     selected: Option<usize>,
-    thumbs: HashMap<usize, Thumb>,
+    thumbs: HashMap<usize, (u64, Thumb)>,
+    thumb_tick: u64,
     queue: Arc<JobQueue>,
     thumb_rx: Receiver<ThumbResult>,
     preview: Preview,
@@ -544,6 +551,7 @@ impl App {
             formats_seen: Vec::new(),
             selected: None,
             thumbs: HashMap::new(),
+            thumb_tick: 0,
             queue,
             thumb_rx,
             preview: Preview::new(),
@@ -598,6 +606,11 @@ impl App {
                 app.settings = Settings::load(&p);
             }
             app.games.load_cache();
+        }
+        if let Ok(r) = crate::config::env_var("RENDERER")
+            && let Some(backend) = crate::render_scene::RenderBackend::from_code(&r)
+        {
+            app.settings.renderer = backend;
         }
         // the last tab, then the TAB hook (for screenshots), then ATLAS_UI below
         app.tab = app.settings.last_tab;
@@ -673,6 +686,10 @@ impl App {
     }
 
     fn open_root(&mut self, root: PathBuf) {
+        if let Some(prev) = self.scan.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        crate::zone::clear_zone_cache();
         self.scope = OpenScope::Game;
         crate::log::log(format!("opening {}", root.display()));
         self.settings.add_recent(&root);
@@ -696,21 +713,26 @@ impl App {
         self.preview = Preview::new();
         self.queue.replace(Vec::new());
         let progress = Arc::new(Progress::default());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = channel();
         let p = Arc::clone(&progress);
+        let c = Arc::clone(&cancel);
         let ctx = self.ctx.clone();
         let scan_root = root.clone();
         let job = self.jobs.start(format!("Scanning {}", root.display()));
         std::thread::spawn(move || {
             let _job = job;
             let providers = source::discover(&scan_root);
-            let cat = source::scan(providers, &p);
-            let _ = tx.send(cat);
+            let cat = source::scan_cancellable_cached(&scan_root, providers, &p, &c);
+            if !c.load(Ordering::Relaxed) {
+                let _ = crate::zone_cache::enforce_budget(crate::zone_cache::DEFAULT_MAX_CACHE_BYTES);
+                let _ = tx.send(cat);
+            }
             ctx.request_repaint();
         });
         self.status = format!("Scanning {} …", root.display());
         self.root = Some(root);
-        self.scan = Some(ScanState { progress, rx });
+        self.scan = Some(ScanState { progress, cancel, rx });
     }
 
     /// Opens a single `.ff` fastfile immediately without scanning the full game install.
@@ -734,11 +756,14 @@ impl App {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none / offline".into())
         ));
+        if let Some(prev) = self.scan.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        crate::zone::clear_zone_cache();
         self.scope = OpenScope::Fastfile {
             zone: zone.clone(),
             base_root,
         };
-        self.scan = None;
         self.catalog = None;
         self.thumbs.clear();
         self.selected = None;
@@ -752,6 +777,69 @@ impl App {
         self.tab = TabId::Maps;
         self.status = format!("Zone: {name} (fastfile mode — full-game scan skipped)");
         self.open_map(zone, name);
+    }
+
+    fn loading_game_ui(&mut self, ui: &mut egui::Ui) {
+        let colors = self.theme.colors.clone();
+        let (done, total) = match &self.scan {
+            Some(s) => (
+                s.progress.done.load(Ordering::Relaxed),
+                s.progress.total.load(Ordering::Relaxed),
+            ),
+            None => return,
+        };
+        let folder_name = self
+            .root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Game".to_string());
+        let mut cancel = false;
+
+        ui.vertical_centered(|ui| {
+            let top_pad = (ui.available_height() * 0.36).clamp(32.0, 220.0);
+            ui.add_space(top_pad);
+            let card_w = ui.available_width().min(360.0);
+            egui::Frame::new()
+                .fill(extras::col(colors.panel_fill))
+                .stroke(egui::Stroke::new(1.0, extras::col(colors.text).gamma_multiply(0.14)))
+                .corner_radius(8)
+                .inner_margin(20)
+                .show(ui, |ui| {
+                    ui.set_width((card_w - 40.0).max(220.0));
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.strong(format!("Loading {folder_name}"));
+                    });
+                    ui.add_space(12.0);
+                    let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    let bar = egui::ProgressBar::new(frac)
+                        .desired_width(ui.available_width())
+                        .animate(total == 0);
+                    ui.add(if total > 0 { bar.show_percentage() } else { bar });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if total > 0 {
+                            ui.weak(format!("{done} / {total}"));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+        if cancel {
+            if let Some(prev) = self.scan.take() {
+                prev.cancel.store(true, Ordering::Relaxed);
+            }
+            crate::zone::clear_zone_cache();
+            self.catalog = None;
+            self.root = None;
+            self.status.clear();
+        }
     }
 
     fn poll_scan(&mut self) {
@@ -779,6 +867,29 @@ impl App {
                 self.models.set_images(Some(Arc::clone(&cat)));
                 self.catalog = Some(cat);
                 self.scan = None;
+                // Only auto-load background weapon/model metadata right away when warm on-disk caches already
+                // exist or the user is actively viewing those tabs, avoiding an uncached multi-GB disk stampede.
+                if self.scope == OpenScope::Game {
+                    let has_model_cache = self
+                        .root
+                        .as_deref()
+                        .and_then(|r| crate::zone_cache::cache_file("zone-models", r))
+                        .is_some_and(|p| p.is_file());
+                    let has_weapon_cache = self
+                        .root
+                        .as_deref()
+                        .and_then(|r| crate::zone_cache::cache_file("zone-weapons", r))
+                        .is_some_and(|p| p.is_file());
+                    if (has_model_cache
+                        || matches!(self.tab, TabId::Models | TabId::Animations | TabId::Materials))
+                        && self.models.can_scan_zone_models()
+                    {
+                        self.models.start_zone_scan();
+                    }
+                    if has_weapon_cache || self.tab == TabId::Weapons {
+                        self.start_weapon_scan();
+                    }
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -801,7 +912,17 @@ impl App {
                 )),
                 None => Thumb::Failed,
             };
-            self.thumbs.insert(r.entry, t);
+            self.thumb_tick = self.thumb_tick.wrapping_add(1);
+            self.thumbs.insert(r.entry, (self.thumb_tick, t));
+        }
+        // Enforce bounded VRAM footprint for thumbnails (evict oldest entries when over MAX_THUMBS).
+        if self.thumbs.len() > MAX_THUMBS {
+            let excess = self.thumbs.len() - MAX_THUMBS;
+            let mut ages: Vec<(u64, usize)> = self.thumbs.iter().map(|(&k, &(tick, _))| (tick, k)).collect();
+            ages.select_nth_unstable_by_key(excess, |&(t, _)| t);
+            for &(_, k) in &ages[..excess] {
+                self.thumbs.remove(&k);
+            }
         }
     }
 
@@ -1331,14 +1452,18 @@ This version's layout is not yet checked against real files here." }
                                 }
                             }
                         }
-                        match self.thumbs.get(&ei) {
-                            Some(Thumb::Ready(t)) => {
+                        self.thumb_tick = self.thumb_tick.wrapping_add(1);
+                        let tick = self.thumb_tick;
+                        match self.thumbs.get_mut(&ei) {
+                            Some((last, Thumb::Ready(t))) => {
+                                *last = tick;
                                 let s = t.size_vec2();
                                 // never drawn larger than it was made: small images stay small and sharp
                                 let fit = Rect::from_center_size(img_rect.center(), s.min(Vec2::splat(thumb)));
                                 painter.image(t.id(), fit, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                             }
-                            Some(Thumb::Failed) => {
+                            Some((last, Thumb::Failed)) => {
+                                *last = tick;
                                 painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(28.0), extras::col(colors.placeholder));
                             }
                             None => {
@@ -1972,26 +2097,39 @@ impl eframe::App for App {
         } else {
         match self.tab {
             TabId::Images => {
-                if layout.details_open {
-                    let panel = if layout.details_side == crate::settings::Side::Left { egui::Panel::left("details") } else { egui::Panel::right("details") };
-                    let shown = panel.resizable(true).default_size(layout.details_width).show(ui, |ui| fixed_panel_ui(ui, |ui| self.details(ui)));
-                    let width = shown.response.rect.width();
-                    if (width - self.settings.layout.details_width).abs() > 0.5 {
-                        self.settings.layout.details_width = width.clamp(crate::settings::DETAILS_WIDTH_RANGE.0, crate::settings::DETAILS_WIDTH_RANGE.1);
-                        self.layout_edited = true;
+                if self.scope == OpenScope::Game && self.catalog.is_none() && self.scan.is_some() {
+                    egui::CentralPanel::default().show(ui, |ui| self.loading_game_ui(ui));
+                } else {
+                    if layout.details_open {
+                        let panel = if layout.details_side == crate::settings::Side::Left { egui::Panel::left("details") } else { egui::Panel::right("details") };
+                        let shown = panel.resizable(true).default_size(layout.details_width).show(ui, |ui| fixed_panel_ui(ui, |ui| self.details(ui)));
+                        let width = shown.response.rect.width();
+                        if (width - self.settings.layout.details_width).abs() > 0.5 {
+                            self.settings.layout.details_width = width.clamp(crate::settings::DETAILS_WIDTH_RANGE.0, crate::settings::DETAILS_WIDTH_RANGE.1);
+                            self.layout_edited = true;
+                        }
                     }
+                    egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
                 }
-                egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
             }
             TabId::Models => {
                 self.models.camera_style = self.settings.camera_style;
+                self.models.renderer = self.settings.renderer;
                 self.models.list = self.settings.list_prefs(TabId::Models).clone();
                 self.models.focus_search = std::mem::take(&mut self.focus_search);
                 let state = self.wgpu_state.clone();
                 self.models.ui(ui, state.as_ref());
+                let mut save = false;
+                if self.models.renderer != self.settings.renderer {
+                    self.settings.renderer = self.models.renderer;
+                    save = true;
+                }
                 if self.models.list != *self.settings.list_prefs(TabId::Models) {
                     let list = self.models.list.clone();
                     self.settings.lists.insert(TabId::Models, list);
+                    save = true;
+                }
+                if save {
                     self.save_settings();
                 }
             }

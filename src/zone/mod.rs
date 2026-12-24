@@ -1,5 +1,6 @@
 //! CoDOL zone images: the container (`fastfile`), the directory (this file) and the stream replay.
 
+pub mod cursor;
 pub mod addon;
 pub mod audit;
 pub mod backend;
@@ -19,7 +20,6 @@ pub mod convert_iw5;
 pub mod convert_model;
 pub mod convert_nx1;
 pub mod convert_sound;
-pub mod convert_walk;
 pub mod convert_world;
 pub mod convert_zone;
 pub mod const_zone;
@@ -64,7 +64,6 @@ pub mod t6_rebuild;
 pub mod t6_write;
 pub mod t6_world;
 pub mod nx1;
-pub mod nx1_walk;
 pub mod newtitles;
 pub mod schema_walk;
 pub mod world;
@@ -76,7 +75,13 @@ use anyhow::{Context, Result, bail};
 
 /// Total inflated bytes the shared zone cache keeps alive for reuse across `Zone::open_shared`
 /// and `schema_walk::ZoneImage::open_shared`.
-const ZONE_CACHE_BUDGET: usize = 768 << 20;
+const ZONE_CACHE_BUDGET: usize = 256 << 20;
+
+/// Drops all inflated zones currently held in the in-memory shared cache.
+pub fn clear_zone_cache() {
+    let mut c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    c.clear();
+}
 
 enum SharedZone {
     Codol(std::sync::Arc<Zone>),
@@ -141,11 +146,11 @@ pub(crate) fn open_schema_shared(game: schema_walk::Game, path: &std::path::Path
 }
 
 pub fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    cursor::le_u32(b, o).unwrap_or(0)
 }
 
 pub fn u16_at(b: &[u8], o: usize) -> u32 {
-    u16::from_le_bytes([b[o], b[o + 1]]) as u32
+    u32::from(cursor::le_u16(b, o).unwrap_or(0))
 }
 
 /// One directory entry.

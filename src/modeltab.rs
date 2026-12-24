@@ -82,6 +82,8 @@ pub struct ModelTab {
     index: Option<Arc<ModelIndex>>,
     /// How the mouse moves the camera (set from the settings every frame).
     pub camera_style: viewer::CameraStyle,
+    /// Preferred 3D rendering backend (synced with `Settings::renderer`).
+    pub renderer: crate::render_scene::RenderBackend,
     index_status: String,
     index_jobs: usize,
     index_progress: Arc<(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>,
@@ -148,6 +150,7 @@ impl ModelTab {
             ctx: None,
             index: None,
             camera_style: Default::default(),
+            renderer: Default::default(),
             index_status: String::new(),
             index_jobs: 0,
             index_progress: Arc::new(Default::default()),
@@ -413,23 +416,45 @@ impl ModelTab {
 
     /// Starts decoding every image the current model needs that is not on the GPU yet.
     fn request_textures(&mut self) {
-        let (Some(images), Some(viewer)) = (self.images.clone(), self.viewer.as_ref()) else { return };
-        let wanted: Vec<String> = self.surface_tex.iter().flat_map(|t| [&t.color, &t.normal, &t.spec]).flatten().cloned().collect();
-        for name in wanted {
-            let key = name.to_ascii_lowercase();
-            if self.tex_state.contains_key(&key) || viewer.has_texture(&key) {
-                continue;
-            }
-            self.tex_state.insert(key.clone(), TexState::Loading);
-            let (tx, ctx, images) = (self.tex_tx.clone(), self.ctx.clone(), Arc::clone(&images));
-            std::thread::spawn(move || {
-                let r = modeltex::load_image(&images, &key).map_err(|e| format!("{e:#}"));
-                let _ = tx.send((key, r));
-                if let Some(ctx) = ctx {
-                    ctx.request_repaint();
-                }
+        let Some(viewer) = self.viewer.as_ref() else { return };
+        let images = self.images.clone();
+        let ifs_store = self.root.as_deref().and_then(crate::ifs::IfsStore::shared);
+        if images.is_none() && ifs_store.is_none() {
+            return;
+        }
+        let mut wanted: Vec<String> = self
+            .surface_tex
+            .iter()
+            .flat_map(|t| [&t.color, &t.normal, &t.spec])
+            .flatten()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        wanted.retain(|k| !self.tex_state.contains_key(k) && !viewer.has_texture(k));
+        if wanted.is_empty() {
+            return;
+        }
+        if let Some(ifs) = &ifs_store {
+            wanted.sort_by_key(|k| {
+                let clean = k.strip_prefix(',').unwrap_or(k);
+                ifs.resolve_image(clean).map_or(usize::MAX, |(a, _)| a)
             });
         }
+        for key in &wanted {
+            self.tex_state.insert(key.clone(), TexState::Loading);
+        }
+        let (tx, ctx) = (self.tex_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            for key in wanted {
+                let r = modeltex::load_image_or_ifs(images.as_deref(), ifs_store.as_deref(), &key)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send((key, r));
+                if let Some(ctx) = &ctx {
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     pub fn has_model(&self) -> bool {
@@ -1060,6 +1085,7 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
 
     fn view(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            viewer::renderer_dropdown_ui(ui, "model_renderer", &mut self.renderer, self.viewer.as_mut());
             egui::ComboBox::from_id_salt("shading").selected_text(Shading::ALL.iter().find(|(s, _)| *s == self.shading).map_or("", |x| x.1)).show_ui(ui, |ui| {
                 for (s, name) in Shading::ALL {
                     ui.selectable_value(&mut self.shading, s, name);
@@ -1084,6 +1110,7 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
         let rect = resp.rect;
         viewer::camera_input(ui, &resp, rect.height(), &mut self.camera, self.camera_style, 1.0);
         if let Some(v) = &mut self.viewer {
+            v.set_backend(self.renderer);
             v.set_features(self.use_normal, self.use_spec);
         }
         let tex = match &mut self.viewer {

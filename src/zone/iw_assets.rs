@@ -165,6 +165,8 @@ pub struct WeaponBundle {
     pub sound_aliases: Vec<(String, String)>,
     pub effects: Vec<(String, String)>,
     pub materials: Vec<(String, String)>,
+    /// Raw weapon definition bytes (4,124 B for CoDOL v461, 3,624 B for QA, 1,784 B for IW4).
+    pub record: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -190,11 +192,11 @@ fn push_role_unique(list: &mut Vec<(String, String)>, role: &str, val: String) {
     }
 }
 
-pub(crate) fn read_material_for_fx(v: &View, hdr: u32, images: &HashMap<u32, String>) -> Option<ExportMaterial> {
+pub(crate) fn read_material_for_fx(v: &View<'_, '_>, hdr: u32, images: &HashMap<u32, String>) -> Option<ExportMaterial> {
     read_material(v, hdr, images)
 }
 
-fn read_material(v: &View, hdr: u32, images: &HashMap<u32, String>) -> Option<ExportMaterial> {
+fn read_material(v: &View<'_, '_>, hdr: u32, images: &HashMap<u32, String>) -> Option<ExportMaterial> {
     let name_ptr = v.ptr(hdr + v.member("Material", "info")?)?;
     let name = v.cstr(name_ptr)?.trim_start_matches(',').to_string();
     if name.is_empty() {
@@ -324,7 +326,7 @@ fn read_material(v: &View, hdr: u32, images: &HashMap<u32, String>) -> Option<Ex
     Some(mat)
 }
 
-fn read_xsurface(game: Game, v: &View, s: u32, name: String, mat_slot: usize) -> Option<Part> {
+fn read_xsurface(game: Game, v: &View<'_, '_>, s: u32, name: String, mat_slot: usize) -> Option<Part> {
     let vert_count = v.u16(s + v.member("XSurface", "vertCount")?)? as usize;
     let tri_count = v.u16(s + v.member("XSurface", "triCount")?)? as usize;
     let rigid_count = if game == Game::T5 {
@@ -397,7 +399,7 @@ fn read_xsurface(game: Game, v: &View, s: u32, name: String, mat_slot: usize) ->
     })
 }
 
-fn read_xmodel(game: Game, v: &View, hdr: u32, zone: &str, materials: &HashMap<u32, ExportMaterial>) -> Option<ExtractedModel> {
+fn read_xmodel(game: Game, v: &View<'_, '_>, hdr: u32, zone: &str, materials: &HashMap<u32, ExportMaterial>) -> Option<ExtractedModel> {
     let m = |n: &str| v.member("XModel", n);
     let name = v.cstr(v.ptr(hdr + m("name")?)?)?;
     if name.is_empty() {
@@ -521,7 +523,7 @@ fn read_xmodel(game: Game, v: &View, hdr: u32, zone: &str, materials: &HashMap<u
     Some(model)
 }
 
-fn read_xanim(game: Game, v: &View, hdr: u32, strings: &[String]) -> Option<RawAnim> {
+fn read_xanim(game: Game, v: &View<'_, '_>, hdr: u32, strings: &[String]) -> Option<RawAnim> {
     let m = |n: &str| v.member("XAnimParts", n);
     let u16f = |n: &str| v.u16(hdr + m(n)?);
     let name = v.cstr(v.ptr(hdr + m("name")?)?)?;
@@ -646,7 +648,7 @@ fn read_xanim(game: Game, v: &View, hdr: u32, strings: &[String]) -> Option<RawA
     Some(raw)
 }
 
-fn read_sound_aliases(game: Game, v: &View, hdr: u32, zone: &str, loaded_sounds: &HashMap<u32, String>, out: &mut Vec<SoundAliasDef>) {
+fn read_sound_aliases(game: Game, v: &View<'_, '_>, hdr: u32, zone: &str, loaded_sounds: &HashMap<u32, String>, out: &mut Vec<SoundAliasDef>) {
     let Some(head_off) = v.member("snd_alias_list_t", "head") else { return };
     let Some(count_off) = v.member("snd_alias_list_t", "count") else { return };
     let Some(head) = v.ptr(hdr + head_off).filter(|&p| p != 0) else { return };
@@ -734,7 +736,7 @@ fn read_sound_aliases(game: Game, v: &View, hdr: u32, zone: &str, loaded_sounds:
     }
 }
 
-fn read_asset_name_at(v: &View, slot: u32, names_by_id: &HashMap<u32, String>) -> Option<String> {
+fn read_asset_name_at(v: &View<'_, '_>, slot: u32, names_by_id: &HashMap<u32, String>) -> Option<String> {
     if let Some(id) = v.asset_id_at_slot(slot) {
         if let Some(n) = names_by_id.get(&id) {
             return Some(n.clone());
@@ -746,7 +748,7 @@ fn read_asset_name_at(v: &View, slot: u32, names_by_id: &HashMap<u32, String>) -
 
 fn read_weapon(
     game: Game,
-    v: &View,
+    v: &View<'_, '_>,
     hdr: u32,
     zone: &str,
     strings: &[String],
@@ -782,6 +784,19 @@ fn read_weapon(
         game: game.name().to_string(),
         ..Default::default()
     };
+    // Capture the packed 1,784-byte IW4 weapon record (WeaponCompleteDef[116] + WeaponDef[1668])
+    // matching `tools/data/weapon_fields.tsv` so WeaponStats decodes real RPM, ADS, recoil & timing.
+    if game == Game::Iw4
+        && let (Some(comp_sz), Some(def_sz)) = (v.struct_size("WeaponCompleteDef"), v.struct_size("WeaponDef"))
+        && (comp_sz as usize) == 116
+        && (def_sz as usize) == 1668
+        && let (Some(cb), Some(db)) = (v.bytes(hdr, 116), v.bytes(def_hdr, 1668))
+    {
+        let mut rec = Vec::with_capacity(1784);
+        rec.extend_from_slice(cb);
+        rec.extend_from_slice(db);
+        b.record = rec;
+    }
 
     // Models on WeaponDef
     if let Some(gun_off) = v.member("WeaponDef", "gunXModel") {
@@ -1001,7 +1016,7 @@ pub fn read_zone_materials(game: Game, path: &Path) -> Result<Vec<crate::modelin
 pub fn read_zone_materials_image(game: Game, zone: &ZoneImage) -> Vec<crate::modelindex::Material> {
     let mut images: HashMap<u32, String> = HashMap::new();
     let mut out: Vec<crate::modelindex::Material> = Vec::new();
-    let mut hook = |v: &View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         if ty == "GfxImage" {
             if let Some(off) = v.member("GfxImage", "name") {
                 if let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p)) {
@@ -1020,7 +1035,7 @@ pub fn read_zone_materials_image(game: Game, zone: &ZoneImage) -> Vec<crate::mod
     out
 }
 
-fn read_material_full(v: &View, hdr: u32, images: &HashMap<u32, String>) -> Option<crate::modelindex::Material> {
+fn read_material_full(v: &View<'_, '_>, hdr: u32, images: &HashMap<u32, String>) -> Option<crate::modelindex::Material> {
     let base = read_material(v, hdr, images)?;
     let mut textures = Vec::new();
     let tex_count = v.member("Material", "textureCount").and_then(|o| v.u8(hdr + o)).unwrap_or(0) as u32;
@@ -1056,14 +1071,47 @@ fn read_material_full(v: &View, hdr: u32, images: &HashMap<u32, String>) -> Opti
     })
 }
 
+/// Controls how much work [`read_zone_mode`] performs while walking a zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Decodes full models (vertices/indices/weights), animations (tracks), materials, sounds, and weapons.
+    Full,
+    /// Skips heavy mesh/animation/material-state decoding and bypasses `ZONE_CACHE` for fast batch metadata scans.
+    MetadataOnly,
+}
+
 /// Reads models, animations, sound aliases, and weapons from an IW3, IW4, or IW5 fastfile.
 pub fn read_zone(game: Game, path: &Path) -> Result<ZoneAssets> {
+    read_zone_mode(game, path, ReadMode::Full)
+}
+
+/// Reads a zone with explicit [`ReadMode`]. `MetadataOnly` bypasses `ZONE_CACHE` and skips heavy
+/// vertex/track/state decoding while preserving identical weapons, sound aliases, and name maps.
+pub fn read_zone_mode(game: Game, path: &Path, mode: ReadMode) -> Result<ZoneAssets> {
+    let mut scratch = Vec::new();
+    read_zone_mode_buf(game, path, mode, &mut scratch)
+}
+
+/// Like [`read_zone_mode`], reusing `raw_buf` across files in worker pools to minimize allocator churn.
+pub fn read_zone_mode_buf(game: Game, path: &Path, mode: ReadMode, raw_buf: &mut Vec<u8>) -> Result<ZoneAssets> {
     let zone_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let image = ZoneImage::open_shared(game, path)?;
-    Ok(read_zone_image(game, &image, &zone_name))
+    match mode {
+        ReadMode::Full => {
+            let image = ZoneImage::open_shared(game, path)?;
+            Ok(read_zone_image_mode(game, &image, &zone_name, mode))
+        }
+        ReadMode::MetadataOnly => {
+            let image = ZoneImage::open_uncached_buf(game, path, raw_buf)?;
+            Ok(read_zone_image_mode(game, &image, &zone_name, mode))
+        }
+    }
 }
 
 pub fn read_zone_image(game: Game, zone: &ZoneImage, zone_name: &str) -> ZoneAssets {
+    read_zone_image_mode(game, zone, zone_name, ReadMode::Full)
+}
+
+pub fn read_zone_image_mode(game: Game, zone: &ZoneImage, zone_name: &str, mode: ReadMode) -> ZoneAssets {
     let mut out = ZoneAssets::default();
     let mut images: HashMap<u32, String> = HashMap::new();
     let mut materials: HashMap<u32, ExportMaterial> = HashMap::new();
@@ -1071,18 +1119,29 @@ pub fn read_zone_image(game: Game, zone: &ZoneImage, zone_name: &str) -> ZoneAss
     let mut model_names: HashMap<u32, String> = HashMap::new();
     let mut effect_names: HashMap<u32, String> = HashMap::new();
     let mut loaded_sounds: HashMap<u32, String> = HashMap::new();
+    let mut cached_strings: Option<Vec<String>> = None;
+    let meta_only = mode == ReadMode::MetadataOnly;
 
-    let mut hook = |v: &View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         match ty {
-            "GfxImage" => {
-                if let Some(off) = v.member("GfxImage", "name") {
-                    if let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p)) {
-                        images.insert(id, n);
-                    }
+            "GfxImage" if !meta_only => {
+                if let Some(off) = v.member("GfxImage", "name")
+                    && let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p))
+                {
+                    images.insert(id, n);
                 }
             }
             "Material" => {
-                if let Some(m) = read_material(v, hdr, &images) {
+                if meta_only {
+                    if let Some(info_off) = v.member("Material", "info")
+                        && let Some(n) = v.ptr(hdr + info_off).and_then(|p| v.cstr(p))
+                    {
+                        let clean = n.trim_start_matches(',');
+                        if !clean.is_empty() {
+                            material_names.insert(id, clean.to_string());
+                        }
+                    }
+                } else if let Some(m) = read_material(v, hdr, &images) {
                     material_names.insert(id, m.name.clone());
                     materials.insert(id, m);
                 }
@@ -1093,21 +1152,27 @@ pub fn read_zone_image(game: Game, zone: &ZoneImage, zone_name: &str) -> ZoneAss
                 }
             }
             "LoadedSound" => {
-                if let Some(off) = v.member("LoadedSound", "name") {
-                    if let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p)) {
-                        loaded_sounds.insert(id, n);
-                    }
+                if let Some(off) = v.member("LoadedSound", "name")
+                    && let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p))
+                {
+                    loaded_sounds.insert(id, n);
                 }
             }
             "XModel" => {
-                if let Some(m) = read_xmodel(game, v, hdr, zone_name, &materials) {
+                if meta_only {
+                    if let Some(off) = v.member("XModel", "name")
+                        && let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p))
+                    {
+                        model_names.insert(id, n);
+                    }
+                } else if let Some(m) = read_xmodel(game, v, hdr, zone_name, &materials) {
                     model_names.insert(id, m.name.clone());
                     out.models.push(m);
                 }
             }
-            "XAnimParts" => {
-                let strings = v.script_strings();
-                if let Some(raw) = read_xanim(game, v, hdr, &strings) {
+            "XAnimParts" if !meta_only => {
+                let strings = cached_strings.get_or_insert_with(|| v.script_strings());
+                if let Some(raw) = read_xanim(game, v, hdr, strings) {
                     let bone_count = raw.bone_names.len();
                     let name = raw.name.clone();
                     let anim = raw.decode().map_err(|e| format!("{e:#}"));
@@ -1118,20 +1183,20 @@ pub fn read_zone_image(game: Game, zone: &ZoneImage, zone_name: &str) -> ZoneAss
                 read_sound_aliases(game, v, hdr, zone_name, &loaded_sounds, &mut out.sound_aliases);
             }
             "WeaponDef" if matches!(game, Game::Iw3 | Game::T4) => {
-                let strings = v.script_strings();
-                if let Some(w) = read_weapon(game, v, hdr, zone_name, &strings, &model_names, &material_names, &effect_names) {
+                let strings = cached_strings.get_or_insert_with(|| v.script_strings());
+                if let Some(w) = read_weapon(game, v, hdr, zone_name, strings, &model_names, &material_names, &effect_names) {
                     out.weapons.push(w);
                 }
             }
             "WeaponVariantDef" if game == Game::T5 => {
-                let strings = v.script_strings();
-                if let Some(w) = read_weapon(game, v, hdr, zone_name, &strings, &model_names, &material_names, &effect_names) {
+                let strings = cached_strings.get_or_insert_with(|| v.script_strings());
+                if let Some(w) = read_weapon(game, v, hdr, zone_name, strings, &model_names, &material_names, &effect_names) {
                     out.weapons.push(w);
                 }
             }
             "WeaponCompleteDef" if matches!(game, Game::Iw4 | Game::Iw5) => {
-                let strings = v.script_strings();
-                if let Some(w) = read_weapon(game, v, hdr, zone_name, &strings, &model_names, &material_names, &effect_names) {
+                let strings = cached_strings.get_or_insert_with(|| v.script_strings());
+                if let Some(w) = read_weapon(game, v, hdr, zone_name, strings, &model_names, &material_names, &effect_names) {
                     out.weapons.push(w);
                 }
             }
@@ -1168,7 +1233,7 @@ fn be_f32(b: &[u8]) -> f32 {
     f32::from_bits(be_u32(b))
 }
 
-fn read_nx1_material(v: &super::nx1_walk::View, hdr: u32, images: &HashMap<u32, String>) -> Option<(ExportMaterial, Vec<crate::modelindex::Texture>)> {
+fn read_nx1_material(v: &super::schema_walk::View<'_, '_>, hdr: u32, images: &HashMap<u32, String>) -> Option<(ExportMaterial, Vec<crate::modelindex::Texture>)> {
     let name_ptr = v.ptr(hdr + v.member("Material", "info")?)?;
     let name = v.cstr(name_ptr)?.trim_start_matches(',').to_string();
     if name.is_empty() {
@@ -1284,7 +1349,7 @@ fn read_nx1_material(v: &super::nx1_walk::View, hdr: u32, images: &HashMap<u32, 
     Some((mat, raw_textures))
 }
 
-fn read_nx1_xsurface(v: &super::nx1_walk::View, s: u32, name: String, mat_slot: usize) -> Option<Part> {
+fn read_nx1_xsurface(v: &super::schema_walk::View<'_, '_>, s: u32, name: String, mat_slot: usize) -> Option<Part> {
     use super::t6_models::{half_to_f32, unpack_unit_vec};
     let vert_count = v.u16(s + v.member("XSurface", "vertCount")?)? as usize;
     let tri_count = v.u16(s + v.member("XSurface", "triCount")?)? as usize;
@@ -1369,7 +1434,7 @@ fn read_nx1_xsurface(v: &super::nx1_walk::View, s: u32, name: String, mat_slot: 
     })
 }
 
-fn read_nx1_xmodel(v: &super::nx1_walk::View, hdr: u32, zone: &str, materials: &HashMap<u32, ExportMaterial>) -> Option<ExtractedModel> {
+fn read_nx1_xmodel(v: &super::schema_walk::View<'_, '_>, hdr: u32, zone: &str, materials: &HashMap<u32, ExportMaterial>) -> Option<ExtractedModel> {
     let m = |n: &str| v.member("XModel", n);
     let name = v.cstr(v.ptr(hdr + m("name")?)?)?;
     if name.is_empty() {
@@ -1465,7 +1530,7 @@ fn read_nx1_xmodel(v: &super::nx1_walk::View, hdr: u32, zone: &str, materials: &
     Some(model)
 }
 
-fn read_nx1_xanim(v: &super::nx1_walk::View, hdr: u32, strings: &[String]) -> Option<RawAnim> {
+fn read_nx1_xanim(v: &super::schema_walk::View<'_, '_>, hdr: u32, strings: &[String]) -> Option<RawAnim> {
     let m = |n: &str| v.member("XAnimParts", n);
     let u16f = |n: &str| v.u16(hdr + m(n)?);
     let name = v.cstr(v.ptr(hdr + m("name")?)?)?;
@@ -1621,7 +1686,7 @@ fn read_nx1_xanim(v: &super::nx1_walk::View, hdr: u32, strings: &[String]) -> Op
 }
 
 fn read_nx1_weapon(
-    v: &super::nx1_walk::View,
+    v: &super::schema_walk::View<'_, '_>,
     hdr: u32,
     zone: &str,
     strings: &[String],
@@ -1718,7 +1783,7 @@ pub fn read_nx1_zone(path: &Path) -> Result<ZoneAssets> {
     let raw = std::fs::read(path)?;
     let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let zone_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let zone = super::nx1_walk::ZoneImage::open(super::nx1_walk::Game::Nx1, &stem, &raw)?;
+    let zone = super::schema_walk::ZoneImage::open(super::schema_walk::Game::Nx1, &stem, &raw)?;
 
     let mut out = ZoneAssets::default();
     let mut images: HashMap<u32, String> = HashMap::new();
@@ -1728,7 +1793,7 @@ pub fn read_nx1_zone(path: &Path) -> Result<ZoneAssets> {
     let mut effect_names: HashMap<u32, String> = HashMap::new();
     let mut loaded_sounds: HashMap<u32, String> = HashMap::new();
 
-    let mut hook = |v: &super::nx1_walk::View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &super::schema_walk::View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         match ty {
             "GfxImage" => {
                 if let Some(off) = v.member("GfxImage", "name") {
@@ -1820,7 +1885,7 @@ pub fn read_nx1_zone(path: &Path) -> Result<ZoneAssets> {
             _ => {}
         }
     };
-    let report = super::nx1_walk::walk_with(super::nx1_walk::Game::Nx1, &zone, Some(&mut hook));
+    let report = super::schema_walk::walk_with(super::schema_walk::Game::Nx1, &zone, Some(&mut hook));
     if let Some(fail) = report.failure {
         out.walk_failure = Some(format!("asset {} ({}) at {:#x}: {}", fail.asset_index, fail.ty, fail.offset, fail.reason));
     }
@@ -1831,10 +1896,10 @@ pub fn read_nx1_zone(path: &Path) -> Result<ZoneAssets> {
 pub fn read_nx1_materials(path: &Path) -> Result<Vec<crate::modelindex::Material>> {
     let raw = std::fs::read(path)?;
     let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let zone = super::nx1_walk::ZoneImage::open(super::nx1_walk::Game::Nx1, &stem, &raw)?;
+    let zone = super::schema_walk::ZoneImage::open(super::schema_walk::Game::Nx1, &stem, &raw)?;
     let mut images: HashMap<u32, String> = HashMap::new();
     let mut out = Vec::new();
-    let mut hook = |v: &super::nx1_walk::View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &super::schema_walk::View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         if ty == "GfxImage" {
             if let Some(off) = v.member("GfxImage", "name") {
                 if let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p)) {
@@ -1853,7 +1918,7 @@ pub fn read_nx1_materials(path: &Path) -> Result<Vec<crate::modelindex::Material
             }
         }
     };
-    let _ = super::nx1_walk::walk_with(super::nx1_walk::Game::Nx1, &zone, Some(&mut hook));
+    let _ = super::schema_walk::walk_with(super::schema_walk::Game::Nx1, &zone, Some(&mut hook));
     Ok(out)
 }
 
@@ -1862,9 +1927,9 @@ pub fn read_nx1_sounds(path: &Path) -> Result<Vec<crate::sound::Sound>> {
     let raw = std::fs::read(path)?;
     let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let zname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let zone = super::nx1_walk::ZoneImage::open(super::nx1_walk::Game::Nx1, &stem, &raw)?;
+    let zone = super::schema_walk::ZoneImage::open(super::schema_walk::Game::Nx1, &stem, &raw)?;
     let mut out = Vec::new();
-    let mut hook = |v: &super::nx1_walk::View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &super::schema_walk::View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         if ty != "LoadedSound" {
             return;
         }
@@ -1896,7 +1961,7 @@ pub fn read_nx1_sounds(path: &Path) -> Result<Vec<crate::sound::Sound>> {
             data,
         });
     };
-    let _ = super::nx1_walk::walk_with(super::nx1_walk::Game::Nx1, &zone, Some(&mut hook));
+    let _ = super::schema_walk::walk_with(super::schema_walk::Game::Nx1, &zone, Some(&mut hook));
     Ok(out)
 }
 
@@ -1976,7 +2041,7 @@ pub fn read_inline_images(game: Game, path: &Path) -> Result<Vec<InlineZoneImage
     let zone = ZoneImage::open_shared(game, path)?;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         if ty != "GfxImage" {
             return;
         }
@@ -2038,10 +2103,10 @@ pub fn read_nx1_inline_images(path: &Path) -> Result<Vec<InlineZoneImage>> {
     use crate::iwi::Format;
     let raw = std::fs::read(path)?;
     let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let zone = super::nx1_walk::ZoneImage::open(super::nx1_walk::Game::Nx1, &stem, &raw)?;
+    let zone = super::schema_walk::ZoneImage::open(super::schema_walk::Game::Nx1, &stem, &raw)?;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut hook = |v: &super::nx1_walk::View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &super::schema_walk::View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         if ty != "GfxImage" {
             return;
         }
@@ -2095,7 +2160,7 @@ pub fn read_nx1_inline_images(path: &Path) -> Result<Vec<InlineZoneImage>> {
         seen.insert(clean.clone());
         out.push(InlineZoneImage { name: clean, iwi_bytes });
     };
-    let _ = super::nx1_walk::walk_with(super::nx1_walk::Game::Nx1, &zone, Some(&mut hook));
+    let _ = super::schema_walk::walk_with(super::schema_walk::Game::Nx1, &zone, Some(&mut hook));
     Ok(out)
 }
 
@@ -2148,6 +2213,24 @@ mod tests {
                 assert_eq!(lvl.width, h.width);
                 assert_eq!(lvl.height, h.height);
             }
+        }
+    }
+
+    #[test]
+    fn metadata_only_matches_full_weapons_and_skips_heavy_decoding() {
+        let path = Path::new(r"d:\Games\mw2_game_files\zone\english\mp_rust.ff");
+        if !path.is_file() {
+            return;
+        }
+        let img = ZoneImage::open_uncached(Game::Iw4, path).unwrap();
+        let full = read_zone_image_mode(Game::Iw4, &img, "mp_rust.ff", ReadMode::Full);
+        let meta = read_zone_image_mode(Game::Iw4, &img, "mp_rust.ff", ReadMode::MetadataOnly);
+        assert!(meta.models.is_empty());
+        assert!(meta.anims.is_empty());
+        assert_eq!(meta.weapons.len(), full.weapons.len());
+        assert_eq!(meta.sound_aliases.len(), full.sound_aliases.len());
+        if let Some(w) = meta.weapons.first() {
+            assert_eq!(w.record.len(), crate::weapon_def::WeaponLayout::SIZE_IW4);
         }
     }
 }

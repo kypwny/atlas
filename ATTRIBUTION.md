@@ -26,6 +26,7 @@ property of their owners. Not affiliated with Tencent, Activision or Treyarch.
 - **Black Ops II Sound Studio** by master131 (MIT): the Black Ops II `.sabs`/`.sabl` sound bank layout (`src/sab.rs`).
 - **Saluki** by echo000 and dest1yo (https://github.com/echo000/saluki-releases): the feature set that the search words, image export options, material export, model units and bake, export marks and camera controls follow. Its README and guide were read only.
 - **IW4 Studio / IW4 Radiant** by Jacob Schroeder (MIT, https://github.com/jacob-schroeder/IW4Studio): the interaction design of the map editor — one undo step per gesture, screen-space picking of placed objects, translate handles, and the staged save. No code copied.
+- **DXVK / `dxvk-native`** by Philip Rebohle, Joshua Ashton, and contributors (zlib, https://github.com/doitsujin/dxvk): on Linux and non-Windows platforms, `src/d3d9.rs` and `src/d3d11.rs` dynamically load an installed `libdxvk_d3d9.so` / `libdxvk_d3d11.so` at runtime via `Direct3DCreate9Ex` / `D3D11CreateDevice` to translate Direct3D 9 and Direct3D 11 rendering to Vulkan. No DXVK code or binaries are bundled.
 - **phil81334**'s WaW tool family (GPL-3.0): the idea and feature set of the image browser. No code copied.
 - Tom_Bmx XmodelUtils (closed): its strings were read to cross-check the XMODEL_EXPORT layout. It was never run.
 

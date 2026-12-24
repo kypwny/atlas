@@ -33,6 +33,10 @@ usage:
                                                       materials and textures; --format picks glTF (glb), OBJ+MTL, XMODEL_EXPORT (xe), XANIM_EXPORT (xa), SEModel (se), SEAnim (sa), Cast (cast)
   atlas --exportweapon GAME_OR_ZONE WEAPON|PATTERN OUT_DIR [--preset cast|bo3|oat|all] [--format ...] [--img-format png|tga|tiff|dds] [--normal none|opengl|directx] [--normal-mode auto|slope|standard] [--pack-textures raw|split|pbr] [--with-hands MODEL] [--unit inches|cm|m] [--scale S] [--bake] [--gdt] [--all-lods] [--list]
                                                       export a complete weapon bundle (models, animations with notetracks, textures, sound aliases & audio, weapon.json, optional .gdt)
+  atlas --weaponinfo GAME_OR_ZONE WEAPON [--json]     decode typed CoDOL v461/QA/IW4 weapon stats (timing, RPM, reloads, ADS, recoil, headshake, dependencies)
+  atlas --cache info|prune|clear [GAME_FOLDER] [--json]  inspect, LRU-prune, or clear Atlas metadata caches and extracted .ff scratch files
+  atlas --renderweapon GAME_OR_ZONE WEAPON OUT.png [--bg range|studio|dark] [--ads 0..1] [--size WxH]
+                                                      headless Vulkan render of a weapon backdrop/viewmodel with real ADS FOV interpolation
   atlas --buildanims GAME_FOLDER OUT.tsv [NAME_FILTER]   replay the zones and write the animation index (anim lines)
   atlas --animcheck GAME_FOLDER           replay the zones and decode every animation, report failures
   atlas --animframe GAME_FOLDER MODEL ANIMS.tsv ANIM FRAME[,FRAME...] OUT.png --index MODEL_INDEX.tsv [--yaw D] [--pitch D] [--size WxH]
@@ -42,6 +46,8 @@ usage:
   atlas --modelcheck GAME_FOLDER          parse every streamed model, report problems
   atlas --rendermap GAME_FOLDER ZONE.ff OUT.png [--layers all|none|brush,static,..] [--world] [--size WxH] [--shading lit|color|normals|surfaces] [--yaw D] [--pitch D] [--zoom F] [--wire]
                                           the editor layers of a map (collision brushes, static model boxes, entity markers), rendered without a window
+  atlas --renderworld GAME_FOLDER ZONE.ff OUT.png [--renderer d3d9|d3d11|wgpu] [--size WxH] [--shading textured|lit|normals|color|surfaces] [--yaw D] [--pitch D] [--zoom F] [--no-fx]
+                                          headless game-client render of any supported CoD map (world BSP, static models, lightmaps, dynamic lights, sky & live FX)
   atlas --rendermodel GAME_FOLDER NAME OUT.png [--size WxH] [--shading lit|normals|uv|uvcolor|color|surfaces]
                 [--cull none|back|front] [--wire] [--yaw DEG] [--pitch DEG] [--no-normal] [--no-spec] [--index MODEL_INDEX.tsv]
                                                       render a model without a window (textured when an index is given)
@@ -50,7 +56,7 @@ usage:
   atlas --buildindex GAME_FOLDER OUT.tsv  find the key and zones in a game folder and write the model index
   atlas --dumpshaders KEY OUT_DIR ZONE.ff...  write every inline shader program as a file
   atlas --roundtrip GAME_FOLDER           read and rewrite every image, compare with the originals
-  atlas --convertzone SRC.ff --to iw3|iw4|iw5|codol [GAME_FOLDER] OUT.ff   convert a zone between games of the Infinity Ward family through stock IW4 (`--convertzone check SRC.ff --to GAME` writes nothing)
+  atlas --convertzone SRC.ff --to iw3|iw4|iw5|codol|codol-qa [GAME_FOLDER] OUT.ff   convert a zone between games of the Infinity Ward family through stock IW4 (codol defaults to 3.19 / v461; `--convertzone check SRC.ff --to GAME` writes nothing)
   atlas --convertzone MW2_ZONE.ff GAME_FOLDER OUT.ff   MW2 to Call of Duty Online (the original form)
   atlas --exportmap SRC.ff --to iw3|iw4|iw5|codol OUT_DIR [--name MAP] [--signed] [--game-folder FOLDER] [--no-const] [--dry-run] [--force]
                                                       convert a map zone to the game and write a package under OUT_DIR in the layout that game loads custom maps from,
@@ -91,6 +97,7 @@ usage:
 /// The program is built for the Windows GUI subsystem, so starting it from Explorer opens only its window. A command-line run
 /// (any argument) attaches to the console of the terminal that started it, so the commands still print there.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "Win32 AttachConsole/SetStdHandle FFI so CLI flags print in a GUI-subsystem binary")]
 fn attach_parent_console() {
     use std::ffi::c_void;
     unsafe extern "system" {
@@ -99,6 +106,7 @@ fn attach_parent_console() {
         fn SetStdHandle(which: u32, handle: isize) -> i32;
         fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
     }
+    // SAFETY: Win32 console attach/open calls use a NUL-terminated UTF-16 `CONOUT$` device name and check every returned handle.
     unsafe {
         if AttachConsole(u32::MAX) == 0 {
             return; // started without a console (a pipe or a file is already wired up, or there is nowhere to print)
@@ -135,6 +143,10 @@ fn main() -> Result<()> {
         Some("--ipak") => ipak_cmd(&args[1..]),
         Some("--exportmodel") => exportmodel(&args[1..]),
         Some("--exportweapon") => exportweapon(&args[1..]),
+        Some("--weaponinfo") => weaponinfo(&args[1..]),
+        Some("--cache") => cache_cmd(&args[1..]),
+        Some("--renderweapon") => renderweapon(&args[1..]),
+        Some("--renderworld") => renderworld(&args[1..]),
         Some("--buildanims") => {
             let (root, out) = (path_arg(&args, 1)?, path_arg(&args, 2)?);
             let progress = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -485,7 +497,6 @@ fn main() -> Result<()> {
         Some("--t6buildzone") => zone::t6_files::command_buildzone(&args[1..]),
         Some("--t6walk") => zone::schema_walk::command(Some(zone::schema_walk::Game::T6), &args[1..]),
         Some("--nx1info") => zone::nx1::command(&args[1..]),
-        Some("--zonewalk") if args.get(1).is_some_and(|g| g.eq_ignore_ascii_case("nx1")) => zone::nx1_walk::command(Some(zone::nx1_walk::Game::Nx1), &args[2..]),
         Some("--zonewalk") if args.get(1).is_some_and(|g| g.eq_ignore_ascii_case("iw6")) => zone::iw6_walk::command(&args[2..]),
         Some("--zonewalk") if args.get(1).is_some_and(|g| g.eq_ignore_ascii_case("iw7")) => zone::iw7_walk::command(&args[2..]),
         Some("--zonewalk") => zone::schema_walk::command(None, &args[1..]),
@@ -926,6 +937,208 @@ fn exportweapon(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn weaponinfo(args: &[String]) -> Result<()> {
+    use atlas::export::weapon;
+    use atlas::weapon_def::{WeaponAttrCategory, WeaponLayout, WeaponStats};
+    let root = path_arg(args, 0)?;
+    let query = args.get(1).context("weapon name required")?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let cat = weapon::collect_weapons(&root, None)?;
+    let w = cat
+        .weapons
+        .iter()
+        .find(|w| w.name.eq_ignore_ascii_case(query))
+        .or_else(|| cat.weapons.iter().find(|w| w.name.to_ascii_lowercase().contains(&query.to_ascii_lowercase())))
+        .with_context(|| format!("weapon {query:?} not found in {} ({} weapons)", root.display(), cat.weapons.len()))?;
+    let stats = if w.record.is_empty() {
+        cat.stats_by_weapon
+            .get(&w.name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        WeaponStats::decode(&w.record)
+    };
+    if as_json {
+        let obj = serde_json::json!({
+            "name": w.name,
+            "display_name": cat.display_text(&w.display_name),
+            "zone": w.zone,
+            "game": w.game,
+            "viewmodels": w.viewmodels,
+            "worldmodels": w.worldmodels,
+            "hand_model": w.hand_model,
+            "anims": w.anims.iter().map(|a| serde_json::json!({"slot": a.slot, "anim": a.anim_name})).collect::<Vec<_>>(),
+            "hide_tags": w.hide_tags,
+            "sound_aliases": w.sound_aliases.len(),
+            "effects": w.effects.len(),
+            "materials": w.materials.len(),
+            "record_bytes": w.record.len(),
+            "stats": stats.to_json(),
+        });
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else {
+        println!("weapon: {} ({})", w.name, cat.display_text(&w.display_name));
+        println!("zone: {} | layout: {} ({} B)", w.zone, stats.layout.map_or("none", WeaponLayout::label), w.record.len());
+        println!("models: vm={} wm={} hands={:?}", w.viewmodels.len(), w.worldmodels.len(), w.hand_model);
+        println!("deps: {} anims, {} sounds, {} fx, {} mats", w.anims.len(), w.sound_aliases.len(), w.effects.len(), w.materials.len());
+        if let Some(rpm) = stats.rpm() {
+            println!("rpm: {rpm:.0} | clip: {:?} | reload: {:?} ms | ads: {:?} ms | fov: {:?}", stats.clip_size, stats.reload_time_ms, stats.ads_in_ms, stats.ads_zoom_fov);
+        }
+        for cat_kind in WeaponAttrCategory::ALL {
+            let count = stats.attrs.iter().filter(|a| a.category == cat_kind).count();
+            if count > 0 {
+                println!("  {}: {} field(s)", cat_kind.label(), count);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cache_cmd(args: &[String]) -> Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("info");
+    let as_json = args.iter().any(|a| a == "--json");
+    let game_arg = args.iter().skip(1).find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let manifest = game_arg.as_deref().map(atlas::install_index::discover_install);
+    let (freed_meta, freed_scratch) = match sub {
+        "info" => (0u64, 0u64),
+        "prune" => atlas::zone_cache::enforce_all_budgets(),
+        "clear" => atlas::zone_cache::clear_all(),
+        other => bail!("unknown --cache subcommand {other:?} (expected info|prune|clear)"),
+    };
+    let st = atlas::zone_cache::detailed_stats();
+    if as_json {
+        let obj = serde_json::json!({
+            "action": sub,
+            "cache_dir": st.cache_dir.as_ref().map(|p| p.display().to_string()),
+            "metadata_files": st.metadata.files,
+            "metadata_bytes": st.metadata.total_bytes,
+            "scratch_files": st.scratch.files,
+            "scratch_bytes": st.scratch.total_bytes,
+            "total_bytes": st.total_bytes(),
+            "freed_metadata_bytes": freed_meta,
+            "freed_scratch_bytes": freed_scratch,
+            "manifest": manifest.as_ref().map(atlas::install_index::GameManifest::to_json),
+        });
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else {
+        println!(
+            "cache dir: {}",
+            st.cache_dir.as_ref().map_or_else(|| "none".into(), |p| p.display().to_string())
+        );
+        println!(
+            "metadata: {} file(s), {:.2} MiB (budget {:.0} MiB)",
+            st.metadata.files,
+            st.metadata.total_bytes as f64 / 1_048_576.0,
+            atlas::zone_cache::DEFAULT_MAX_CACHE_BYTES as f64 / 1_048_576.0
+        );
+        println!(
+            "scratch (codol-zones): {} file(s), {:.2} MiB (budget {:.0} MiB)",
+            st.scratch.files,
+            st.scratch.total_bytes as f64 / 1_048_576.0,
+            atlas::zone_cache::DEFAULT_MAX_SCRATCH_BYTES as f64 / 1_048_576.0
+        );
+        if sub != "info" {
+            println!(
+                "freed: {:.2} MiB metadata, {:.2} MiB scratch",
+                freed_meta as f64 / 1_048_576.0,
+                freed_scratch as f64 / 1_048_576.0
+            );
+        }
+        if let Some(m) = &manifest {
+            println!(
+                "install: {} | target={:?} | loose_ff={} ifs_ff={} iwd={} sabs={} pak={}",
+                m.root.display(),
+                m.detected_target,
+                m.loose_zones.len(),
+                m.ifs_zone_count,
+                m.iwd_count,
+                m.sabs_count,
+                m.pak_count
+            );
+        }
+    }
+    Ok(())
+}
+
+fn renderweapon(args: &[String]) -> Result<()> {
+    use atlas::export::weapon;
+    use atlas::weapon_def::{WeaponBackdrop, WeaponSim, WeaponStats, generate_weapon_backdrop};
+    let root = path_arg(args, 0)?;
+    let query = args.get(1).context("weapon name required")?;
+    let out = path_arg(args, 2)?;
+    let mut bg = WeaponBackdrop::RangeGridRoom;
+    let mut ads = 0.0f32;
+    let mut size = (1280u32, 720u32);
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bg" => {
+                i += 1;
+                bg = WeaponBackdrop::from_code(args.get(i).context("--bg value")?)?;
+            }
+            "--ads" => {
+                i += 1;
+                ads = args.get(i).context("--ads value")?.parse::<f32>()?.clamp(0.0, 1.0);
+            }
+            "--size" => {
+                i += 1;
+                let spec = args.get(i).context("--size WxH")?;
+                let (w, h) = spec.split_once('x').context("expected WxH")?;
+                size = (w.parse()?, h.parse()?);
+            }
+            other => bail!("unknown flag {other}"),
+        }
+        i += 1;
+    }
+    let cat = weapon::collect_weapons(&root, None)?;
+    let w = cat
+        .weapons
+        .iter()
+        .find(|w| w.name.eq_ignore_ascii_case(query))
+        .with_context(|| format!("weapon {query:?} not found in {}", root.display()))?;
+    let stats = if w.record.is_empty() {
+        cat.stats_by_weapon
+            .get(&w.name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        WeaponStats::decode(&w.record)
+    };
+    let mut sim = WeaponSim::default();
+    sim.ads_blend = ads;
+    sim.ads_target = ads;
+    let fov = sim.current_fov(65.0, &stats);
+    let (bg_model, bg_tex) = generate_weapon_backdrop(bg).unwrap_or_else(|| {
+        (model::Model { name: "empty".into(), surfaces: Vec::new() }, Vec::new())
+    });
+    let mut v = viewer::Viewer::headless()?;
+    v.set_fov_deg(fov);
+    v.set_studio_sky(match bg {
+        WeaponBackdrop::StudioCyclorama => Some(([0.16, 0.18, 0.22], [0.08, 0.09, 0.11])),
+        WeaponBackdrop::RangeGridRoom => Some(([0.10, 0.12, 0.15], [0.06, 0.07, 0.09])),
+        WeaponBackdrop::ClearDark => None,
+    });
+    v.set_grid(bg == WeaponBackdrop::ClearDark, 16.0, 256.0);
+    // Authentic first-person POV camera at origin looking straight downrange (+X).
+    let cam = viewer::Camera {
+        yaw: std::f32::consts::PI,
+        pitch: 0.0,
+        dist: 24.0,
+        target: glam::Vec3::new(24.0, 0.0, 0.0),
+        radius: 600.0,
+    };
+    v.set_model(Some(&bg_model), &bg_tex, &[], &[]);
+    let vis = vec![true; bg_model.surfaces.len()];
+    v.render(size, &cam, viewer::Shading::VertexColor, viewer::Cull::None, false, &vis);
+    let (rw, rh, rgba) = v.read_back().context("GPU readback failed")?;
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    image::save_buffer(&out, &rgba, rw, rh, image::ColorType::Rgba8)?;
+    println!("rendered {} ({}, ads={ads:.2}, fov={fov:.1}°) -> {} [{rw}x{rh}, {:.1} ms, {} draws]", w.name, bg.code(), out.display(), v.last_render_ms(), v.last_draw_calls());
+    Ok(())
+}
+
 fn animframe(args: &[String]) -> Result<()> {
     use atlas::anim::RawAnim;
     use std::io::{BufRead, BufReader};
@@ -1317,6 +1530,75 @@ fn rendermodel(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn renderworld(args: &[String]) -> Result<()> {
+    let (Some(root), Some(zone_name), Some(out)) = (args.first(), args.get(1), args.get(2)) else {
+        bail!("{USAGE}")
+    };
+    let mut size = (1280u32, 720u32);
+    let mut shading = viewer::Shading::Textured;
+    let mut backend = std::env::var("ATLAS_RENDERER")
+        .ok()
+        .and_then(|s| atlas::render_scene::RenderBackend::from_code(&s))
+        .unwrap_or_default();
+    let (mut yaw, mut pitch, mut zoom, mut with_fx) = (None::<f32>, None::<f32>, 1.0f32, true);
+    let mut i = 3;
+    while i < args.len() {
+        let opt = args[i].as_str();
+        let mut val = || -> Result<String> {
+            i += 1;
+            args.get(i).cloned().context("option needs a value")
+        };
+        match opt {
+            "--renderer" => {
+                let s = val()?;
+                backend = atlas::render_scene::RenderBackend::from_code(&s)
+                    .with_context(|| format!("unknown renderer {s:?} (expected d3d9, d3d11 or wgpu)"))?;
+            }
+            "--size" => {
+                let v = val()?;
+                let (w, h) = v.split_once('x').context("--size WxH")?;
+                size = (w.parse()?, h.parse()?);
+            }
+            "--shading" => {
+                shading = match val()?.as_str() {
+                    "textured" => viewer::Shading::Textured,
+                    "lit" => viewer::Shading::Lit,
+                    "normals" => viewer::Shading::Normals,
+                    "color" => viewer::Shading::VertexColor,
+                    "surfaces" => viewer::Shading::Surfaces,
+                    o => bail!("unknown shading {o}"),
+                };
+            }
+            "--yaw" => yaw = Some(val()?.parse::<f32>()?.to_radians()),
+            "--pitch" => pitch = Some(val()?.parse::<f32>()?.to_radians()),
+            "--zoom" => zoom = val()?.parse()?,
+            "--no-fx" => with_fx = false,
+            o => bail!("unknown option {o}"),
+        }
+        i += 1;
+    }
+    let out_path = PathBuf::from(out);
+    let (w, h, rgba, summary) = app::render_world_headless(
+        &PathBuf::from(root),
+        &PathBuf::from(zone_name),
+        size,
+        backend,
+        shading,
+        yaw,
+        pitch,
+        zoom,
+        with_fx,
+    )?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    image::save_buffer(&out_path, &rgba, w, h, image::ColorType::Rgba8)?;
+    println!("{zone_name} -> {} [{w}x{h}] {summary}", out_path.display());
+    Ok(())
+}
+
 /// `atlas --rendermap GAME_FOLDER ZONE.ff OUT.png [--layers all|none|a,b] [--world] [--size WxH] [--shading ..] [--yaw D] [--pitch D] [--zoom F] [--wire]`:
 /// the editor layers of a map (collision brushes, static model boxes, entity markers) rendered without a window. `--layers` takes
 /// substrings of the layer names (`brush`, `static`, `spawns`, ..); the world surfaces are drawn only with `--world`.
@@ -1364,14 +1646,24 @@ fn rendermap(args: &[String]) -> Result<()> {
     let z = zone::Zone::open(&path, &key)?;
     let zone_name = &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let src = zone::mapsrc::read(&z, zone_name)?;
-    let mut model = zone::world::model_of_zone(&z).map(|m| m.0).unwrap_or(model::Model { name: zone_name.clone(), surfaces: Vec::new() });
+    let (mut model, mat_names) = zone::world::model_of_zone(&z)
+        .map(|m| (m.0, m.1))
+        .unwrap_or_else(|| (model::Model { name: zone_name.clone(), surfaces: Vec::new() }, Vec::new()));
     let world_surfaces = model.surfaces.len();
     let marker_colors = atlas::theme::MarkerColors::default();
     let mut layers = zone::mapscene::layers(&src, &marker_colors);
     if let Ok(t) = zone::terrain::read(&z) {
         layers.push(zone::mapscene::terrain_layer(&t, marker_colors.terrain_base));
     }
-    let mut visible = vec![world_on; world_surfaces];
+    let is_utility = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        ["sky", "shadow", "caulk", "nodraw", "occluder", "portal", "clip", "trigger", "collision", "hint", "mantle", "volume"]
+            .iter()
+            .any(|k| n.contains(k))
+    };
+    let mut visible: Vec<bool> = (0..world_surfaces)
+        .map(|idx| world_on && !mat_names.get(idx).is_some_and(|n| is_utility(n)))
+        .collect();
     for l in layers {
         let on = match layers_arg.as_str() {
             "all" => true,
@@ -1419,7 +1711,16 @@ fn rendermap(args: &[String]) -> Result<()> {
     v.render(size, &cam, shading, viewer::Cull::None, wire, &visible);
     let (w, h, px) = v.read_back().context("read-back failed")?;
     image::save_buffer(out, &px, w, h, image::ColorType::Rgba8)?;
-    println!("{zone_name}: {} entities, {} world brushes, {} brush models, {} static models -> {out}", src.entities.len(), src.world.len(), src.submodels.len(), src.models.len());
+    println!(
+        "{zone_name}: {} entities, {} world brushes, {} brush models, {} static models -> {out} [{w}x{h}, {:.2} ms, {} draws, {} culled]",
+        src.entities.len(),
+        src.world.len(),
+        src.submodels.len(),
+        src.models.len(),
+        v.last_render_ms(),
+        v.last_draw_calls(),
+        v.last_culled_draws(),
+    );
     Ok(())
 }
 

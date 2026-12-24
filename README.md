@@ -17,6 +17,7 @@ Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com
 ## What it does
 
 - Browse images (IWI, IPAK, and DXGI BC1–BC7 inline + `.pak`-streamed textures), materials, sounds, models, animations, weapons, effects and maps.
+- View 3D maps, models, weapons, animations and effects through a selectable hardware renderer (**Direct3D 9**, **Direct3D 11**, or **wgpu** — translating D3D9/D3D11 to Vulkan via runtime-loaded `dxvk-native` on Linux) with game-client shaders, baked lightmaps, multi-layer terrain blending, dynamic omni/spot/hero lights, animated water, placed static models and live in-map FX.
 - Export images as PNG, TGA, TIFF or DDS, with normal maps repaired for OpenGL or DirectX.
 - Browse and play effects across CoD4, WaW, MW2, BO1, MW3, BO2, CoD Online, Ghosts and Infinite Warfare (including IW7 `ParticleSystemDef` VFX).
 - Play and export loaded and streamed sounds across CoD4, WaW, MW2, BO1, MW3, CoD Online, NX1, Ghosts (`soundfile*.pak` FLAC), Infinite Warfare (`.sabl`/`.sabs` FLAC), and BO2/BO3 `.sabs`/`.sabl` sound banks (`--sabinfo`).
@@ -67,9 +68,9 @@ cd tools/ifs_helper && cargo build --release --target i686-pc-windows-msvc
 ```
 
 On a retail Call of Duty Online installation the zones, models, images and sounds live inside `IIPS/IIPSDownload/ff_*.ifs`.
-Atlas lists the zones through the helper and materialises each `.ff` into its user cache folder (`<cache>/atlas/codol-zones/`, overridable with `ATLAS_CACHE`) the first time the zone list
-is built; later runs read the cached files and do not open the archives again. The maps tab, the command line and the map editor
-all take those cached files by zone name.
+Atlas indexes the archives without upfront extraction, reads loose `.iwi` textures on demand in archive order, and materialises individual `.ff` zones into its user cache folder (`<cache>/atlas/codol-zones/`, overridable with `ATLAS_CACHE`) on first open; later runs reuse the cached files without reopening unchanged archives. The maps tab, the command line and the map editor all take those cached files by zone name.
+
+On Linux, install `libdxvk_d3d9.so` / `libdxvk_d3d11.so` (`dxvk-native`) for Vulkan-translated Direct3D 9 / 11 rendering (falls back automatically to `wgpu` when absent).
 
 Environment variables:
 
@@ -138,7 +139,11 @@ Reads loaded zone sounds, streamed `.iwd`/`.pk3` audio, `.sabs`/`.sabl` sound ba
 
 ### Look at and edit a map
 
-Maps tab, pick a zone, View map. Drag rotates, right-drag pans, wheel zooms, Shift for fine. The Lights box shows the sun and the omni, spot and hero lights. Map viewing supports Call of Duty 4, World at War, Modern Warfare 2 (PC), Black Ops, Modern Warfare 3, Call of Duty Online (all builds), Black Ops II, Future Warfare (NX1), Ghosts (IW6) and Infinite Warfare (IW7).
+Maps tab, pick a zone, View map (or double-click a map row). Drag rotates, right-drag pans, wheel zooms, Shift for fine. Pick **Direct3D 9 (Game)**, **Direct3D 11 (BO2+)**, or **wgpu (Preview)** in the viewport toolbar (or Settings), and toggle **FX** for live in-map `createfx` / `MapEnts` particle playback. The Lights box shows the sun and the omni, spot and hero lights. Map viewing supports Call of Duty 4, World at War, Modern Warfare 2 (PC), Black Ops, Modern Warfare 3, Call of Duty Online (all builds), Black Ops II, Future Warfare (NX1), Ghosts (IW6) and Infinite Warfare (IW7).
+
+```text
+atlas --renderworld GAME_FOLDER ZONE.ff OUT.png [--renderer d3d9|d3d11|wgpu] [--size WxH] [--no-fx]
+```
 
 For Call of Duty Online maps, the map view also supports selecting static models and entities, Move/Rotate/Scale world-axis gizmo edits with grid snapping, adding/deleting static models and entities, undo/redo, and saving changes back to a `.ff` zone. The same round-trip is available from the command line via Radiant `.map` files:
 

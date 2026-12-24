@@ -104,9 +104,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll_data(&ctx);
         if self.root.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label("Open a game folder first.");
-            });
+            crate::app::assetlist::empty_folder_state(ui, "Data");
             return;
         }
         // read the folder's data the first time the tab is shown, and again when the folder changes

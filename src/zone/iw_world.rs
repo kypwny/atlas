@@ -10,7 +10,7 @@
 //! everything is looked up in the schema instead of being hard-coded, the way
 //! [`t6_world`](super::t6_world) does it for Black Ops II.
 
-use super::nx1_walk::{self, View as NxView};
+use super::schema_walk as nx1_walk;
 use super::schema_walk::{self, Game, View as SchemaView, ZoneImage};
 use super::t6_models::{half_to_f32, unpack_unit_vec};
 use super::t6_world::{T6BrushPlacement, T6EntityPlacement, parse_map_entities, quat_to_axis};
@@ -27,6 +27,7 @@ pub struct IwMapData {
     pub textures: Vec<SurfaceTextures>,
     pub lights: MapLights,
     pub world_surfaces: usize,
+    pub scene_extras: crate::render_scene::WorldSceneExtras,
 }
 
 /// What the walker's memory looks like: the two walkers (little-endian `schema_walk` for the PC
@@ -78,42 +79,6 @@ impl Wv for SchemaView<'_, '_> {
     }
     fn ptr_size(&self) -> u32 {
         self.ptr_size()
-    }
-}
-
-impl Wv for NxView<'_, '_> {
-    fn u8(&self, a: u32) -> Option<u8> {
-        self.u8(a)
-    }
-    fn u16(&self, a: u32) -> Option<u16> {
-        self.u16(a)
-    }
-    fn u32(&self, a: u32) -> Option<u32> {
-        self.u32(a)
-    }
-    fn f32(&self, a: u32) -> Option<f32> {
-        self.f32(a)
-    }
-    fn ptr(&self, a: u32) -> Option<u32> {
-        self.ptr(a)
-    }
-    fn bytes(&self, a: u32, n: usize) -> Option<&[u8]> {
-        self.bytes(a, n)
-    }
-    fn cstr(&self, a: u32) -> Option<String> {
-        self.cstr(a)
-    }
-    fn member(&self, s: &str, m: &str) -> Option<u32> {
-        self.member(s, m)
-    }
-    fn struct_size(&self, s: &str) -> Option<u32> {
-        self.struct_size(s)
-    }
-    fn asset_id_at_slot(&self, s: u32) -> Option<u32> {
-        self.asset_id_at_slot(s)
-    }
-    fn ptr_size(&self) -> u32 {
-        4
     }
 }
 
@@ -894,6 +859,17 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
     if surfaces.is_empty() {
         return None;
     }
+    let surf_extras: Vec<crate::render_scene::WorldSurfaceExtra> = names
+        .iter()
+        .map(|n| {
+            let nl = n.to_ascii_lowercase();
+            crate::render_scene::WorldSurfaceExtra {
+                is_water: nl.contains("water") || nl.contains("ocean") || nl.contains("river"),
+                ..crate::render_scene::WorldSurfaceExtra::default()
+            }
+        })
+        .collect();
+    let analytical_lights: Vec<MapLight> = c.lights.all().cloned().collect();
     Some(IwMapData {
         model: Model {
             name: c.world_name.unwrap_or_else(|| "map".into()),
@@ -903,12 +879,17 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
         textures,
         lights: c.lights,
         world_surfaces,
+        scene_extras: crate::render_scene::WorldSceneExtras {
+            surfaces: surf_extras,
+            analytical_lights,
+            inline_images: Vec::new(),
+        },
     })
 }
 
 fn map_of_schema(game: Game, zone: &ZoneImage) -> Option<IwMapData> {
     let mut c = Collector::default();
-    let mut hook = |v: &SchemaView, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &SchemaView<'_, '_>, ty: &str, hdr: u32, id: u32| {
         let v = v as &dyn Wv;
         match ty {
             "GfxImage" => {
@@ -943,12 +924,12 @@ fn map_of_schema(game: Game, zone: &ZoneImage) -> Option<IwMapData> {
     finish_data(c)
 }
 
-fn map_of_nx1(zone: &super::nx1_walk::ZoneImage) -> Option<IwMapData> {
+fn map_of_nx1(zone: &super::schema_walk::ZoneImage) -> Option<IwMapData> {
     let mut c = Collector {
         be: true,
         ..Collector::default()
     };
-    let mut hook = |v: &NxView, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &SchemaView<'_, '_>, ty: &str, hdr: u32, id: u32| {
         let v = v as &dyn Wv;
         match ty {
             "GfxImage" => {
@@ -987,7 +968,11 @@ fn map_of_nx1(zone: &super::nx1_walk::ZoneImage) -> Option<IwMapData> {
 /// fastfile and returns its full [`IwMapData`] (world + brush submodels + static/entity models).
 pub fn map_data_of_iw_file(game: Game, path: &std::path::Path) -> anyhow::Result<Option<IwMapData>> {
     let zone = ZoneImage::open_shared(game, path)?;
-    Ok(map_of_schema(game, &zone))
+    let mut data = map_of_schema(game, &zone);
+    if let Some(d) = data.as_mut() {
+        d.scene_extras.inline_images = super::t6_world::decode_inline_zone_tex_images(game, path);
+    }
+    Ok(data)
 }
 
 /// Opens a Call of Duty 4 (`game` [`Game::Iw3`]) or Modern Warfare 3 ([`Game::Iw5`]) fastfile and
@@ -1004,7 +989,7 @@ pub fn map_data_of_nx1_file(path: &std::path::Path) -> anyhow::Result<Option<IwM
     use anyhow::Context;
     let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let zone = super::nx1_walk::ZoneImage::open(super::nx1_walk::Game::Nx1, &name, &bytes)
+    let zone = super::schema_walk::ZoneImage::open(super::schema_walk::Game::Nx1, &name, &bytes)
         .with_context(|| format!("opening {}", path.display()))?;
     Ok(map_of_nx1(&zone))
 }

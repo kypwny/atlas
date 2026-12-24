@@ -17,8 +17,124 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC_INDEX: &[u8; 8] = b"CZINDEX1";
 const MAGIC_MODELS: &[u8; 8] = b"CZMDLEX1";
-const MAGIC_WEAPONS: &[u8; 8] = b"CZWPNSC1";
+const MAGIC_WEAPONS: &[u8; 8] = b"CZWPNSC4";
+const MAGIC_T6IMG: &[u8; 8] = b"CZT6IMG1";
 const MAGIC_LZ4: &[u8; 8] = b"ATLZ4\x01\0\0";
+
+/// Default upper bound for Atlas on-disk metadata caches (`64 MiB`).
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default upper bound for extracted CoDOL `.ff` scratch files in `codol-zones/` (`128 MiB`).
+pub const DEFAULT_MAX_SCRATCH_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Summary of Atlas on-disk metadata cache usage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub files: usize,
+    pub total_bytes: u64,
+}
+
+/// Breakdown of metadata caches versus extracted `.ff` scratch files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetailedCacheStats {
+    pub cache_dir: Option<PathBuf>,
+    pub metadata: CacheStats,
+    pub scratch: CacheStats,
+}
+
+impl DetailedCacheStats {
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.metadata.total_bytes.saturating_add(self.scratch.total_bytes)
+    }
+}
+
+/// Measures both compact metadata caches (`zone-*.bin`, `ifs-*.bin`, `install-*.bin`) and extracted
+/// `.ff` scratch files in `codol-zones/`.
+#[must_use]
+pub fn detailed_stats() -> DetailedCacheStats {
+    let (sf, sb) = crate::ifs::scratch_stats();
+    DetailedCacheStats {
+        cache_dir: active_cache_dir(),
+        metadata: stats(),
+        scratch: CacheStats {
+            files: sf,
+            total_bytes: sb,
+        },
+    }
+}
+
+/// Evicts oldest files in both metadata caches and extracted `.ff` scratch files.
+pub fn enforce_all_budgets() -> (u64, u64) {
+    (
+        enforce_budget(DEFAULT_MAX_CACHE_BYTES),
+        crate::ifs::prune_zone_scratch(DEFAULT_MAX_SCRATCH_BYTES),
+    )
+}
+
+/// Removes all Atlas metadata cache files and extracted `.ff` scratch files.
+pub fn clear_all() -> (u64, u64) {
+    (enforce_budget(0), crate::ifs::clear_zone_scratch())
+}
+
+fn active_cache_dir() -> Option<PathBuf> {
+    crate::config::env_var_os("CACHE").map(PathBuf::from).or_else(crate::config::cache_dir)
+}
+
+fn is_cache_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    (name.starts_with("zone-") || name.starts_with("ifs-") || name.starts_with("install-")) && name.ends_with(".bin")
+}
+
+/// Measures the number and total size of Atlas metadata cache files on disk.
+#[must_use]
+pub fn stats() -> CacheStats {
+    let Some(dir) = active_cache_dir() else { return CacheStats::default() };
+    let Ok(rd) = std::fs::read_dir(dir) else { return CacheStats::default() };
+    let mut out = CacheStats::default();
+    for e in rd.flatten() {
+        let p = e.path();
+        if is_cache_file(&p) && let Ok(m) = e.metadata() && m.is_file() {
+            out.files += 1;
+            out.total_bytes = out.total_bytes.saturating_add(m.len());
+        }
+    }
+    out
+}
+
+/// Evicts the oldest Atlas metadata cache files (`zone-*.bin`, `ifs-*.bin`) until usage fits in `max_bytes`.
+/// Returns the number of bytes reclaimed.
+pub fn enforce_budget(max_bytes: u64) -> u64 {
+    let Some(dir) = active_cache_dir() else { return 0 };
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !is_cache_file(&p) {
+                return None;
+            }
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (p, m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))
+        })
+        .collect();
+    let mut total: u64 = entries.iter().map(|(_, s, _)| *s).sum();
+    if total <= max_bytes {
+        return 0;
+    }
+    entries.sort_by_key(|(_, _, t)| *t);
+    let mut freed = 0u64;
+    for (p, sz, _) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(sz);
+            freed = freed.saturating_add(sz);
+        }
+    }
+    freed
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -67,6 +183,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let res = std::fs::rename(&tmp, path);
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else if seq.is_multiple_of(8) {
+        let _ = enforce_budget(DEFAULT_MAX_CACHE_BYTES);
     }
     res
 }
@@ -444,10 +562,15 @@ impl ModelExportCache {
 
 // ---- 3. Per-zone weapon + sound-alias + localize scan cache (`collect_weapons_with`) ----------------
 
+/// Compact losslessly-encoded scalar weapon attributes (`layout_tag`, `Vec<(field_spec_idx, raw_bits)>`).
+pub type CompactWeaponAttrs = (Option<u8>, Vec<(u16, u32)>);
+
 #[derive(Clone, Debug, Default)]
 pub struct WeaponZoneEntry {
     pub fingerprint: Fingerprint,
     pub weapons: Vec<WeaponBundle>,
+    /// Parallel to `weapons`: compact scalar stats so attributes survive warm cache reload with zero raw blobs.
+    pub weapon_stats: Vec<CompactWeaponAttrs>,
     pub sound_aliases: Vec<SoundAliasDef>,
     pub localize: Vec<(String, String)>,
 }
@@ -476,6 +599,8 @@ fn put_weapon(out: &mut Vec<u8>, w: &WeaponBundle) {
     put_pairs(out, &w.sound_aliases);
     put_pairs(out, &w.effects);
     put_pairs(out, &w.materials);
+    // Intentionally omit raw weapon definition blobs (`w.record`, up to 4,124 B each) from the on-disk
+    // cache so Atlas stores compact metadata/tables only and never duplicates retail game data.
 }
 
 fn read_weapon(r: &mut Reader<'_>) -> Option<WeaponBundle> {
@@ -518,6 +643,7 @@ fn read_weapon(r: &mut Reader<'_>) -> Option<WeaponBundle> {
         sound_aliases,
         effects,
         materials,
+        record: Vec::new(),
     })
 }
 
@@ -553,6 +679,36 @@ fn read_alias(r: &mut Reader<'_>) -> Option<SoundAliasDef> {
     })
 }
 
+fn put_compact_stats(out: &mut Vec<u8>, stats: &CompactWeaponAttrs) {
+    match stats.0 {
+        Some(tag) => {
+            put_bool(out, true);
+            put_u8(out, tag);
+        }
+        None => put_bool(out, false),
+    }
+    put_u32(out, stats.1.len() as u32);
+    for &(idx, bits) in &stats.1 {
+        out.extend_from_slice(&idx.to_le_bytes());
+        put_u32(out, bits);
+    }
+}
+
+fn read_compact_stats(r: &mut Reader<'_>) -> Option<CompactWeaponAttrs> {
+    let tag = if r.bool()? { Some(r.u8()?) } else { None };
+    let n = r.u32()? as usize;
+    if n > r.0.len() / 6 {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let idx = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
+        let bits = r.u32()?;
+        pairs.push((idx, bits));
+    }
+    Some((tag, pairs))
+}
+
 impl WeaponScanCache {
     pub fn load(path: &Path) -> Self {
         Self::parse(&read_cache(path)).unwrap_or_default()
@@ -573,8 +729,10 @@ impl WeaponScanCache {
                 return None;
             }
             let mut weapons = Vec::with_capacity(nw);
+            let mut weapon_stats = Vec::with_capacity(nw);
             for _ in 0..nw {
                 weapons.push(read_weapon(&mut r)?);
+                weapon_stats.push(read_compact_stats(&mut r)?);
             }
             let na = r.u32()? as usize;
             if na > r.0.len() / 16 {
@@ -590,6 +748,7 @@ impl WeaponScanCache {
                 WeaponZoneEntry {
                     fingerprint,
                     weapons,
+                    weapon_stats,
                     sound_aliases,
                     localize,
                 },
@@ -604,20 +763,81 @@ impl WeaponScanCache {
         let mut keys: Vec<&String> = self.zones.keys().collect();
         keys.sort();
         put_u32(&mut out, keys.len() as u32);
-        let _ = put_u8;
         for k in keys {
             let e = &self.zones[k];
             put_str(&mut out, k);
             put_fingerprint(&mut out, e.fingerprint);
             put_u32(&mut out, e.weapons.len() as u32);
-            for w in &e.weapons {
+            for (i, w) in e.weapons.iter().enumerate() {
                 put_weapon(&mut out, w);
+                let empty = (None, Vec::new());
+                let cs = e.weapon_stats.get(i).unwrap_or(&empty);
+                put_compact_stats(&mut out, cs);
             }
             put_u32(&mut out, e.sound_aliases.len() as u32);
             for a in &e.sound_aliases {
                 put_alias(&mut out, a);
             }
             put_pairs(&mut out, &e.localize);
+        }
+        atomic_write(path, &out)
+    }
+}
+
+// ---- 4. Per-zone Black Ops II `GfxImage` `(hash -> name)` cache (`collect_image_names`) --------------
+
+/// On-disk per-zone `(u32 hash, image_name)` cache for Black Ops II IPAK name resolution so warm
+/// launches never re-decrypt or re-walk 11 GB of `.ff` zones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct T6ImageNameCache {
+    pub zones: HashMap<String, (Fingerprint, Vec<(u32, String)>)>,
+}
+
+impl T6ImageNameCache {
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        Self::parse(&read_cache(path)).unwrap_or_default()
+    }
+
+    fn parse(data: &[u8]) -> Option<Self> {
+        let mut r = Reader(data);
+        if r.take(8)? != MAGIC_T6IMG {
+            return None;
+        }
+        let count = r.u32()? as usize;
+        let mut zones = HashMap::with_capacity(count.min(2048));
+        for _ in 0..count {
+            let key = r.string()?;
+            let fp = r.fingerprint()?;
+            let n = r.u32()? as usize;
+            if n > r.0.len() / 8 {
+                return None;
+            }
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push((r.u32()?, r.string()?));
+            }
+            zones.insert(key, (fp, items));
+        }
+        r.0.is_empty().then_some(Self { zones })
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_T6IMG);
+        let mut keys: Vec<&String> = self.zones.keys().collect();
+        keys.sort();
+        put_u32(&mut out, keys.len() as u32);
+        for k in keys {
+            if let Some((fp, items)) = self.zones.get(k) {
+                put_str(&mut out, k);
+                put_fingerprint(&mut out, *fp);
+                put_u32(&mut out, items.len() as u32);
+                for (hash, name) in items {
+                    put_u32(&mut out, *hash);
+                    put_str(&mut out, name);
+                }
+            }
         }
         atomic_write(path, &out)
     }
@@ -690,7 +910,9 @@ mod tests {
                     sound_aliases: vec![("fireSound".into(), "weap_ak47_fire_plr".into())],
                     effects: vec![("viewFlashEffect".into(), "muzzleflash_ak47".into())],
                     materials: vec![("hudIcon".into(), "hud_icon_ak47".into())],
+                    record: vec![0xAB; 4124],
                 }],
+                weapon_stats: vec![(Some(1), vec![(0, 85), (1, 45.0f32.to_bits())])],
                 sound_aliases: vec![SoundAliasDef {
                     alias_name: "weap_ak47_fire_plr".into(),
                     sound_file: "weapons/ak47/fire.wav".into(),
@@ -714,6 +936,9 @@ mod tests {
         assert_eq!(z.fingerprint, wc.zones["mp_rust.ff"].fingerprint);
         assert_eq!(z.weapons.len(), 1);
         assert_eq!(z.weapons[0].name, "ak47_mp");
+        assert!(z.weapons[0].record.is_empty(), "raw weapon records must not be duplicated into disk cache");
+        assert_eq!(z.weapon_stats.len(), 1);
+        assert_eq!(z.weapon_stats[0], (Some(1), vec![(0, 85), (1, 45.0f32.to_bits())]));
         assert_eq!(z.weapons[0].hand_model.as_deref(), Some("viewhands_usmc"));
         assert_eq!(z.weapons[0].anims[0].anim_name, "viewmodel_ak47_idle");
         assert_eq!(z.sound_aliases.len(), 1);
@@ -723,5 +948,14 @@ mod tests {
         let raw = std::fs::read(&wpath).unwrap();
         assert!(WeaponScanCache::parse(&raw[..raw.len() - 2]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_file_filter_matches_only_atlas_metadata_caches() {
+        let dir = std::path::Path::new("cache");
+        assert!(is_cache_file(&dir.join("zone-weapons-0123abcd.bin")));
+        assert!(is_cache_file(&dir.join("ifs-deadbeef.bin")));
+        assert!(!is_cache_file(&dir.join("atlas.ini")));
+        assert!(!is_cache_file(&dir.join("model.cast")));
     }
 }

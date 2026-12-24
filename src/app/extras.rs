@@ -636,6 +636,12 @@ impl App {
             ui.separator();
             ui.strong("3D viewers");
             ui.horizontal(|ui| {
+                ui.label("Renderer");
+                for (b, name) in crate::render_scene::RenderBackend::ALL {
+                    ui.selectable_value(&mut s.renderer, b, name);
+                }
+            }).response.on_hover_text(s.renderer.tooltip());
+            ui.horizontal(|ui| {
                 ui.label("Camera controls");
                 for (c, name) in crate::viewer::CameraStyle::ALL {
                     ui.selectable_value(&mut s.camera_style, c, name);

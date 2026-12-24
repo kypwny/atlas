@@ -51,6 +51,7 @@ pub(super) struct EffectState {
     selected: Option<String>,
     /// The effect the camera was last framed for.
     framed: Option<String>,
+    zones_rx: Option<Receiver<(PathBuf, Vec<(String, PathBuf)>)>>,
     rx: Option<Receiver<LoadResult>>,
     pub(super) message: Option<String>,
     viewer: Option<Viewer>,
@@ -97,6 +98,7 @@ impl Default for EffectState {
             applied: None,
             selected: None,
             framed: None,
+            zones_rx: None,
             rx: None,
             message: None,
             viewer: None,
@@ -149,7 +151,7 @@ impl EffectState {
     }
 
     pub(super) fn is_busy(&self) -> bool {
-        self.rx.is_some() || self.tex_state.values().any(|done| !done)
+        self.zones_rx.is_some() || self.rx.is_some() || self.tex_state.values().any(|done| !done)
     }
 }
 
@@ -159,33 +161,69 @@ impl App {
         if self.effects.for_root.as_ref() == Some(&root) {
             return;
         }
-        let mut zones: Vec<(String, PathBuf)> = zexport::survey_files(&root)
-            .into_iter()
-            .filter(|p| fastfile::peek(p).is_ok_and(|k| crate::fx::def::can_read_zone(&k)))
-            .map(|p| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p))
-            .collect();
-        zones.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-        self.effects = EffectState { zones, for_root: Some(root), ..Default::default() };
-        if let Ok(want) = crate::config::env_var("FX_ZONE") {
-            if let Some(i) = self.effects.zones.iter().position(|z| z.0.eq_ignore_ascii_case(&want)) {
-                self.start_effect_load(i);
+        let chrome = self.effects.chrome.clone();
+        self.effects = EffectState {
+            for_root: Some(root.clone()),
+            chrome,
+            message: Some("Surveying effect zones…".to_string()),
+            ..Default::default()
+        };
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        let job = self.jobs.start("Surveying effect zones");
+        self.effects.zones_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _job = job;
+            let loose = zexport::survey_files_loose(&root);
+            let ifs_zones = crate::ifs::IfsStore::shared(&root)
+                .map(|s| s.zone_entries())
+                .unwrap_or_default();
+            let total = loose.len() + ifs_zones.len();
+            _job.set_progress(0, total);
+            let mut seen = std::collections::HashSet::new();
+            let mut zones: Vec<(String, PathBuf)> = Vec::new();
+            for (i, p) in loose.into_iter().enumerate() {
+                _job.set_progress(i + 1, total);
+                if fastfile::peek(&p).is_ok_and(|k| crate::fx::def::can_read_zone(&k)) {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if seen.insert(name.to_ascii_lowercase()) {
+                        zones.push((name, p));
+                    }
+                }
             }
-        }
+            let base = zones.len();
+            for (k, (_, _, zone_key)) in ifs_zones.into_iter().enumerate() {
+                _job.set_progress(base + k + 1, total);
+                let fname = format!("{zone_key}.ff");
+                if seen.insert(fname.to_ascii_lowercase()) {
+                    let cached_path = crate::ifs::zone_cache_dir()
+                        .map(|d| d.join(&fname))
+                        .unwrap_or_else(|| root.join(&fname));
+                    zones.push((fname, cached_path));
+                }
+            }
+            zones.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            let _ = tx.send((root, zones));
+            ctx.request_repaint();
+        });
     }
 
     fn start_effect_load(&mut self, zone: usize) {
-        let (Some((name, path)), Some(root)) = (self.effects.zones.get(zone).cloned(), self.root.clone()) else { return };
+        let (Some((name, mut path)), Some(root)) = (self.effects.zones.get(zone).cloned(), self.root.clone()) else { return };
         self.effects.zone = Some(zone);
         self.effects.message = Some(format!("Reading the effects of {name} …"));
         log::log(format!("effects: reading {name}"));
-        let common: Option<PathBuf> = self
+        let common: Option<(String, PathBuf)> = self
             .effects
             .zones
             .iter()
             .find(|z| z.0.eq_ignore_ascii_case("common_mp.ff"))
             .or_else(|| self.effects.zones.iter().find(|z| z.0.eq_ignore_ascii_case("common.ff")))
-            .map(|z| z.1.clone())
-            .filter(|p| *p != path);
+            .cloned()
+            .filter(|(_, p)| *p != path);
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         let job = self.jobs.start(format!("Loading effects: {name}"));
@@ -195,14 +233,26 @@ impl App {
         std::thread::spawn(move || {
             let _job = job;
             let r = (|| -> anyhow::Result<(Library, String)> {
+                if !path.is_file()
+                    && let Some(store) = crate::ifs::IfsStore::shared(&root)
+                    && let Some(extracted) = store.ensure_zone_file(name.trim_end_matches(".ff"))
+                {
+                    path = extracted;
+                }
                 let key = zexport::find_key(&root).ok();
                 let mut lib = Library::default();
                 let n = lib.read_zone_any(&path, key.as_ref())?;
                 _job.set_progress(1, stages);
                 let mut note = format!("{n} effects in {name}");
-                if let Some(c) = common {
+                if let Some((cname, mut cpath)) = common {
                     _job.set_detail("common");
-                    match lib.read_zone_any(&c, key.as_ref()) {
+                    if !cpath.is_file()
+                        && let Some(store) = crate::ifs::IfsStore::shared(&root)
+                        && let Some(extracted) = store.ensure_zone_file(cname.trim_end_matches(".ff"))
+                    {
+                        cpath = extracted;
+                    }
+                    match lib.read_zone_any(&cpath, key.as_ref()) {
                         Ok(m) => note += &format!(", {m} more from common for the effects they start"),
                         Err(e) => log::log(format!("effects: common: {e:#}")),
                     }
@@ -217,6 +267,26 @@ impl App {
     }
 
     pub(super) fn poll_effects(&mut self) {
+        if let Some(zrx) = &self.effects.zones_rx {
+            match zrx.try_recv() {
+                Ok((root, zones)) => {
+                    self.effects.zones_rx = None;
+                    if self.effects.for_root.as_ref() == Some(&root) {
+                        self.effects.message = None;
+                        self.effects.zones = zones;
+                        if let Ok(want) = crate::config::env_var("FX_ZONE")
+                            && let Some(i) = self.effects.zones.iter().position(|z| z.0.eq_ignore_ascii_case(&want))
+                        {
+                            self.start_effect_load(i);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.effects.zones_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(rx) = &self.effects.rx else { return };
         let Ok(r) = rx.try_recv() else { return };
         self.effects.rx = None;
@@ -304,7 +374,11 @@ impl App {
                 }
             });
         }
-        let Some(images) = self.catalog.clone() else { return };
+        let images = self.catalog.clone();
+        let ifs_store = self.root.as_deref().and_then(crate::ifs::IfsStore::shared);
+        if images.is_none() && ifs_store.is_none() {
+            return;
+        }
         let mut wanted: Vec<String> = fx.wanted_images.clone();
         for l in fx.models.values().flatten() {
             wanted.extend(l.textures.iter().flat_map(|t| [&t.color, &t.normal, &t.spec]).flatten().map(|n| n.to_ascii_lowercase()));
@@ -314,6 +388,12 @@ impl App {
         wanted.dedup();
         if wanted.is_empty() {
             return;
+        }
+        if let Some(ifs) = &ifs_store {
+            wanted.sort_by_key(|k| {
+                let clean = k.strip_prefix(',').unwrap_or(k);
+                ifs.resolve_image(clean).map_or(usize::MAX, |(a, _)| a)
+            });
         }
         for k in &wanted {
             fx.tex_state.insert(k.clone(), false);
@@ -325,7 +405,8 @@ impl App {
         std::thread::spawn(move || {
             let _job = job;
             for (idx, key) in wanted.into_iter().enumerate() {
-                let r = modeltex::load_image(&images, &key).map_err(|e| format!("{e:#}"));
+                let r = modeltex::load_image_or_ifs(images.as_deref(), ifs_store.as_deref(), &key)
+                    .map_err(|e| format!("{e:#}"));
                 let _ = tx.send((key, r));
                 _job.set_progress(idx + 1, total_tex);
                 ctx.request_repaint();
@@ -640,8 +721,15 @@ impl App {
             self.effects.tex_state.clear();
         }
         let mut replay = false;
+        let mut renderer_changed = false;
         let fx = &mut self.effects;
         ui.horizontal_wrapped(|ui| {
+            renderer_changed |= viewer::renderer_dropdown_ui(
+                ui,
+                "fx_renderer",
+                &mut self.settings.renderer,
+                fx.viewer.as_mut(),
+            );
             if ui.button(if fx.playing { "Pause" } else { "Play" }).on_hover_text("Space").clicked() {
                 fx.playing = !fx.playing;
                 fx.last = None;
@@ -689,6 +777,10 @@ impl App {
             }
             ui.weak(self.settings.camera_style.hint());
         });
+        if renderer_changed {
+            self.save_settings();
+        }
+        let fx = &mut self.effects;
         if !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(egui::Key::R)) {
                 replay = true;
@@ -725,6 +817,7 @@ impl App {
         viewer::camera_input(ui, &resp, rect.height(), &mut fx.camera, self.settings.camera_style, 1.0);
         let tex = match (&mut fx.viewer, &fx.player) {
             (Some(v), player) => {
+                v.set_backend(self.settings.renderer);
                 if !fx.ground_uploaded {
                     let g = crate::fx::view::ground_model();
                     // drawn without writing depth: sprites that dip below the floor show through it instead of being cut off

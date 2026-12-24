@@ -4,6 +4,7 @@ use crate::iwi;
 use crate::source::Catalog;
 use anyhow::{Context, Result, bail};
 
+#[derive(Clone, Debug)]
 pub struct MipLevel {
     pub width: u32,
     pub height: u32,
@@ -11,11 +12,26 @@ pub struct MipLevel {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
 pub struct TexImage {
     /// Level 0 is the largest.
     pub mips: Vec<MipLevel>,
     pub clamp_u: bool,
     pub clamp_v: bool,
+}
+
+/// Decodes raw `.iwi` file bytes into a GPU-ready [`TexImage`] mip chain.
+pub fn decode_iwi_bytes(name: &str, data: &[u8]) -> Result<TexImage> {
+    let header = iwi::Header::parse(data).with_context(|| format!("{name}: bad IWI header"))?;
+    if header.map_type() != iwi::MapType::Tex2D && header.map_type() != iwi::MapType::Cube {
+        bail!("{name}: unsupported texture type");
+    }
+    let mut mips = Vec::with_capacity(header.mip_count());
+    for level in 0..header.mip_count() {
+        let l = iwi::decode_level(data, &header, level)?;
+        mips.push(MipLevel { width: l.width, height: l.height, rgba: l.faces.into_iter().next().unwrap() });
+    }
+    Ok(TexImage { mips, clamp_u: header.flags & 0x10 != 0, clamp_v: header.flags & 0x20 != 0 })
 }
 
 /// Decodes the named image (case-insensitive) from the catalogue. When the
@@ -35,15 +51,32 @@ pub fn load_image(catalog: &Catalog, name: &str) -> Result<TexImage> {
             h.width as u64 * h.height as u64
         })
         .with_context(|| format!("{name}: no readable version"))?;
-    let header = variant.header.as_ref().unwrap();
     let data = catalog.providers[variant.provider].read(&variant.key)?;
-    if header.map_type() != iwi::MapType::Tex2D && header.map_type() != iwi::MapType::Cube {
-        bail!("{name}: unsupported texture type");
+    decode_iwi_bytes(name, &data)
+}
+
+/// Decodes `name` from `catalog` when present, falling back to an O(1) direct lookup in `ifs`
+/// so CoDOL 3.19 3D viewports never wait on an 80,000-entry IIPS header scan.
+pub fn load_image_or_ifs(
+    catalog: Option<&Catalog>,
+    ifs: Option<&crate::ifs::IfsStore>,
+    name: &str,
+) -> Result<TexImage> {
+    if let Some(cat) = catalog
+        && let Ok(img) = load_image(cat, name)
+    {
+        return Ok(img);
     }
-    let mut mips = Vec::new();
-    for level in 0..header.mip_count() {
-        let l = iwi::decode_level(&data, header, level)?;
-        mips.push(MipLevel { width: l.width, height: l.height, rgba: l.faces.into_iter().next().unwrap() });
+    if let Some(store) = ifs
+        && let Ok(img) = store.tex_image(name)
+    {
+        return Ok(img);
     }
-    Ok(TexImage { mips, clamp_u: header.flags & 0x10 != 0, clamp_v: header.flags & 0x20 != 0 })
+    if let Some(cat) = catalog {
+        load_image(cat, name)
+    } else if let Some(store) = ifs {
+        store.tex_image(name)
+    } else {
+        bail!("image {name:?} is not installed")
+    }
 }

@@ -54,9 +54,19 @@ pub fn bind_pose(skel: &Skeleton) -> Vec<Xform> {
 /// Model-space transform of every bone at `frame` of `anim`.
 pub fn pose(skel: &Skeleton, anim: &Animation, frame: f32) -> Vec<Xform> {
     let n = skel.names.len();
+    let track_by_hash: std::collections::HashMap<u64, usize> = anim
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| (crate::rig::bone_hash(&t.name), idx))
+        .collect();
     let mut world: Vec<Xform> = Vec::with_capacity(n);
     for i in 0..n {
-        let track = anim.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(&skel.names[i]));
+        let track = track_by_hash
+            .get(&crate::rig::bone_hash(&skel.names[i]))
+            .and_then(|&ti| anim.tracks.get(ti))
+            .filter(|t| t.name.eq_ignore_ascii_case(&skel.names[i]))
+            .or_else(|| anim.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(&skel.names[i])));
         let (bind_q, bind_p) = skel.local[i];
         let rot = track.and_then(|t| t.rotation_at(frame)).map(quat).unwrap_or_else(|| quat(bind_q));
         let pos = track.and_then(|t| t.translation_at(frame)).map(Vec3::from).unwrap_or_else(|| Vec3::from(bind_p));

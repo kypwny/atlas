@@ -4,7 +4,6 @@
 //! compiler for a game database would need them (the job EthanC's Hyde does for modern Call of Duty from Jekyll dumps).
 
 use crate::zone::export::{find_key, survey_files};
-use crate::zone::nx1_walk;
 use crate::zone::replay::{DataRec, Replay};
 use crate::zone::schema_walk::{self, Game as SchemaGame};
 use crate::zone::{Zone, fastfile, stock};
@@ -244,7 +243,7 @@ pub fn zone_data(zone: &Zone) -> Vec<DataRec> {
     let Ok(mut replay) = Replay::new(zone) else { return Vec::new() };
     for i in 0..zone.assets.len() {
         let _ = replay.replay_asset(zone, i);
-        // the 3.19 weapon layout is not walked; its record is cut out by the directory instead
+        // Fallback: if Replay::weapon_461 did not emit a record for a 3.19 weapon asset, extract by directory extent.
         let e = zone.assets[i];
         if zone.version == fastfile::VERSION_319 && e.asset_type == 28 && e.reference >= 0xffff_fffe && e.extent >= WEAPON_319 {
             let blob = &zone.data[e.start..e.start + e.extent];
@@ -328,7 +327,7 @@ fn read_schema_zone_data(game: SchemaGame, path: &Path, zone_name: &str) -> Resu
     let mut schema_weapons: Vec<SchemaWeapon> = Vec::new();
     let tag = game.name();
 
-    let mut hook = |v: &schema_walk::View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &schema_walk::View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         match (game, ty) {
             (SchemaGame::Iw4, "WeaponCompleteDef") => {
                 let name = v.member("WeaponCompleteDef", "szInternalName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p));
@@ -382,9 +381,9 @@ fn read_schema_zone_data(game: SchemaGame, path: &Path, zone_name: &str) -> Resu
 fn read_nx1_zone_data(path: &Path, zone_name: &str) -> Result<(Vec<DataRec>, Vec<SchemaWeapon>)> {
     let raw = std::fs::read(path).with_context(|| path.display().to_string())?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let img = nx1_walk::ZoneImage::open(nx1_walk::Game::Nx1, &stem, &raw)?;
+    let img = schema_walk::ZoneImage::open(SchemaGame::Nx1, &stem, &raw)?;
     let mut schema_weapons: Vec<SchemaWeapon> = Vec::new();
-    let mut hook = |v: &nx1_walk::View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &schema_walk::View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         if ty == "WeaponCompleteDef" {
             let Some(name) = v.member("WeaponCompleteDef", "szInternalName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).filter(|s| !s.is_empty()) else { return };
             let display = v.member("WeaponCompleteDef", "szDisplayName").and_then(|o| v.ptr(hdr + o)).and_then(|p| v.cstr(p)).unwrap_or_default();
@@ -395,7 +394,7 @@ fn read_nx1_zone_data(path: &Path, zone_name: &str) -> Result<(Vec<DataRec>, Vec
             schema_weapons.push(SchemaWeapon { game: "nx1", name, display, zone: zone_name.to_string(), stats });
         }
     };
-    let report = nx1_walk::walk_with(nx1_walk::Game::Nx1, &img, Some(&mut hook));
+    let report = schema_walk::walk_with(SchemaGame::Nx1, &img, Some(&mut hook));
     let mut recs = Vec::with_capacity(report.data.localize.len() + report.data.rawfiles.len() + report.data.stringtables.len());
     for (key, text) in report.data.localize {
         recs.push(DataRec::Localize { key: Some(key), text: Some(text) });

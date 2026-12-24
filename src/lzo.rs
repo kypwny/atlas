@@ -41,7 +41,7 @@ impl Rd<'_> {
     }
 }
 
-fn literals(r: &mut Rd, out: &mut Vec<u8>, n: usize, limit: usize) -> Result<()> {
+fn literals(r: &mut Rd<'_>, out: &mut Vec<u8>, n: usize, limit: usize) -> Result<()> {
     let Some(src) = r.s.get(r.i..r.i + n) else { bail!("LZO literal run past the input") };
     if out.len() + n > limit {
         bail!("LZO output larger than expected");

@@ -7,7 +7,7 @@
 //! (written next to each field).
 //!
 //! The model-surface records (`XModelSurfs`) are not assets of their own in either game. In a stock zone they are loaded in the
-//! temporary block while their model loads, so the converter's walker announces each one as it is loaded (`convert_walk`) and
+//! temporary block while their model loads, so the schema walker announces each one as it is loaded (`schema_walk`) and
 //! `surfs_event` converts it to the QA stream bytes; the first model that uses a record stores it inline (with a pointer slot), any
 //! other model that names the same record refers to that slot.
 
@@ -42,7 +42,7 @@ pub fn reset() {
     EMITTED.with(|s| s.borrow_mut().clear());
 }
 
-fn follows(s: &Src, off: u32) -> u32 {
+fn follows(s: &Src<'_, '_>, off: u32) -> u32 {
     if s.has(off) { INLINE } else { 0 }
 }
 
@@ -53,7 +53,7 @@ fn follows(s: &Src, off: u32) -> u32 {
 /// maxMomentum +44, minPitch +48, maxPitch +52, volumeType +56, pitchType +60 (the scaling enums), tempDefaultToCylinder +64 and
 /// perSurfaceSndAlias +65. Read from 64 QA models' presets: the six new members are all zero unless the preset names a sound alias
 /// prefix; then they are 250.0, 250.0, 1.0, 1.0, 0, 0 (23 of 23 presets with a prefix that were located).
-fn phys_preset(s: &Src, o: &mut Out) -> Result<(), String> {
+fn phys_preset(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(68);
     h.u32(0, follows(s, 0));
     h.raw(4, &s.bytes(4, 24)); // type, mass, bounce, friction, bulletForceScale, explosiveForceScale
@@ -81,7 +81,7 @@ fn phys_preset(s: &Src, o: &mut Out) -> Result<(), String> {
 /// (68 bytes: brush pointer, type, orientation, offset, half lengths) may carry a brush (68 bytes) with its sides (8 bytes each,
 /// plane pointer first), the plane behind each side (20 bytes), the base adjacent side bytes (`totalEdgeCount` of them) and the
 /// brush's own plane array (20 bytes each). Every pointer is "data follows" in QA; the stock zone's shared planes are copied.
-fn phys_collmap(s: &Src, o: &mut Out) -> Result<(), String> {
+fn phys_collmap(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let count = s.u32(4) as usize;
     let mut h = Hdr::new(72);
     h.u32(0, follows(s, 0));
@@ -173,12 +173,12 @@ fn phys_collmap(s: &Src, o: &mut Out) -> Result<(), String> {
 /// triIndices +16, vertCount[4] +20, vertsBlend +28, verticies +32, a zero word +36, vertListCount +40, rigidVertLists +44,
 /// a zero word +48 (889 of 889), partBits[6] +52, two zero words (the part-bit arrays are wider; the extra words are zero in every QA
 /// surface checked).
-pub fn surfs_event(s: &Src, id: u32) {
+pub fn surfs_event(s: &Src<'_, '_>, id: u32) {
     let bytes = surfs_bytes(s).unwrap_or_default();
     SURFS.with(|m| m.borrow_mut().insert(id, (bytes, s.cstr(0))));
 }
 
-fn surfs_bytes(s: &Src) -> Option<Vec<u8>> {
+fn surfs_bytes(s: &Src<'_, '_>) -> Option<Vec<u8>> {
     let mut o = Out::new(3, 0);
     let count = s.u16(8) as usize;
     let mut h = Hdr::new(48);
@@ -307,7 +307,7 @@ fn surfs_bytes(s: &Src) -> Option<Vec<u8>> {
 ///
 /// The stock lods carry no static-model-cache bytes (smcBase..smcBucket are zero outside `lod`): the QA ones do not either unless
 /// the linker precomputed them; they are left as the stock zone has them.
-fn model(s: &Src, o: &mut Out) -> Result<(), String> {
+fn model(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let (bones, roots, surfs) = (s.u8(4) as usize, s.u8(5) as usize, s.u8(6) as usize);
     if roots > bones {
         return Err("more root bones than bones".into());

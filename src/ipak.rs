@@ -20,7 +20,6 @@ use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
 
 const MAGIC: u32 = 0x4950_414B; // the bytes "KAPI" read as a little-endian word
 const BLOCK_ALIGN: u64 = 0x80;
@@ -38,13 +37,64 @@ pub struct IpakEntry {
 }
 
 pub struct Ipak {
-    file: Mutex<File>,
+    file: File,
+    #[cfg(not(any(windows, unix)))]
+    fallback_lock: std::sync::Mutex<()>,
     data_offset: u64,
+    file_len: u64,
     pub entries: Vec<IpakEntry>,
 }
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// Lock-free positional read into `dst` starting at `offset` (zero `Mutex` contention across worker threads).
+fn read_exact_at_file(
+    file: &File,
+    #[cfg(not(any(windows, unix)))] lock: &std::sync::Mutex<()>,
+    mut offset: u64,
+    mut dst: &mut [u8],
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !dst.is_empty() {
+            let n = file.seek_read(dst, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "IPAK positional read hit EOF",
+                ));
+            }
+            offset += n as u64;
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !dst.is_empty() {
+            let n = file.read_at(dst, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "IPAK positional read hit EOF",
+                ));
+            }
+            offset += n as u64;
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(dst)
+    }
 }
 
 impl Ipak {
@@ -71,7 +121,9 @@ impl Ipak {
                 _ => {}
             }
         }
-        let (Some((index_offset, count)), Some(data_offset)) = (index, data) else { bail!("IPAK has no index or data section") };
+        let (Some((index_offset, count)), Some(data_offset)) = (index, data) else {
+            bail!("IPAK has no index or data section")
+        };
         if index_offset + 16 * count as u64 > len || data_offset > len {
             bail!("IPAK sections lie outside the file");
         }
@@ -80,9 +132,31 @@ impl Ipak {
         f.read_exact(&mut raw)?;
         let entries = raw
             .chunks_exact(16)
-            .map(|c| IpakEntry { checksum: u32_at(c, 0), name_hash: u32_at(c, 4), offset: u32_at(c, 8), size: u32_at(c, 12) })
+            .map(|c| IpakEntry {
+                checksum: u32_at(c, 0),
+                name_hash: u32_at(c, 4),
+                offset: u32_at(c, 8),
+                size: u32_at(c, 12),
+            })
             .collect();
-        Ok(Self { file: Mutex::new(f), data_offset, entries })
+        Ok(Self {
+            file: f,
+            #[cfg(not(any(windows, unix)))]
+            fallback_lock: std::sync::Mutex::new(()),
+            data_offset,
+            file_len: len,
+            entries,
+        })
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        read_exact_at_file(
+            &self.file,
+            #[cfg(not(any(windows, unix)))]
+            &self.fallback_lock,
+            offset,
+            dst,
+        )
     }
 
     /// Rebuilds the image stored for `entry` (a complete IWI file).
@@ -91,46 +165,91 @@ impl Ipak {
     }
 
     /// Like [`read`](Self::read) but stops once at least `limit` bytes are rebuilt (enough for a header), which
-    /// skips decompressing the rest of the image.
+    /// skips decompressing the rest of the image. Uses lock-free buffered positional reads so all worker threads
+    /// decompress concurrently without serializing on a mutex.
     pub fn read_prefix(&self, entry: &IpakEntry, limit: usize) -> Result<Vec<u8>> {
-        let mut f = self.file.lock().unwrap();
-        let start = self.data_offset + entry.offset as u64;
-        let end = start + entry.size as u64;
+        let start = self.data_offset + u64::from(entry.offset);
+        let end = start.saturating_add(u64::from(entry.size));
+        if end > self.file_len {
+            bail!("IPAK entry lies outside archive ({end} > {})", self.file_len);
+        }
+        // Fast single-syscall path when reading the full entry or a small entry (`<= 64 KiB`).
+        let eager_window = if limit == usize::MAX || entry.size <= 65_536 {
+            entry.size as usize
+        } else {
+            (entry.size as usize).min(8192)
+        };
+        let mut window_base = start;
+        let mut window = vec![0u8; eager_window];
+        if eager_window > 0 {
+            self.read_at(window_base, &mut window).context("IPAK data is cut off")?;
+        }
+
+        let ensure_slice = |win_base: &mut u64, win: &mut Vec<u8>, at: u64, len: usize| -> Result<()> {
+            let need_end = at.saturating_add(len as u64);
+            if at >= *win_base && need_end <= *win_base + win.len() as u64 {
+                return Ok(());
+            }
+            let fetch = ((end.saturating_sub(at)) as usize).min(len.max(32_768));
+            win.resize(fetch, 0);
+            self.read_at(at, win).context("IPAK data is cut off")?;
+            *win_base = at;
+            Ok(())
+        };
+
         let mut pos = start;
         let mut out: Vec<u8> = Vec::new();
-        let mut hdr = [0u8; BLOCK_HEADER];
         loop {
             pos = pos.div_ceil(BLOCK_ALIGN) * BLOCK_ALIGN;
             if pos >= end {
                 break;
             }
-            f.seek(SeekFrom::Start(pos))?;
-            f.read_exact(&mut hdr).context("IPAK block header is cut off")?;
-            let word = u32_at(&hdr, 0);
+            if pos + BLOCK_HEADER as u64 > end {
+                bail!("IPAK block header is cut off");
+            }
+            ensure_slice(&mut window_base, &mut window, pos, BLOCK_HEADER)?;
+            let h_off = (pos - window_base) as usize;
+            let hdr = &window[h_off..h_off + BLOCK_HEADER];
+            let word = u32_at(hdr, 0);
             let mut cur = (word & 0xFF_FFFF) as usize;
             let count = (word >> 24) as usize;
             if count == 0 || count > MAX_COMMANDS {
                 bail!("corrupt IPAK block at {pos:#x} (command count {count})");
             }
+            let mut cmds = [0u32; MAX_COMMANDS];
+            for (k, slot) in cmds.iter_mut().enumerate().take(count) {
+                *slot = u32_at(hdr, 4 + 4 * k);
+            }
             let mut p = pos + BLOCK_HEADER as u64;
-            for k in 0..count {
-                let cmd = u32_at(&hdr, 4 + 4 * k);
+            for &cmd in cmds.iter().take(count) {
                 let stored = (cmd & 0xFF_FFFF) as usize;
                 let kind = cmd >> 24;
                 if kind <= 1 {
-                    let mut chunk = vec![0u8; stored];
-                    f.seek(SeekFrom::Start(p))?;
-                    f.read_exact(&mut chunk).context("IPAK data is cut off")?;
-                    let piece = if kind == 0 { chunk } else { lzo::decompress(&chunk, MAX_CHUNK)? };
+                    if p + stored as u64 > end {
+                        bail!("IPAK data is cut off");
+                    }
+                    ensure_slice(&mut window_base, &mut window, p, stored)?;
+                    let c_off = (p - window_base) as usize;
+                    let chunk = &window[c_off..c_off + stored];
                     if out.len() < cur {
                         out.resize(cur, 0);
                     }
-                    let to = cur + piece.len();
-                    if out.len() < to {
-                        out.resize(to, 0);
+                    if kind == 0 {
+                        let to = cur + chunk.len();
+                        if out.len() < to {
+                            out.resize(to, 0);
+                        }
+                        out[cur..to].copy_from_slice(chunk);
+                        cur = to;
+                    } else {
+                        let piece = lzo::decompress(chunk, MAX_CHUNK)?;
+                        let to = cur + piece.len();
+                        if out.len() < to {
+                            out.resize(to, 0);
+                        }
+                        out[cur..to].copy_from_slice(&piece);
+                        cur = to;
                     }
-                    out[cur..to].copy_from_slice(&piece);
-                    cur = to;
                 }
                 p += stored as u64;
             }

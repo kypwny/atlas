@@ -3,6 +3,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/logo/atlas.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/logo/atlas.ico");

@@ -2,7 +2,7 @@
 //! the build's `.ff` files) and does nothing without it.
 
 use atlas::zone::nx1;
-use atlas::zone::nx1_walk::{walk_file, Game};
+use atlas::zone::schema_walk::{walk_file, Game};
 use std::path::PathBuf;
 
 fn folder() -> Option<PathBuf> {

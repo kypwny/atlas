@@ -187,6 +187,71 @@ pub struct Camera {
     pub radius: f32,
 }
 
+/// Standard Radiant/Blender camera orientation presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraPreset {
+    Perspective,
+    TopXy,
+    FrontXz,
+    SideYz,
+}
+
+impl CameraPreset {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Perspective, "Persp"),
+        (Self::TopXy, "XY"),
+        (Self::FrontXz, "XZ"),
+        (Self::SideYz, "YZ"),
+    ];
+
+    pub fn apply(self, cam: &mut Camera) {
+        match self {
+            Self::Perspective => {
+                cam.yaw = -0.7;
+                cam.pitch = 0.35;
+            }
+            Self::TopXy => {
+                cam.yaw = -std::f32::consts::FRAC_PI_2;
+                cam.pitch = 1.49;
+            }
+            Self::FrontXz => {
+                cam.yaw = -std::f32::consts::FRAC_PI_2;
+                cam.pitch = 0.0;
+            }
+            Self::SideYz => {
+                cam.yaw = 0.0;
+                cam.pitch = 0.0;
+            }
+        }
+    }
+}
+
+/// Draws a compact 3D X/Y/Z orientation triad in the bottom-right corner of a viewport.
+pub fn draw_orientation_triad(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    camera: &Camera,
+    markers: &crate::theme::MarkerColors,
+) {
+    let (_, right, up) = camera.axes();
+    let center = egui::Pos2::new(rect.right() - 40.0, rect.bottom() - 40.0);
+    let len = 24.0;
+    painter.circle_filled(center, 28.0, egui::Color32::from_rgba_unmultiplied(markers.viewport_bg[0], markers.viewport_bg[1], markers.viewport_bg[2], 175));
+    let axes = [
+        (Vec3::X, "X", egui::Color32::from_rgb(markers.gizmo_x[0], markers.gizmo_x[1], markers.gizmo_x[2])),
+        (Vec3::Y, "Y", egui::Color32::from_rgb(markers.gizmo_y[0], markers.gizmo_y[1], markers.gizmo_y[2])),
+        (Vec3::Z, "Z", egui::Color32::from_rgb(markers.gizmo_z[0], markers.gizmo_z[1], markers.gizmo_z[2])),
+    ];
+    for (axis, label, col) in axes {
+        let sx = axis.dot(right) * len;
+        let sy = -axis.dot(up) * len;
+        let tip = egui::Pos2::new(center.x + sx, center.y + sy);
+        painter.line_segment([center, tip], egui::Stroke::new(2.0, col));
+        let lbl_pos = egui::Pos2::new(center.x + sx * 1.28, center.y + sy * 1.28);
+        painter.text(lbl_pos, egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(9.5), col);
+    }
+}
+
 const FOV_Y: f32 = 50.0 * std::f32::consts::PI / 180.0;
 
 impl Default for Camera {
@@ -282,16 +347,72 @@ impl Camera {
     }
 
     fn matrices(&self, aspect: f32) -> (Mat4, Vec3, Vec3) {
+        self.matrices_with_fov(aspect, FOV_Y)
+    }
+
+    pub(crate) fn matrices_for_backend(&self, aspect: f32, fov_y: f32) -> (Mat4, Vec3, Vec3) {
+        self.matrices_with_fov(aspect, fov_y)
+    }
+
+    fn matrices_with_fov(&self, aspect: f32, fov_y: f32) -> (Mat4, Vec3, Vec3) {
         let (dir, right, up) = self.axes();
         let eye = self.target + dir * self.dist;
         let view = glam::camera::rh::view::look_at_mat4(eye, self.target, up);
         let near = (self.dist * 0.005).min(4.0).max(self.radius * 0.0005).min(self.dist * 0.2).max(0.05);
         let far = (self.dist + self.radius * 16.0).max(self.dist * 8.0);
         // DirectX-style clip space (depth 0..1, Y up): the convention Direct3D 9 uses.
-        let proj = glam::camera::rh::proj::directx::perspective(FOV_Y, aspect, near, far);
+        let proj = glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far);
         // Key light from above-left of the viewer, so shapes read the same from any angle.
         let light = (dir + right * -0.5 + up * 0.8).normalize();
         (proj * view, eye, light)
+    }
+}
+
+/// Six view-frustum planes extracted from a DirectX-convention (`0 <= z <= w`) `view_proj` matrix.
+/// Each plane `(a, b, c, d)` satisfies `a*x + b*y + c*z + d >= 0` for points inside the frustum.
+#[derive(Clone, Copy, Debug)]
+pub struct Frustum {
+    planes: [Vec4; 6],
+}
+
+impl Frustum {
+    #[must_use]
+    pub fn from_view_proj(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let norm = |p: Vec4| {
+            let len = p.truncate().length();
+            if len > 1e-6 { p / len } else { p }
+        };
+        Self {
+            planes: [
+                norm(r3 + r0), // left
+                norm(r3 - r0), // right
+                norm(r3 + r1), // bottom
+                norm(r3 - r1), // top
+                norm(r2),      // near (z >= 0)
+                norm(r3 - r2), // far  (z <= w)
+            ],
+        }
+    }
+
+    /// Returns `true` when the axis-aligned box `[min, max]` intersects or lies inside the frustum.
+    #[must_use]
+    pub fn intersects_aabb(&self, min: Vec3, max: Vec3) -> bool {
+        if !(min.x <= max.x && min.y <= max.y && min.z <= max.z) {
+            return true;
+        }
+        for p in &self.planes {
+            let px = if p.x >= 0.0 { max.x } else { min.x };
+            let py = if p.y >= 0.0 { max.y } else { min.y };
+            let pz = if p.z >= 0.0 { max.z } else { min.z };
+            if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -305,6 +426,8 @@ struct SurfaceDraw {
     index_count: u32,
     first_edge: u32,
     edge_count: u32,
+    /// Cached world-space AABB `[min, max]` for fast CPU view-frustum culling.
+    bounds: [Vec3; 2],
 }
 
 /// A vertex of an effect quad: position, texture coordinate and colour (RGBA).
@@ -316,6 +439,7 @@ pub struct FxVertex {
 }
 
 /// Effect quads of one material, drawn after the scene in the order given, depth tested but not written.
+#[derive(Clone)]
 pub struct FxBatch {
     /// The colour image; `None` draws a soft round spot.
     pub texture: Option<String>,
@@ -407,6 +531,8 @@ pub struct Viewer {
     layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     textures: HashMap<String, GpuTex>,
+    tex_bytes: u64,
+    tex_tick: u64,
     groups: HashMap<[Option<String>; 3], wgpu::BindGroup>,
     samplers: [wgpu::Sampler; 4],
     white: GpuTex,
@@ -424,6 +550,20 @@ pub struct Viewer {
     light_view: LightView,
     /// Optional map sun, sky dome, and atmospheric distance fog.
     atmosphere: Option<Atmosphere>,
+    /// Optional procedural studio sky gradient `(zenith_rgb, horizon_rgb)` when `atmosphere` is `None`.
+    studio_sky: Option<([f32; 3], [f32; 3])>,
+    /// Optional reference ground grid `(spacing, half_extent)` on `Z = 0`.
+    grid: Option<(f32, f32)>,
+    /// Cached GPU buffer for `grid` so enabling the grid never recreates a buffer every frame.
+    grid_cache: Option<((u32, u32), wgpu::Buffer, u32)>,
+    /// Vertical field of view in radians (defaults to 50°).
+    fov_y: f32,
+    /// Last render pass CPU submission time in milliseconds.
+    last_render_ms: f32,
+    /// Draw calls recorded in the last render pass.
+    last_draw_calls: usize,
+    /// Surfaces culled by view-frustum testing in the last render pass.
+    last_culled_draws: usize,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     target: Option<Target>,
@@ -433,6 +573,16 @@ pub struct Viewer {
     fx_models: Option<FxModelDraws>,
     /// The theme's render colours; `set_chrome` from the UI, the built-in dark look when headless.
     chrome: RenderChrome,
+    requested_backend: crate::render_scene::RenderBackend,
+    active_backend: crate::render_scene::RenderBackend,
+    backend_dirty: bool,
+    backend_note: Option<String>,
+    mirror: crate::render_scene::CpuSceneMirror,
+    prepared_d3d: Option<crate::render_scene::PreparedD3dScene>,
+    fx_batches_cpu: Vec<FxBatch>,
+    d3d9: Option<crate::d3d9::D3d9Renderer>,
+    d3d11: Option<crate::d3d11::D3d11Renderer>,
+    bgra_target: Option<Target>,
 }
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -839,6 +989,21 @@ fn push_line(lines: &mut Vec<LightVertex>, a: Vec3, b: Vec3, color: [f32; 4]) {
     lines.push(LightVertex { pos: b.to_array(), color });
 }
 
+fn build_grid_vertices(spacing: f32, extent: f32) -> Vec<LightVertex> {
+    let mut gverts = Vec::new();
+    let steps = (extent / spacing).ceil().min(48.0) as i32;
+    let ext = steps as f32 * spacing;
+    for i in -steps..=steps {
+        let c = i as f32 * spacing;
+        let (major, axis_x, axis_y) = (i % 4 == 0, i == 0, i == 0);
+        let col_x = if axis_x { [0.85, 0.28, 0.28, 0.72] } else if major { [0.52, 0.54, 0.60, 0.42] } else { [0.38, 0.40, 0.46, 0.22] };
+        let col_y = if axis_y { [0.30, 0.82, 0.36, 0.72] } else if major { [0.52, 0.54, 0.60, 0.42] } else { [0.38, 0.40, 0.46, 0.22] };
+        push_line(&mut gverts, Vec3::new(-ext, c, 0.0), Vec3::new(ext, c, 0.0), col_x);
+        push_line(&mut gverts, Vec3::new(c, -ext, 0.0), Vec3::new(c, ext, 0.0), col_y);
+    }
+    gverts
+}
+
 /// A circle of radius `r` around `centre` in the plane spanned by the unit vectors `u` and `v`, as 32 line segments.
 fn push_ring(lines: &mut Vec<LightVertex>, centre: Vec3, u: Vec3, v: Vec3, r: f32, color: [f32; 4]) {
     const N: usize = 32;
@@ -940,10 +1105,17 @@ fn light_geometry(lights: &[LightMarker], view: &LightView, camera: &Camera, siz
     (tris, lines)
 }
 
+/// Soft VRAM budget for cached GPU textures per [`Viewer`] (`2 GiB` so 1,000+ material CoD maps stay 100% resident).
+const MAX_GPU_TEX_BYTES: u64 = 2048 * 1024 * 1024;
+/// Above `640 MiB` of resident textures, cap newly uploaded `2048+` mip chains at `1024x1024` (4x smaller, zero eviction).
+const MIP_TRIM_THRESHOLD_BYTES: u64 = 640 * 1024 * 1024;
+
 /// A texture on the GPU; bind groups combining up to three of them are built per surface.
 struct GpuTex {
     view: wgpu::TextureView,
     clamp: (bool, bool),
+    bytes: u64,
+    last_used: u64,
 }
 
 fn create_gpu_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &TexImage) -> GpuTex {
@@ -959,7 +1131,9 @@ fn create_gpu_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &TexImage
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    let mut bytes = 0u64;
     for (level, m) in img.mips.iter().enumerate() {
+        bytes = bytes.saturating_add(m.rgba.len() as u64);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &m.rgba,
@@ -967,7 +1141,7 @@ fn create_gpu_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &TexImage
             wgpu::Extent3d { width: m.width, height: m.height, depth_or_array_layers: 1 },
         );
     }
-    GpuTex { view: texture.create_view(&wgpu::TextureViewDescriptor::default()), clamp: (img.clamp_u, img.clamp_v) }
+    GpuTex { view: texture.create_view(&wgpu::TextureViewDescriptor::default()), clamp: (img.clamp_u, img.clamp_v), bytes, last_used: 0 }
 }
 
 /// A white spot fading to transparent at its rim: what effects without a loaded image draw.
@@ -1098,13 +1272,212 @@ impl Viewer {
         let black = solid_texture(&device, &queue, [0, 0, 0, 0]);
         let samplers = make_samplers(&device);
         let mut textures = HashMap::new();
-        textures.insert(SOFT_SPOT.to_string(), create_gpu_texture(&device, &queue, &soft_spot()));
-        Self { device, queue, renderer, layout, tex_layout, textures, groups: HashMap::new(), samplers, white, flat_normal, black, features: 3, module, pipeline_layout, pipelines: HashMap::new(), lines, light_pipes, sky_pipe, lights: Vec::new(), light_view: LightView::default(), atmosphere: None, uniforms, bind_group, target: None, scene: None, fx_pipelines: HashMap::new(), fx: None, fx_models: None, chrome: RenderChrome::default() }
+        let soft = create_gpu_texture(&device, &queue, &soft_spot());
+        let tex_bytes = soft.bytes;
+        textures.insert(SOFT_SPOT.to_string(), soft);
+        let initial_backend = crate::config::env_var("RENDERER")
+            .ok()
+            .and_then(|s| crate::render_scene::RenderBackend::from_code(&s))
+            .unwrap_or_default();
+        Self { device, queue, renderer, layout, tex_layout, textures, tex_bytes, tex_tick: 0, groups: HashMap::new(), samplers, white, flat_normal, black, features: 3, module, pipeline_layout, pipelines: HashMap::new(), lines, light_pipes, sky_pipe, lights: Vec::new(), light_view: LightView::default(), atmosphere: None, studio_sky: None, grid: None, grid_cache: None, fov_y: FOV_Y, last_render_ms: 0.0, last_draw_calls: 0, last_culled_draws: 0, uniforms, bind_group, target: None, scene: None, fx_pipelines: HashMap::new(), fx: None, fx_models: None, chrome: RenderChrome::default(), requested_backend: initial_backend, active_backend: initial_backend, backend_dirty: true, backend_note: None, mirror: crate::render_scene::CpuSceneMirror::default(), prepared_d3d: None, fx_batches_cpu: Vec::new(), d3d9: None, d3d11: None, bgra_target: None }
+    }
+
+    /// Sets vertical field of view in degrees (clamped to `15°..=120°`).
+    pub fn set_fov_deg(&mut self, deg: f32) {
+        self.fov_y = deg.clamp(15.0, 120.0).to_radians();
+    }
+
+    /// Sets an optional procedural studio sky gradient `(zenith_rgb, horizon_rgb)` for non-map viewports.
+    pub fn set_studio_sky(&mut self, sky: Option<([f32; 3], [f32; 3])>) {
+        self.studio_sky = sky;
+    }
+
+    /// Shows or hides a calibrated `Z = 0` reference ground grid (`spacing` units apart out to `±extent`).
+    pub fn set_grid(&mut self, show: bool, spacing: f32, extent: f32) {
+        self.grid = show.then_some((spacing.max(4.0), extent.max(64.0)));
+    }
+
+    /// CPU submission duration (ms) of the last [`Viewer::render`] call.
+    #[must_use]
+    pub fn last_render_ms(&self) -> f32 {
+        self.last_render_ms
+    }
+
+    /// Draw-call count submitted during the last [`Viewer::render`] call.
+    #[must_use]
+    pub fn last_draw_calls(&self) -> usize {
+        self.last_draw_calls
+    }
+
+    /// Surfaces culled by view-frustum testing during the last [`Viewer::render`] call.
+    #[must_use]
+    pub fn last_culled_draws(&self) -> usize {
+        self.last_culled_draws
+    }
+
+    /// Estimated VRAM bytes occupied by uploaded textures in this [`Viewer`].
+    #[must_use]
+    pub fn texture_memory_bytes(&self) -> u64 {
+        match self.active_backend {
+            crate::render_scene::RenderBackend::D3d9 => self.d3d9.as_ref().map_or(self.tex_bytes, crate::d3d9::D3d9Renderer::texture_memory_bytes),
+            crate::render_scene::RenderBackend::D3d11 => self.d3d11.as_ref().map_or(self.tex_bytes, crate::d3d11::D3d11Renderer::texture_memory_bytes),
+            crate::render_scene::RenderBackend::Wgpu => self.tex_bytes,
+        }
+    }
+
+    /// Selects the preferred 3D rendering backend (`D3D9`, `D3D11`, or `wgpu`), switching live on the next frame.
+    pub fn set_backend(&mut self, backend: crate::render_scene::RenderBackend) {
+        if self.requested_backend != backend {
+            self.requested_backend = backend;
+            self.backend_dirty = true;
+        }
+    }
+
+    #[must_use]
+    pub const fn requested_backend(&self) -> crate::render_scene::RenderBackend {
+        self.requested_backend
+    }
+
+    #[must_use]
+    pub const fn active_backend(&self) -> crate::render_scene::RenderBackend {
+        self.active_backend
+    }
+
+    #[must_use]
+    pub fn backend_note(&self) -> Option<&str> {
+        self.backend_note.as_deref()
+    }
+
+    #[must_use]
+    pub fn active_driver_label(&self) -> &'static str {
+        match self.active_backend {
+            crate::render_scene::RenderBackend::D3d9 => self.d3d9.as_ref().map_or("Direct3D 9", crate::d3d9::D3d9Renderer::driver_label),
+            crate::render_scene::RenderBackend::D3d11 => self.d3d11.as_ref().map_or("Direct3D 11", crate::d3d11::D3d11Renderer::driver_label),
+            crate::render_scene::RenderBackend::Wgpu => "wgpu",
+        }
+    }
+
+    /// Attaches game-client world metadata (lightmap UVs, multi-layer terrain weights, analytical lights,
+    /// inline embedded lightmap textures, and retail shader bytecode) to the current model.
+    pub fn set_world_extras(&mut self, mut extras: crate::render_scene::WorldSceneExtras) {
+        let inline = std::mem::take(&mut extras.inline_images);
+        for (name, img) in &inline {
+            self.upload_texture(name, img);
+        }
+        self.mirror.extras = extras;
+        self.rebuild_d3d_scene();
+    }
+
+    fn rebuild_d3d_scene(&mut self) {
+        let need_prep = self.d3d9.is_some()
+            || self.d3d11.is_some()
+            || self.requested_backend != crate::render_scene::RenderBackend::Wgpu;
+        if !need_prep {
+            self.prepared_d3d = None;
+            return;
+        }
+        self.prepared_d3d = self.mirror.model.as_ref().map(|m| {
+            crate::render_scene::PreparedD3dScene::build(
+                m,
+                &self.mirror.surface_textures,
+                &self.mirror.states,
+                &self.mirror.env,
+                &self.mirror.extras,
+                &self.chrome.surface_palette,
+            )
+        });
+        if let Some(r) = &mut self.d3d9 {
+            r.set_scene(self.prepared_d3d.as_ref());
+        }
+        if let Some(r) = &mut self.d3d11 {
+            r.set_scene(self.prepared_d3d.as_ref());
+        }
+    }
+
+    fn ensure_active_backend(&mut self) {
+        if !self.backend_dirty {
+            return;
+        }
+        self.backend_dirty = false;
+        self.backend_note = None;
+        match self.requested_backend {
+            crate::render_scene::RenderBackend::Wgpu => {
+                self.active_backend = crate::render_scene::RenderBackend::Wgpu;
+            }
+            crate::render_scene::RenderBackend::D3d9 => {
+                if self.d3d9.is_none() {
+                    match crate::d3d9::D3d9Renderer::new() {
+                        Ok(mut r) => {
+                            for (k, img) in &self.mirror.textures {
+                                r.upload_texture(k, img);
+                            }
+                            self.d3d9 = Some(r);
+                            self.rebuild_d3d_scene();
+                        }
+                        Err(e) => {
+                            let msg = format!("D3D9 unavailable ({e:#}); fell back to wgpu");
+                            crate::log::log(&msg);
+                            self.backend_note = Some(msg);
+                            self.active_backend = crate::render_scene::RenderBackend::Wgpu;
+                            return;
+                        }
+                    }
+                } else if self.prepared_d3d.is_none() && self.mirror.model.is_some() {
+                    self.rebuild_d3d_scene();
+                }
+                self.active_backend = crate::render_scene::RenderBackend::D3d9;
+            }
+            crate::render_scene::RenderBackend::D3d11 => {
+                if self.d3d11.is_none() {
+                    match crate::d3d11::D3d11Renderer::new() {
+                        Ok(mut r) => {
+                            for (k, img) in &self.mirror.textures {
+                                r.upload_texture(k, img);
+                            }
+                            self.d3d11 = Some(r);
+                            self.rebuild_d3d_scene();
+                        }
+                        Err(e) => {
+                            let msg = format!("D3D11 unavailable ({e:#}); fell back to wgpu");
+                            crate::log::log(&msg);
+                            self.backend_note = Some(msg);
+                            self.active_backend = crate::render_scene::RenderBackend::Wgpu;
+                            return;
+                        }
+                    }
+                } else if self.prepared_d3d.is_none() && self.mirror.model.is_some() {
+                    self.rebuild_d3d_scene();
+                }
+                self.active_backend = crate::render_scene::RenderBackend::D3d11;
+            }
+        }
+    }
+
+    /// Frees all uploaded scene textures (keeping the built-in soft spot) and clears bind groups.
+    pub fn clear_textures(&mut self) {
+        self.textures.retain(|k, _| k == SOFT_SPOT);
+        self.tex_bytes = self.textures.values().map(|t| t.bytes).sum();
+        self.groups.clear();
+        self.mirror.textures.clear();
+        if let Some(r) = &mut self.d3d9 {
+            r.clear_textures();
+        }
+        if let Some(r) = &mut self.d3d11 {
+            r.clear_textures();
+        }
     }
 
     /// Uploads a model, replacing the previous one. Returns one entry per surface.
     pub fn set_model(&mut self, model: Option<&Model>, surface_textures: &[SurfaceTextures], states: &[Option<MaterialState>], env: &[Option<[f32; 4]>]) {
         use wgpu::util::DeviceExt;
+        self.mirror.model = model.cloned();
+        self.mirror.surface_textures = surface_textures.to_vec();
+        self.mirror.states = states.to_vec();
+        self.mirror.env = env.to_vec();
+        if model.is_none() {
+            self.mirror.extras = Default::default();
+        }
+        self.rebuild_d3d_scene();
         let Some(model) = model else {
             self.scene = None;
             return;
@@ -1147,6 +1520,12 @@ impl Viewer {
                     }
                 }
             }
+            let (mut bmin, mut bmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for v in &s.vertices {
+                let p = Vec3::from(v.pos);
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
             draws.push(SurfaceDraw {
                 vbuf,
                 base,
@@ -1159,6 +1538,7 @@ impl Viewer {
                 index_count: indices.len() as u32 - first_index,
                 first_edge,
                 edge_count: edges.len() as u32 - first_edge,
+                bounds: [bmin, bmax],
             });
         }
         // Empty buffers are not allowed in some backends; pad with one zeroed element.
@@ -1193,22 +1573,31 @@ impl Viewer {
             return;
         }
         let mut dirty = vec![false; scene.cpu.len()];
-        for (d, s) in scene.draws.iter().zip(&model.surfaces) {
+        for (d, s) in scene.draws.iter_mut().zip(&model.surfaces) {
             let Some(chunk) = scene.cpu.get_mut(d.vbuf) else { continue };
             let base = d.base as usize;
             if base + s.vertices.len() > chunk.len() {
                 continue;
             }
+            let (mut bmin, mut bmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
             for (g, v) in chunk[base..].iter_mut().zip(&s.vertices) {
                 g.pos = v.pos;
                 g.normal = v.normal;
+                let p = Vec3::from(v.pos);
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
             }
+            d.bounds = [bmin, bmax];
             dirty[d.vbuf] = true;
         }
         for (i, chunk) in scene.cpu.iter().enumerate() {
             if dirty[i] {
                 self.queue.write_buffer(&scene.vertices[i], 0, bytemuck::cast_slice(chunk));
             }
+        }
+        if self.d3d9.is_some() || self.d3d11.is_some() || self.requested_backend != crate::render_scene::RenderBackend::Wgpu {
+            self.mirror.model = Some(model.clone());
+            self.rebuild_d3d_scene();
         }
     }
 
@@ -1217,21 +1606,34 @@ impl Viewer {
     pub fn update_surface(&mut self, index: usize, surface: &Surface) {
         let Some(scene) = &mut self.scene else { return };
         let Scene { cpu, vertices, draws, .. } = scene;
-        let Some(d) = draws.get(index) else { return };
+        let Some(d) = draws.get_mut(index) else { return };
         let (vbuf, base) = (d.vbuf, d.base as usize);
         let Some(chunk) = cpu.get_mut(vbuf) else { return };
         if base + surface.vertices.len() > chunk.len() {
             return;
         }
+        let (mut bmin, mut bmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
         for (g, v) in chunk[base..base + surface.vertices.len()].iter_mut().zip(&surface.vertices) {
             g.pos = v.pos;
             g.normal = v.normal;
+            let p = Vec3::from(v.pos);
+            bmin = bmin.min(p);
+            bmax = bmax.max(p);
         }
+        d.bounds = [bmin, bmax];
         let bytes = bytemuck::cast_slice(&chunk[base..base + surface.vertices.len()]);
         let offset = (base * std::mem::size_of::<GpuVertex>()) as u64;
         self.queue.write_buffer(&vertices[vbuf], offset, bytes);
+        if let Some(m) = &mut self.mirror.model
+            && let Some(dst) = m.surfaces.get_mut(index)
+        {
+            *dst = surface.clone();
+            if self.d3d9.is_some() || self.d3d11.is_some() || self.requested_backend != crate::render_scene::RenderBackend::Wgpu {
+                self.rebuild_d3d_scene();
+            }
+        }
     }
-    pub fn set_fx_models(&mut self, models: &[FxModel]) {
+    pub fn set_fx_models(&mut self, models: &[FxModel<'_>]) {
         use wgpu::util::DeviceExt;
         let mut vertices: Vec<GpuVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
@@ -1280,6 +1682,10 @@ impl Viewer {
     /// Replaces the effect quads drawn over the scene (an empty list removes them).
     pub fn set_fx(&mut self, batches: &[FxBatch]) {
         use wgpu::util::DeviceExt;
+        if batches.is_empty() && self.fx.is_none() && self.fx_batches_cpu.is_empty() {
+            return;
+        }
+        self.fx_batches_cpu = batches.to_vec();
         let mut vertices: Vec<GpuVertex> = Vec::new();
         let mut draws = Vec::new();
         for b in batches {
@@ -1356,9 +1762,63 @@ impl Viewer {
     }
 
     pub fn upload_texture(&mut self, name: &str, img: &TexImage) {
-        let tex = create_gpu_texture(&self.device, &self.queue, img);
-        self.textures.insert(name.to_ascii_lowercase(), tex);
-        self.groups.clear();
+        let key = name.to_ascii_lowercase();
+        let trimmed: TexImage;
+        let eff_img = if self.tex_bytes >= MIP_TRIM_THRESHOLD_BYTES
+            && img.mips.len() > 1
+            && (img.mips[0].width > 1024 || img.mips[0].height > 1024)
+        {
+            let start = img
+                .mips
+                .iter()
+                .position(|m| m.width <= 1024 && m.height <= 1024)
+                .unwrap_or(img.mips.len() - 1);
+            trimmed = TexImage {
+                mips: img.mips[start..].to_vec(),
+                clamp_u: img.clamp_u,
+                clamp_v: img.clamp_v,
+            };
+            &trimmed
+        } else {
+            img
+        };
+        self.mirror.textures.insert(key.clone(), eff_img.clone());
+        if let Some(r) = &mut self.d3d9 {
+            r.upload_texture(&key, eff_img);
+        }
+        if let Some(r) = &mut self.d3d11 {
+            r.upload_texture(&key, eff_img);
+        }
+        let mut tex = create_gpu_texture(&self.device, &self.queue, eff_img);
+        self.tex_tick = self.tex_tick.wrapping_add(1);
+        tex.last_used = self.tex_tick;
+        let new_bytes = tex.bytes;
+        if let Some(old) = self.textures.insert(key.clone(), tex) {
+            self.tex_bytes = self.tex_bytes.saturating_sub(old.bytes);
+        }
+        self.tex_bytes = self.tex_bytes.saturating_add(new_bytes);
+        // Only invalidate bind groups that actually reference `key` (instead of wiping all bind groups).
+        self.groups.retain(|k, _| !k.iter().flatten().any(|n| n == &key));
+        // Evict least-recently-used textures when VRAM budget is exceeded.
+        if self.tex_bytes > MAX_GPU_TEX_BYTES {
+            let mut evictable: Vec<(u64, String, u64)> = self
+                .textures
+                .iter()
+                .filter(|(k, _)| k.as_str() != SOFT_SPOT && k.as_str() != key.as_str())
+                .map(|(k, t)| (t.last_used, k.clone(), t.bytes))
+                .collect();
+            evictable.sort_by_key(|(tick, _, _)| *tick);
+            for (_, k, sz) in evictable {
+                if self.tex_bytes <= MAX_GPU_TEX_BYTES {
+                    break;
+                }
+                if self.textures.remove(&k).is_some() {
+                    self.tex_bytes = self.tex_bytes.saturating_sub(sz);
+                    self.groups.retain(|gk, _| !gk.iter().flatten().any(|n| n == &k));
+                    self.mirror.textures.remove(&k);
+                }
+            }
+        }
     }
 
     /// Turns the normal-map and specular-map contributions on or off.
@@ -1368,6 +1828,13 @@ impl Viewer {
 
     /// Makes sure the bind group for this combination of colour / normal / specular maps exists.
     fn ensure_group(&mut self, key: &[Option<String>; 3]) {
+        self.tex_tick = self.tex_tick.wrapping_add(1);
+        let tick = self.tex_tick;
+        for name in key.iter().flatten() {
+            if let Some(t) = self.textures.get_mut(name) {
+                t.last_used = tick;
+            }
+        }
         if self.groups.contains_key(key) {
             return;
         }
@@ -1409,7 +1876,10 @@ impl Viewer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: COLOR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1430,14 +1900,198 @@ impl Viewer {
         self.target = Some(Target { texture, view, depth, id, size });
     }
 
+    fn ensure_bgra_target(&mut self, size: (u32, u32)) {
+        if self.bgra_target.as_ref().is_some_and(|t| t.size == size) {
+            return;
+        }
+        if let Some(old) = self.bgra_target.take()
+            && let (Some(r), Some(id)) = (&self.renderer, old.id)
+        {
+            r.write().free_texture(&id);
+        }
+        let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("d3d9_bgra_color"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = self
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("d3d9_dummy_depth"),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let id = self.renderer.as_ref().map(|r| r.write().register_native_texture(&self.device, &view, wgpu::FilterMode::Linear));
+        self.bgra_target = Some(Target { texture, view, depth, id, size });
+    }
+
     /// Draws the scene; returns the egui texture to show (None when headless). `visible[i]` selects surfaces.
     pub fn render(&mut self, size: (u32, u32), camera: &Camera, shading: Shading, cull: Cull, wireframe: bool, visible: &[bool]) -> Option<TextureId> {
+        let render_start = std::time::Instant::now();
         let size = (size.0.clamp(16, 8192), size.1.clamp(16, 8192));
+        self.ensure_active_backend();
+
+        if self.active_backend == crate::render_scene::RenderBackend::D3d9 {
+            let d3d_size = (size.0.min(4096), size.1.min(4096));
+            let gverts = self.grid.map_or_else(Vec::new, |(sp, ext)| build_grid_vertices(sp, ext));
+            let (ltris, llines) = if self.light_view.show && !self.lights.is_empty() {
+                light_geometry(&self.lights, &self.light_view, camera, d3d_size, &self.chrome)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let d3d9_res = self.d3d9.as_mut().map(|r| {
+                let bytes = r
+                    .render_bgra(
+                        d3d_size,
+                        camera,
+                        self.fov_y,
+                        shading,
+                        cull,
+                        wireframe,
+                        visible,
+                        self.features,
+                        self.atmosphere,
+                        self.studio_sky,
+                        self.chrome.viewport_bg,
+                        &self.mirror.extras,
+                        bytemuck::cast_slice(&gverts),
+                        bytemuck::cast_slice(&ltris),
+                        bytemuck::cast_slice(&llines),
+                        &self.fx_batches_cpu,
+                    )?
+                    .to_vec();
+                Ok::<_, anyhow::Error>((bytes, r.last_draw_calls(), r.last_culled_draws()))
+            });
+            match d3d9_res {
+                Some(Ok((bgra, draws, culled))) => {
+                    self.ensure_bgra_target(d3d_size);
+                    if let Some(t) = &self.bgra_target {
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &t.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &bgra,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(d3d_size.0 * 4),
+                                rows_per_image: Some(d3d_size.1),
+                            },
+                            wgpu::Extent3d {
+                                width: d3d_size.0,
+                                height: d3d_size.1,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        self.last_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+                        self.last_draw_calls = draws;
+                        self.last_culled_draws = culled;
+                        return t.id;
+                    }
+                }
+                Some(Err(e)) => {
+                    let msg = format!("D3D9 render failed ({e:#}); fell back to wgpu");
+                    crate::log::log(&msg);
+                    self.backend_note = Some(msg);
+                    self.active_backend = crate::render_scene::RenderBackend::Wgpu;
+                }
+                None => {
+                    self.active_backend = crate::render_scene::RenderBackend::Wgpu;
+                }
+            }
+        } else if self.active_backend == crate::render_scene::RenderBackend::D3d11 {
+            let d3d_size = (size.0.min(4096), size.1.min(4096));
+            let gverts = self.grid.map_or_else(Vec::new, |(sp, ext)| build_grid_vertices(sp, ext));
+            let (ltris, llines) = if self.light_view.show && !self.lights.is_empty() {
+                light_geometry(&self.lights, &self.light_view, camera, d3d_size, &self.chrome)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let d3d11_res = self.d3d11.as_mut().map(|r| {
+                let bytes = r
+                    .render_rgba(
+                        d3d_size,
+                        camera,
+                        self.fov_y,
+                        shading,
+                        cull,
+                        wireframe,
+                        visible,
+                        self.features,
+                        self.atmosphere,
+                        self.studio_sky,
+                        self.chrome.viewport_bg,
+                        &self.mirror.extras,
+                        bytemuck::cast_slice(&gverts),
+                        bytemuck::cast_slice(&ltris),
+                        bytemuck::cast_slice(&llines),
+                        &self.fx_batches_cpu,
+                    )?
+                    .to_vec();
+                Ok::<_, anyhow::Error>((bytes, r.last_draw_calls(), r.last_culled_draws()))
+            });
+            match d3d11_res {
+                Some(Ok((rgba, draws, culled))) => {
+                    self.ensure_target(d3d_size);
+                    if let Some(t) = &self.target {
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &t.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &rgba,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(d3d_size.0 * 4),
+                                rows_per_image: Some(d3d_size.1),
+                            },
+                            wgpu::Extent3d {
+                                width: d3d_size.0,
+                                height: d3d_size.1,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        self.last_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+                        self.last_draw_calls = draws;
+                        self.last_culled_draws = culled;
+                        return t.id;
+                    }
+                }
+                Some(Err(e)) => {
+                    let msg = format!("D3D11 render failed ({e:#}); fell back to wgpu");
+                    crate::log::log(&msg);
+                    self.backend_note = Some(msg);
+                    self.active_backend = crate::render_scene::RenderBackend::Wgpu;
+                }
+                None => {
+                    self.active_backend = crate::render_scene::RenderBackend::Wgpu;
+                }
+            }
+        }
+
+        let mut draw_calls = 0usize;
         self.ensure_target(size);
-        let (view_proj, eye, cam_light) = camera.matrices(size.0 as f32 / size.1 as f32);
+        let (view_proj, eye, cam_light) = camera.matrices_with_fov(size.0 as f32 / size.1 as f32, self.fov_y);
         let inv_view_proj = view_proj.inverse();
-        let (light_vec, sun_color, sky_color, fog_color) = match self.atmosphere {
-            Some(a) => {
+        let (light_vec, sun_color, sky_color, fog_color) = match (self.atmosphere, self.studio_sky) {
+            (Some(a), _) => {
                 let d = Vec3::from(a.sun_dir);
                 let l = if d.length_squared() > 1e-6 { d.normalize() } else { cam_light };
                 (
@@ -1447,7 +2101,13 @@ impl Viewer {
                     [a.fog_color[0], a.fog_color[1], a.fog_color[2], a.fog_opacity.clamp(0.0, 0.85)],
                 )
             }
-            None => (cam_light, [1.0, 1.0, 1.0, 0.0], [0.0; 4], [0.0; 4]),
+            (None, Some((zenith, horizon))) => (
+                cam_light,
+                [0.0, 0.0, 0.0, 0.0],
+                [zenith[0], zenith[1], zenith[2], 0.0],
+                [horizon[0], horizon[1], horizon[2], 0.0],
+            ),
+            (None, None) => (cam_light, [1.0, 1.0, 1.0, 0.0], [0.0; 4], [0.0; 4]),
         };
         let uniforms = Uniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -1462,12 +2122,18 @@ impl Viewer {
             _pad: [0; 2],
         };
         self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
-        // Plan the draws: with textured shading every surface uses its material's blend, alpha test, cull and depth
-        // state and surfaces are drawn in sort-key order (opaque first); other modes draw plain opaque geometry.
+        // Plan the draws: frustum-cull off-screen surfaces, then sort opaque before blended and batch
+        // consecutive draws by (pipeline, vertex buffer, textures) to minimize Vulkan state binds.
+        let frustum = Frustum::from_view_proj(view_proj);
+        let mut culled_draws = 0usize;
         let mut plan: Vec<(usize, PipeKey)> = Vec::new();
         if let Some(scene) = &self.scene {
             for (i, d) in scene.draws.iter().enumerate() {
                 if !(visible.get(i).copied().unwrap_or(true) && d.index_count > 0) {
+                    continue;
+                }
+                if !frustum.intersects_aabb(d.bounds[0], d.bounds[1]) {
+                    culled_draws += 1;
                     continue;
                 }
                 let state = if shading == Shading::Textured { d.state } else { None };
@@ -1491,8 +2157,21 @@ impl Viewer {
                 plan.push((i, key));
             }
             if shading == Shading::Textured {
-                // Opaque and alpha-cutout surfaces first, then blended surfaces in sort-key order.
-                plan.sort_by_key(|(i, key)| (key.blend.is_some(), scene.draws[*i].state.map_or(0, |st| st.sort_key)));
+                // Opaque and alpha-cutout surfaces first, then blended in sort-key order; within each
+                // bucket, group by pipeline, vertex buffer, and texture set to minimize bind switches.
+                plan.sort_by(|(ia, ka), (ib, kb)| {
+                    let da = &scene.draws[*ia];
+                    let db = &scene.draws[*ib];
+                    let sk_a = da.state.map_or(0, |st| st.sort_key);
+                    let sk_b = db.state.map_or(0, |st| st.sort_key);
+                    ka.blend
+                        .is_some()
+                        .cmp(&kb.blend.is_some())
+                        .then_with(|| sk_a.cmp(&sk_b))
+                        .then_with(|| (ka.blend, ka.cull, ka.depth_write, ka.offset).cmp(&(kb.blend, kb.cull, kb.depth_write, kb.offset)))
+                        .then_with(|| da.vbuf.cmp(&db.vbuf))
+                        .then_with(|| da.textures.cmp(&db.textures))
+                });
             }
         }
         let none_key: [Option<String>; 3] = [None, None, None];
@@ -1525,6 +2204,19 @@ impl Viewer {
                 self.pipelines.insert(*key, p);
             }
         }
+        if let Some((spacing, extent)) = self.grid {
+            let gkey = (spacing.to_bits(), extent.to_bits());
+            if !self.grid_cache.as_ref().is_some_and(|(k, _, _)| *k == gkey) {
+                use wgpu::util::DeviceExt;
+                let gverts = build_grid_vertices(spacing, extent);
+                let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("grid_vertices"),
+                    contents: bytemuck::cast_slice(&gverts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                self.grid_cache = Some((gkey, buf, gverts.len() as u32));
+            }
+        }
         let light_bufs = if self.light_view.show && !self.lights.is_empty() {
             use wgpu::util::DeviceExt;
             let (tris, lines) = light_geometry(&self.lights, &self.light_view, camera, size, &self.chrome);
@@ -1553,24 +2245,43 @@ impl Viewer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if self.atmosphere.is_some() && shading == Shading::Textured {
+            if (self.atmosphere.is_some() && shading == Shading::Textured) || self.studio_sky.is_some() {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.sky_pipe);
                 pass.draw(0..3, 0..1);
+                draw_calls += 1;
+            }
+            if self.grid.is_some()
+                && let Some((_, gb, gcount)) = &self.grid_cache
+            {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.light_pipes[3]);
+                pass.set_vertex_buffer(0, gb.slice(..));
+                pass.draw(0..*gcount, 0..1);
+                draw_calls += 1;
             }
             if let Some(scene) = &self.scene {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
                 let mut bound_vbuf: Option<usize> = None;
+                let mut bound_pipe: Option<PipeKey> = None;
+                let mut bound_tex: Option<&[Option<String>; 3]> = None;
                 for (i, key) in &plan {
                     let d = &scene.draws[*i];
                     if bound_vbuf != Some(d.vbuf) {
                         pass.set_vertex_buffer(0, scene.vertices[d.vbuf].slice(..));
                         bound_vbuf = Some(d.vbuf);
                     }
-                    pass.set_pipeline(&self.pipelines[key]);
-                    pass.set_bind_group(1, &self.groups[&d.textures], &[]);
+                    if bound_pipe != Some(*key) {
+                        pass.set_pipeline(&self.pipelines[key]);
+                        bound_pipe = Some(*key);
+                    }
+                    if bound_tex != Some(&d.textures) {
+                        pass.set_bind_group(1, &self.groups[&d.textures], &[]);
+                        bound_tex = Some(&d.textures);
+                    }
                     pass.draw_indexed(d.first_index..d.first_index + d.index_count, 0, 0..1);
+                    draw_calls += 1;
                 }
                 if wireframe {
                     pass.set_pipeline(&self.lines);
@@ -1624,12 +2335,16 @@ impl Viewer {
             }
         }
         self.queue.submit(Some(encoder.finish()));
+        self.last_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+        self.last_draw_calls = draw_calls;
+        self.last_culled_draws = culled_draws;
         target.id
     }
 
     /// Reads the last rendered frame back as RGBA8 (for tests and screenshots).
     pub fn read_back(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let t = self.target.as_ref()?;
+        let is_bgra = self.active_backend == crate::render_scene::RenderBackend::D3d9;
+        let t = if is_bgra { self.bgra_target.as_ref()? } else { self.target.as_ref()? };
         let (w, h) = t.size;
         let row = (w * 4).next_multiple_of(256);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1657,12 +2372,71 @@ impl Viewer {
         for y in 0..h {
             out.extend_from_slice(&data[(y * row) as usize..(y * row + w * 4) as usize]);
         }
+        if is_bgra {
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
         Some((w, h, out))
     }
 
     pub fn layout(&self) -> &wgpu::BindGroupLayout {
         &self.layout
     }
+}
+
+/// Compact 3D viewport toolbar selector for [`crate::render_scene::RenderBackend`] (`D3D9`, `D3D11`, `wgpu`).
+/// Returns `true` when the user chose a different backend.
+pub fn renderer_dropdown_ui(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected: &mut crate::render_scene::RenderBackend,
+    mut viewer: Option<&mut Viewer>,
+) -> bool {
+    if let Some(v) = viewer.as_deref_mut() {
+        v.set_backend(*selected);
+    }
+    let active_note = viewer.as_deref().and_then(|v| {
+        (!v.backend_dirty && v.active_backend() != *selected).then(|| {
+            format!(
+                "{} -> {}",
+                selected.code().to_uppercase(),
+                v.active_backend().code().to_uppercase()
+            )
+        })
+    });
+    let text = active_note.unwrap_or_else(|| selected.label().to_string());
+    let prev = *selected;
+    let resp = egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            for (b, label) in crate::render_scene::RenderBackend::ALL {
+                ui.selectable_value(selected, b, label)
+                    .on_hover_text(b.tooltip());
+            }
+        })
+        .response;
+    let hover = match viewer.as_deref() {
+        Some(v) => match v.backend_note() {
+            Some(note) => format!(
+                "Active driver: {} ({note})\n{}",
+                v.active_driver_label(),
+                selected.tooltip()
+            ),
+            None => format!(
+                "Active driver: {}\n{}",
+                v.active_driver_label(),
+                selected.tooltip()
+            ),
+        },
+        None => selected.tooltip().to_string(),
+    };
+    resp.on_hover_text(hover);
+    let changed = *selected != prev;
+    if changed && let Some(v) = viewer {
+        v.set_backend(*selected);
+    }
+    changed
 }
 
 /// Shows the rendered texture filling `ui`'s remaining space; returns the
@@ -1772,5 +2546,19 @@ mod tests {
         let delta = cam.eye() - eye0;
         let expected = fwd * 20.0 + right * 10.0 + Vec3::Z * 5.0;
         assert!((delta - expected).length() < 1e-4);
+    }
+
+    #[test]
+    fn frustum_culling_accepts_inside_and_rejects_outside_and_behind() {
+        let cam = Camera { yaw: 0.0, pitch: 0.0, dist: 100.0, target: Vec3::ZERO, radius: 500.0 };
+        let (vp, eye, _) = cam.matrices_with_fov(16.0 / 9.0, FOV_Y);
+        let frustum = Frustum::from_view_proj(vp);
+        // Box around camera target is inside.
+        assert!(frustum.intersects_aabb(Vec3::splat(-10.0), Vec3::splat(10.0)));
+        // Box far behind camera eye is outside.
+        let behind = eye + (eye - cam.target).normalize() * 500.0;
+        assert!(!frustum.intersects_aabb(behind - Vec3::splat(5.0), behind + Vec3::splat(5.0)));
+        // Box far off to the side is outside.
+        assert!(!frustum.intersects_aabb(Vec3::new(0.0, 5000.0, 0.0), Vec3::new(10.0, 5010.0, 10.0)));
     }
 }

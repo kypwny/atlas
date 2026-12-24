@@ -79,7 +79,7 @@ pub fn qadump(args: &[String]) -> Result<()> {
 
 /// `atlas --convertzone stockmodel ZONE [N]`: part bits and lod records of the first N stock models.
 pub fn stockmodel(args: &[String]) -> Result<()> {
-    use super::convert_walk::{Game, View, ZoneImage, walk_with};
+    use super::schema_walk::{Game, View, ZoneImage, walk_with};
     use super::convert_zone::Src;
     let raw = std::fs::read(args.first().context("zone")?)?;
     let want = args.get(1).filter(|a| a.parse::<usize>().is_err()).cloned();
@@ -89,7 +89,7 @@ pub fn stockmodel(args: &[String]) -> Result<()> {
         .unwrap_or(if want.is_some() { usize::MAX } else { 5 });
     let zone = ZoneImage::open(Game::Iw4, "x", &raw)?;
     let mut shown = 0usize;
-    let mut hook = |v: &View, name: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &View<'_, '_>, name: &str, hdr: u32, _id: u32| {
         if name != "XModel" || shown >= n {
             return;
         }
@@ -345,7 +345,7 @@ pub fn qamodelrefs(args: &[String]) -> Result<()> {
 
 /// `atlas --convertzone stocksurfs ZONE`: are model-surface records shared between stock models? (lods naming the same id)
 pub fn stocksurfs(args: &[String]) -> Result<()> {
-    use super::convert_walk::{Game, View, ZoneImage, walk_with};
+    use super::schema_walk::{Game, View, ZoneImage, walk_with};
     use super::convert_zone::Src;
     use std::collections::HashMap;
     let raw = std::fs::read(args.first().context("zone")?)?;
@@ -353,7 +353,7 @@ pub fn stocksurfs(args: &[String]) -> Result<()> {
     let mut names: HashMap<u32, String> = HashMap::new();
     let mut users: HashMap<u32, Vec<(String, u32)>> = HashMap::new();
     let mut lods = 0usize;
-    let mut hook = |v: &View, name: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &View<'_, '_>, name: &str, hdr: u32, id: u32| {
         let s = Src { v, hdr };
         if name == "XModelSurfs" {
             names.insert(
@@ -398,7 +398,7 @@ pub fn stocksurfs(args: &[String]) -> Result<()> {
 /// (words holding an address are treated as equal). Prints, per word offset, how often it differs, plus whether the whole stream
 /// has the same length.
 pub fn cmp(args: &[String]) -> Result<()> {
-    use super::convert_walk::{Game, ZoneImage};
+    use super::schema_walk::{Game, ZoneImage};
     use std::collections::BTreeMap;
     let raw = std::fs::read(args.first().context("stock zone")?)?;
     let stock = ZoneImage::open(Game::Iw4, "x", &raw)?;
@@ -621,7 +621,7 @@ pub fn cmp(args: &[String]) -> Result<()> {
 /// `atlas --convertzone fxsamples STOCK_ZONE GAME_FOLDER QA_ZONE [N]`: for the first N effects of the same name that have the same
 /// element counts, prints the first element's visual-state samples (mine and QA) and the elements' flags and types.
 pub fn fxsamples(args: &[String]) -> Result<()> {
-    use super::convert_walk::{Game, ZoneImage};
+    use super::schema_walk::{Game, ZoneImage};
     use std::collections::HashMap;
     let raw = std::fs::read(args.first().context("zone")?)?;
     let stock = ZoneImage::open(Game::Iw4, "x", &raw)?;
@@ -757,10 +757,10 @@ pub fn fxsamples(args: &[String]) -> Result<()> {
 
 /// `atlas --convertzone impactmask STOCK_ZONE`: per record of the stock impact table, which of the 35 effect references are set.
 pub fn impactmask(args: &[String]) -> Result<()> {
-    use super::convert_walk::{Game, View, ZoneImage, walk_with};
+    use super::schema_walk::{Game, View, ZoneImage, walk_with};
     let raw = std::fs::read(args.first().context("zone")?)?;
     let zone = ZoneImage::open(Game::Iw4, "x", &raw)?;
-    let mut hook = |v: &View, name: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &View<'_, '_>, name: &str, hdr: u32, _id: u32| {
         if name != "FxImpactTable" {
             return;
         }
@@ -827,7 +827,7 @@ pub fn qaclip(args: &[String]) -> Result<()> {
 /// `atlas --convertzone cmp1 STOCK_ZONE GAME_FOLDER QA_ZONE TYPE HEADER_BYTES`: like `cmp` for the first asset of the type in each
 /// zone (for maps that exist in both games), printing every differing header word (addresses treated as equal).
 pub fn cmp1(args: &[String]) -> Result<()> {
-    use super::convert_walk::{Game, ZoneImage};
+    use super::schema_walk::{Game, ZoneImage};
     let raw = std::fs::read(args.first().context("zone")?)?;
     let stock = ZoneImage::open(Game::Iw4, "x", &raw)?;
     let root = Path::new(args.get(1).context("game folder")?);

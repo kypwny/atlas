@@ -408,9 +408,7 @@ impl App {
             self.start_sound_load(i);
         }
         if self.root.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label("Open a game folder first.");
-            });
+            crate::app::assetlist::empty_folder_state(ui, "Sounds");
             return;
         }
         let busy = self.sounds.rx.is_some();

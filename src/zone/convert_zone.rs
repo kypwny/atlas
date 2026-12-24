@@ -14,17 +14,54 @@
 
 use super::fastfile::{self, ArchiveKey, Container};
 use super::replay::Replay;
-use super::convert_walk::{walk_with, Game, View, ZoneImage};
+use super::schema_walk::{walk_with, Game, View, ZoneImage};
 use super::{u32_at, Zone};
 use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-/// Fastfile version the IW4 -> Call of Duty Online conversion writes: QA 3.3.3.3 (423, the default) or 3.19 (461). 3.19 zones differ
-/// in three layouts only: the render world (a word at +52), the technique set (a 49th slot at 46) and the material (49 state-bits
-/// entries, the counts one byte later, the camera region a byte); everything else is QA's (read from both builds' stock zones).
-static TARGET_VERSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(fastfile::VERSION_QA);
+/// Target Call of Duty Online zone build (defaults to latest 3.19 / fastfile v461).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodolBuild {
+    /// Call of Duty Online 3.19 (fastfile version 461, the default).
+    #[default]
+    V319,
+    /// Call of Duty Online QA 3.3.3.3 (fastfile version 423).
+    Qa423,
+}
+
+impl CodolBuild {
+    #[must_use]
+    pub const fn version(self) -> u32 {
+        match self {
+            Self::V319 => fastfile::VERSION_319,
+            Self::Qa423 => fastfile::VERSION_QA,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_version(v: u32) -> Self {
+        if v == fastfile::VERSION_QA {
+            Self::Qa423
+        } else {
+            Self::V319
+        }
+    }
+}
+
+/// Fastfile version the IW4 -> Call of Duty Online conversion writes: 3.19 (461, the default) or QA 3.3.3.3 (423).
+/// 3.19 zones differ in three layouts: the render world (a word at +52), the technique set (a 49th slot at 46)
+/// and the material (49 state-bits entries, counts one byte later, camera region a byte).
+static TARGET_VERSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(fastfile::VERSION_319);
+
+pub fn set_target_build(build: CodolBuild) {
+    TARGET_VERSION.store(build.version(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn target_build() -> CodolBuild {
+    CodolBuild::from_version(target_version())
+}
 
 pub fn set_target_version(v: u32) {
     TARGET_VERSION.store(v, std::sync::atomic::Ordering::Relaxed);
@@ -218,7 +255,7 @@ impl<'a, 'b> Src<'a, 'b> {
 }
 
 /// The string at a walker address.
-pub fn cstr_at(v: &View, addr: u32) -> Vec<u8> {
+pub fn cstr_at(v: &View<'_, '_>, addr: u32) -> Vec<u8> {
     let mut out = Vec::new();
     let mut a = addr;
     'outer: loop {
@@ -300,7 +337,7 @@ pub struct Converted {
 }
 
 /// Rewrites one stock asset; `Err` leaves the asset out.
-pub type Rule = fn(&Src, &mut Out) -> std::result::Result<(), String>;
+pub type Rule = fn(&Src<'_, '_>, &mut Out) -> std::result::Result<(), String>;
 
 fn rule_for(name: &str) -> Option<Rule> {
     // 3.19's impact table has longer entries (156 bytes, QA 140) whose layout is not read yet: the asset is left out and the game
@@ -345,7 +382,7 @@ pub fn convert_frags_with_ncs(stock: &ZoneImage, ncs: Option<&super::ncs::Ncs>) 
     super::convert_clip::reset();
     WARNINGS.with(|w| w.borrow_mut().clear());
     {
-        let mut hook = |v: &View, name: &str, hdr: u32, id: u32| {
+        let mut hook = |v: &View<'_, '_>, name: &str, hdr: u32, id: u32| {
             if name == "XModelSurfs" {
                 super::convert_model::surfs_event(&Src { v, hdr }, id);
                 return;
@@ -793,7 +830,7 @@ pub fn stock_events(path: &Path) -> Result<()> {
     let zone = ZoneImage::open(Game::Iw4, "x", &raw)?;
     let mut events: Vec<(String, u32, usize)> = Vec::new();
     {
-        let mut hook = |v: &View, name: &str, _hdr: u32, id: u32| events.push((name.to_string(), id, v.top_index()));
+        let mut hook = |v: &View<'_, '_>, name: &str, _hdr: u32, id: u32| events.push((name.to_string(), id, v.top_index()));
         let r = walk_with(Game::Iw4, &zone, Some(&mut hook));
         println!("walk exact {} assets {}/{}", r.exact, r.assets_walked, r.assets_total);
     }
@@ -813,7 +850,7 @@ pub fn stock_events(path: &Path) -> Result<()> {
 pub fn stock_headers(path: &Path, want: &str) -> Result<()> {
     let raw = std::fs::read(path)?;
     let zone = ZoneImage::open(Game::Iw4, "x", &raw)?;
-    let mut hook = |v: &View, name: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &View<'_, '_>, name: &str, hdr: u32, _id: u32| {
         if name != want {
             return;
         }

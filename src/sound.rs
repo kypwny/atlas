@@ -300,7 +300,7 @@ pub fn read_zone_with_root(path: &Path, root: Option<&Path>) -> Result<Vec<Sound
     let zone = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let image = ZoneImage::open_shared(game, path)?;
     let mut out = Vec::new();
-    let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
         if ty == "LoadedSound" {
             if let Some(mut s) = read_loaded(v, game, hdr) {
                 s.zone = zone.clone();
@@ -312,7 +312,7 @@ pub fn read_zone_with_root(path: &Path, root: Option<&Path>) -> Result<Vec<Sound
     Ok(out)
 }
 
-fn read_loaded(v: &View, game: Game, hdr: u32) -> Option<Sound> {
+fn read_loaded(v: &View<'_, '_>, game: Game, hdr: u32) -> Option<Sound> {
     let name = v.ptr(hdr + v.member("LoadedSound", "name")?).and_then(|p| v.cstr(p))?;
     if name.is_empty() {
         return None;

@@ -13,7 +13,7 @@ pub fn rule_for(name: &str) -> Option<Rule> {
     })
 }
 
-fn follows(s: &Src, off: u32) -> u32 {
+fn follows(s: &Src<'_, '_>, off: u32) -> u32 {
     if s.has(off) { INLINE } else { 0 }
 }
 
@@ -49,7 +49,7 @@ pub fn qa_flags(stock: u32) -> u32 {
 /// QA (260): the same up to +251 (element types from the trail on are two higher, see `qa_elem_type`), then a word +252 and a
 /// string pointer +256, both zero in every QA element looked at (the three sampled zones' 6 effects and the food-prop ones).
 /// The effect references (+216, +220, +224) are names in both: a string follows.
-fn effect(s: &Src, o: &mut Out) -> Result<(), String> {
+fn effect(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let (looping, one_shot, emission) = (s.u32(16) as usize, s.u32(20) as usize, s.u32(24) as usize);
     let count = looping + one_shot + emission;
     let mut h = Hdr::new(32);
@@ -205,12 +205,12 @@ fn vis_samples(a: &[u8], sprite: bool) -> Vec<u8> {
 }
 
 /// One visual that is not in an array (visualCount of 0 or 1): the element's own word at `q + 188`.
-fn single_visual(s: &Src, e: &Src, ty: u8, q: usize, o: &mut Out) {
+fn single_visual(s: &Src<'_, '_>, e: &Src<'_, '_>, ty: u8, q: usize, o: &mut Out) {
     visual(s, e, 188, ty, q + 188, o);
 }
 
 /// A visual of an element of QA type `ty` at `w + off` in the stock zone, written as the word at stream offset `at`.
-fn visual(s: &Src, w: &Src, off: u32, ty: u8, at: usize, o: &mut Out) {
+fn visual(s: &Src<'_, '_>, w: &Src<'_, '_>, off: u32, ty: u8, at: usize, o: &mut Out) {
     if ty == 12 || ty == 14 {
         // a sound or effect name
         if w.has(off) {
@@ -225,7 +225,7 @@ fn visual(s: &Src, w: &Src, off: u32, ty: u8, at: usize, o: &mut Out) {
 /// FxImpactTable: name and the table pointer. The table has one record per impact type, 35 effect references each (31 surface
 /// types and 4 flesh ones): 15 records in a stock table, 19 in a QA table. The QA record order starts with the stock one; the four
 /// QA records the stock table lacks are left empty (no effect).
-fn impact_table(s: &Src, o: &mut Out) -> Result<(), String> {
+fn impact_table(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(8);
     h.u32(0, follows(s, 0));
     h.u32(4, follows(s, 4));

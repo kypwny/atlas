@@ -477,6 +477,8 @@ pub struct Settings {
     pub normal_fix: crate::imgexport::NormalFix,
     /// How the mouse moves the camera of the model and map viewers.
     pub camera_style: crate::viewer::CameraStyle,
+    /// Preferred 3D viewport rendering backend (`D3D9`, `D3D11`, or `wgpu`).
+    pub renderer: crate::render_scene::RenderBackend,
     /// Sound player visualiser and reactive theme options.
     pub sound_fx: SoundFx,
     /// The tab shown at startup.
@@ -518,6 +520,7 @@ impl Default for Settings {
             image_format: Default::default(),
             normal_fix: Default::default(),
             camera_style: Default::default(),
+            renderer: Default::default(),
             sound_fx: Default::default(),
             last_tab: TabId::Images,
             tab_order: TabId::ALL.to_vec(),
@@ -629,6 +632,7 @@ impl Settings {
         ini.set("images", "image_format", self.image_format.code().to_string());
         ini.set("images", "normal_fix", self.normal_fix.code().to_string());
         ini.set("viewers", "camera_style", self.camera_style.code().to_string());
+        ini.set("viewers", "renderer", self.renderer.code().to_string());
 
         ini.set("layout", "tab_strip", self.layout.tab_strip.code().to_string());
         ini.set("layout", "details_open", self.layout.details_open.to_string());
@@ -767,6 +771,7 @@ impl Settings {
             image_format: ini.get("images", "image_format").and_then(crate::imgexport::ImageFormat::from_code).unwrap_or(d.image_format),
             normal_fix: ini.get("images", "normal_fix").and_then(crate::imgexport::NormalFix::from_code).unwrap_or(d.normal_fix),
             camera_style: ini.get("viewers", "camera_style").and_then(crate::viewer::CameraStyle::from_code).unwrap_or(d.camera_style),
+            renderer: ini.get("viewers", "renderer").and_then(crate::render_scene::RenderBackend::from_code).unwrap_or(d.renderer),
             sound_fx: SoundFx::from_ini(ini, "sound"),
             last_tab: ini.get("general", "last_tab").and_then(TabId::from_code).unwrap_or(d.last_tab),
             tab_order,
@@ -796,6 +801,7 @@ impl Settings {
             image_format: v["image_format"].as_str().and_then(crate::imgexport::ImageFormat::from_code).unwrap_or(d.image_format),
             normal_fix: v["normal_fix"].as_str().and_then(crate::imgexport::NormalFix::from_code).unwrap_or(d.normal_fix),
             camera_style: v["camera_style"].as_str().and_then(crate::viewer::CameraStyle::from_code).unwrap_or(d.camera_style),
+            renderer: v["renderer"].as_str().and_then(crate::render_scene::RenderBackend::from_code).unwrap_or(d.renderer),
             sound_fx: SoundFx::from_json(&v["sound_fx"]),
             favourites: strings("favourites").into_iter().collect(),
             searches: v["searches"]
@@ -948,6 +954,7 @@ mod tests {
         s.marker_overrides.surface_palette = Some(vec![[1, 2, 3], [4, 5, 6]]);
         s.high_contrast = true;
         s.theme_before_hc = Some("dark".into());
+        s.renderer = crate::render_scene::RenderBackend::D3d11;
         s
     }
 

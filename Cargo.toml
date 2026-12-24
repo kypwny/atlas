@@ -1,12 +1,12 @@
 [package]
 name = "atlas"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
 description = "Call of Duty asset tool: open fastfiles, export models and maps to Cast for Blender, edit zones"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [dependencies]
@@ -20,6 +20,7 @@ flate2 = "1.1.11"
 glam = "0.34.3"
 serde_json = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "tga", "tiff"] }
+libloading = "0.8"
 pollster = "1.0.3"
 rfd = "0.18.0"
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
@@ -37,3 +38,33 @@ rapier3d = "0.36.1"
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "dds"] }
+
+[lints.rust]
+unsafe_code = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# Anti-panic & strict-typing guardrails (especially for AI-assisted edits).
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+indexing_slicing = "warn"
+wildcard_enum_match_arm = "warn"
+redundant_else = "warn"
+large_enum_variant = "warn"
+cognitive_complexity = "warn"
+too_many_lines = "warn"
+# Practical pedantic exemptions for graphics/binary-format code.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

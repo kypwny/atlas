@@ -168,7 +168,7 @@ fn opt_expr(v: &Value) -> Result<Option<Expr>> {
 impl Schema {
     fn load(game: Game) -> Result<Schema> {
         let text = match game {
-            Game::T6 => panic!("the converter has no Black Ops II layout"),
+            Game::T6 | Game::Nx1 => panic!("the converter has no T6/NX1 layout"),
             Game::Iw3 => include_str!("schema/iw3.json"),
             Game::T4 => include_str!("schema/t4.json"),
             Game::Iw4 => include_str!("schema/iw4.json"),
@@ -269,7 +269,7 @@ impl Schema {
         static T5: OnceLock<Schema> = OnceLock::new();
         static IW5: OnceLock<Schema> = OnceLock::new();
         let cell = match game {
-            Game::T6 => &T6,
+            Game::T6 | Game::Nx1 => &T6,
             Game::Iw3 => &IW3,
             Game::T4 => &T4,
             Game::Iw4 => &IW4,
@@ -501,7 +501,7 @@ pub struct AssetRec {
 
 /// Receives each asset as soon as it is loaded: a read-only view of the memory, the structure's name, the header address and
 /// the asset's id (unique in the zone).
-pub type AssetHook<'h> = dyn FnMut(&View, &str, u32, u32) + 'h;
+pub type AssetHook<'h> = dyn FnMut(&View<'_, '_>, &str, u32, u32) + 'h;
 
 /// Read access to the loader's memory for an [`AssetHook`]. Addresses are the walker's own encoding (block and offset); the
 /// pointers inside loaded structures are already converted to it, and `0` is null.

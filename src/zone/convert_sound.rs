@@ -12,12 +12,12 @@ pub fn rule_for(name: &str) -> Option<Rule> {
     })
 }
 
-fn follows(s: &Src, off: u32) -> u32 {
+fn follows(s: &Src<'_, '_>, off: u32) -> u32 {
     if s.has(off) { INLINE } else { 0 }
 }
 
 /// SndCurve: file name, knot count, 16 knots of two floats. Identical in QA (136 bytes).
-fn sound_curve(s: &Src, o: &mut Out) -> Result<(), String> {
+fn sound_curve(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(136);
     h.u32(0, follows(s, 0));
     h.raw(4, &s.bytes(4, 132));
@@ -31,7 +31,7 @@ fn sound_curve(s: &Src, o: &mut Out) -> Result<(), String> {
 /// LoadedSound: stock 44 bytes (name, the Miles sound info in 36 bytes, the data pointer at +40); QA 48 with one word more in front
 /// of the data pointer (+44). The info keeps its place, so the data length is at +12 in both. The new word is zero: no QA zone
 /// of this build holds a loaded sound to read it from.
-fn loaded_sound(s: &Src, o: &mut Out) -> Result<(), String> {
+fn loaded_sound(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let n = s.u32(12) as usize;
     let mut h = Hdr::new(48);
     h.u32(0, follows(s, 0));
@@ -55,7 +55,7 @@ fn loaded_sound(s: &Src, o: &mut Out) -> Result<(), String> {
 /// inserted after the flags (+60: 50 in 10,089 of 10,768 QA aliases, the default; +64: 0 in nearly all), so the fields from the
 /// stock `slavePercentage` union on sit 8 bytes later (probability +72, ..., volume falloff curve +88, speaker map +104). The
 /// master and slave flag bits (0x2, 0x4) of the stock flags are not set in QA (checked on 127 + 76 + ... paired aliases).
-fn sound_list(s: &Src, o: &mut Out) -> Result<(), String> {
+fn sound_list(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let count = s.u32(8) as usize;
     let mut h = Hdr::new(12);
     h.u32(0, follows(s, 0));

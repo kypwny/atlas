@@ -96,7 +96,7 @@ impl<'a> Bits<'a> {
     }
 }
 
-fn decode_value(lookup: &Lookup, escape_bits: u32, escape_bias: i32, r: &mut Bits) -> Option<i32> {
+fn decode_value(lookup: &Lookup, escape_bits: u32, escape_bias: i32, r: &mut Bits<'_>) -> Option<i32> {
     let e = lookup[r.peek(LOOKUP_BITS) as usize];
     if e.bits == 0 {
         return None;
@@ -110,7 +110,7 @@ fn decode_value(lookup: &Lookup, escape_bits: u32, escape_bias: i32, r: &mut Bit
     }
 }
 
-fn decode_coefficients(lookup: &Lookup, escape_bits: u32, escape_bias: i32, r: &mut Bits) -> Option<[i32; 3]> {
+fn decode_coefficients(lookup: &Lookup, escape_bits: u32, escape_bias: i32, r: &mut Bits<'_>) -> Option<[i32; 3]> {
     let mut c = [0i32; 3];
     for v in c.iter_mut() {
         *v = decode_value(lookup, escape_bits, escape_bias, r)?;
@@ -127,7 +127,7 @@ fn reconstruct(src: &[u8], dst: &mut [u8], bpp: usize, stride: usize, channel: u
     dst[stride + bpp + channel] = ((base - h - v + d) >> 1) as u8;
 }
 
-fn decode_raw_level(dst: &mut [u8], pixels: usize, channels: usize, bpp: usize, r: &mut Bits) -> Option<()> {
+fn decode_raw_level(dst: &mut [u8], pixels: usize, channels: usize, bpp: usize, r: &mut Bits<'_>) -> Option<()> {
     for p in 0..pixels {
         for c in 0..channels {
             dst[p * bpp + c] = r.raw_byte()?;
@@ -146,7 +146,7 @@ fn decode_level(
     height: usize,
     channels: usize,
     bpp: usize,
-    r: &mut Bits,
+    r: &mut Bits<'_>,
 ) -> Option<()> {
     let t = tables();
     if width <= 1 || height <= 1 {

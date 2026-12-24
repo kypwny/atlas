@@ -95,7 +95,7 @@ const EDGES: usize = 2;
 const LEAF_BRUSHES: usize = 3;
 const BORDERS: usize = 4;
 
-fn read(s: &Src, ptr: u32, count: usize, stride: usize, what: &str) -> Result<Vec<u8>, String> {
+fn read(s: &Src<'_, '_>, ptr: u32, count: usize, stride: usize, what: &str) -> Result<Vec<u8>, String> {
     if count == 0 || !s.has(ptr) {
         return Ok(Vec::new());
     }
@@ -108,7 +108,7 @@ fn read(s: &Src, ptr: u32, count: usize, stride: usize, what: &str) -> Result<Ve
 
 /// IW3's last leaf-brush node can name the box-hull brush, index `numBrushes`, that the engine adds at run time; the QA loader's reader
 /// refuses an index past the brushes, and nothing in the file refers to that node, so trailing nodes like that are left out.
-fn trim_lbn(s: &Src, lbn: usize, brushes: usize) -> usize {
+fn trim_lbn(s: &Src<'_, '_>, lbn: usize, brushes: usize) -> usize {
     let mut n = lbn;
     if lbn == 0 || !s.has(68) {
         return lbn;
@@ -127,7 +127,7 @@ fn trim_lbn(s: &Src, lbn: usize, brushes: usize) -> usize {
     n
 }
 
-fn clip_map(s: &Src, o: &mut Out) -> Result<(), String> {
+fn clip_map(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let n = |off: u32| s.u32(off) as usize;
     let (planes, materials, sides, edges, lbn, lb) = (n(8), n(24), n(32), n(40), n(64), n(72));
     let brushes = s.u16(140) as usize;

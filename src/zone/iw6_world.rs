@@ -379,6 +379,7 @@ pub fn map_data_of_iw6_zone(zone: &iw6::Zone) -> Option<IwMapData> {
     if surfaces.is_empty() {
         return None;
     }
+    let analytical_lights = lights.all().cloned().collect();
     Some(IwMapData {
         model: Model {
             name: world_name.unwrap_or_else(|| "map".into()),
@@ -388,6 +389,11 @@ pub fn map_data_of_iw6_zone(zone: &iw6::Zone) -> Option<IwMapData> {
         textures,
         lights,
         world_surfaces,
+        scene_extras: crate::render_scene::WorldSceneExtras {
+            surfaces: Vec::new(),
+            analytical_lights,
+            inline_images: Vec::new(),
+        },
     })
 }
 

@@ -239,7 +239,7 @@ fn image_hashes_of_folders(dirs: &[PathBuf]) -> HashMap<String, u32> {
         zones.sort();
         for z in zones {
             let Ok(img) = ZoneImage::open_shared(Game::T6, &z) else { continue };
-            let mut hook = |v: &View, ty: &str, hdr: u32, _id: u32| {
+            let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, _id: u32| {
                 if ty != "GfxImage" {
                     return;
                 }

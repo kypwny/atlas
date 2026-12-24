@@ -112,7 +112,7 @@ pub fn folder_stamp(root: &Path) -> u64 {
     };
 
     hash_dir(&mut h, "root", root);
-    for f in export::survey_files(root) {
+    for f in export::survey_files_loose(root) {
         let rel = f.strip_prefix(root).unwrap_or(&f).to_string_lossy();
         hash_file(&mut h, &format!("ff:{rel}"), &f);
     }

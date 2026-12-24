@@ -203,7 +203,7 @@ fn iwd_image(name: &str) -> Option<(Vec<u8>, u32, u32, u32)> {
     iwi6_load_def(&read_iwd_entry(&p, i)?)
 }
 
-fn follows(s: &Src, off: u32) -> u32 {
+fn follows(s: &Src<'_, '_>, off: u32) -> u32 {
     if s.has(off) { INLINE } else { 0 }
 }
 
@@ -215,7 +215,7 @@ fn follows(s: &Src, off: u32) -> u32 {
 /// flags, then sortKey +28, atlas rows +29, atlas columns +30; `stateBitsEntry[48]` at +32, the counts at +80, cameraRegion +84,
 /// technique set +88, tables +92, +96, +100. The QA sort-key numbering has one more key than IW4's from 30 on (stock 33 is 34, 47 is
 /// 48; 0 to 29 are the same in all 1,966 pairs checked).
-fn material(s: &Src, o: &mut Out) -> Result<(), String> {
+fn material(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let (ntex, nconst, nbits) = (s.u8(72) as usize, s.u8(73) as usize, s.u8(74) as usize);
     // textures: 12 bytes each; a water texture (semantic 11) has a water record behind it: not converted
     let textures = s.array(84, ntex, 12);
@@ -318,7 +318,7 @@ fn techset_name_319(name: &[u8]) -> Vec<u8> {
 /// Technique set. Stock (204 bytes): name, worldVertFormat/hasBeenUploaded/unused (4), remappedTechniqueSet (runtime), 48 technique
 /// pointers at +12. QA (208): the same with a word inserted at +4 (zero in all 1,683 QA sets), so the format word is at +8, the
 /// remapped pointer at +12 and the techniques at +16. A technique that several slots share is stored once; the other slots point at it.
-fn technique_set(s: &Src, o: &mut Out) -> Result<(), String> {
+fn technique_set(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     // 3.19 (212 bytes) has a 49th slot inserted at 46, in front of the debug-bumpmap pair (139 of 139 technique sets of
     // mp_crash_tropical in both builds); stock sets share one technique there, a debug view: converted sets leave it empty
     let v319 = super::convert_zone::target_319();
@@ -393,7 +393,7 @@ fn qa_code_const(i: u16) -> u16 {
 /// A technique: {name, flags, passCount} then `passCount` passes of 20 bytes {vertex declaration, vertex shader, pixel shader,
 /// three argument counts, custom sampler flags, arguments}; QA is the same. Literal constants (argument types 1 and 7) are
 /// stored behind their arguments.
-fn technique(t: &Src, o: &mut Out) -> Result<(), String> {
+fn technique(t: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let passes = t.u16(6) as usize;
     let mut head = Hdr::new(8);
     head.u32(0, follows(t, 0));
@@ -463,7 +463,7 @@ fn technique(t: &Src, o: &mut Out) -> Result<(), String> {
 /// words +40 (2, the usual value, and 0), the name +48. The four card-memory words are the stock total for the first and last and the
 /// totals without the top one and the top two mip levels for the other two (equal for single-level images and for
 /// images that may not be reduced).
-fn image(s: &Src, o: &mut Out) -> Result<(), String> {
+fn image(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(52);
     h.u32(0, follows(s, 0));
     let name = s.cstr(28).unwrap_or_default();
@@ -529,7 +529,7 @@ fn image(s: &Src, o: &mut Out) -> Result<(), String> {
 }
 
 /// The image as the source has it (its own load definition, or none for a streamed one).
-fn stock_image(s: &Src, o: &mut Out, name: &[u8]) -> Result<(), String> {
+fn stock_image(s: &Src<'_, '_>, o: &mut Out, name: &[u8]) -> Result<(), String> {
     let mut h = Hdr::new(52);
     h.u32(0, follows(s, 0));
     h.raw(4, &s.bytes(4, 4));
@@ -591,7 +591,7 @@ fn card_memory(total: u32, levels: u32, format: u32, w: u32, h: u32) -> (u32, u3
 }
 
 /// Pixel and vertex shaders: {name, runtime pointer, program pointer, program size in words, renderer}. Identical in QA.
-fn shader(s: &Src, o: &mut Out) -> Result<(), String> {
+fn shader(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let words = s.u16(12) as usize;
     let mut h = Hdr::new(16);
     h.u32(0, follows(s, 0));
@@ -613,7 +613,7 @@ fn shader(s: &Src, o: &mut Out) -> Result<(), String> {
 
 /// Vertex declaration: name, stream count, optional-source flag and the routing table (92 bytes, the last pointer is runtime).
 /// Identical in QA.
-fn vertex_declaration(s: &Src, o: &mut Out) -> Result<(), String> {
+fn vertex_declaration(s: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     let mut h = Hdr::new(100);
     h.u32(0, follows(s, 0));
     h.raw(4, &s.bytes(4, 96));
@@ -629,7 +629,7 @@ fn vertex_declaration(s: &Src, o: &mut Out) -> Result<(), String> {
 /// `water_t` behind a water texture (semantic 11): 68 bytes, the same in both games: floatTime +0, the two wave-spectrum arrays
 /// (`H0X`, `H0Y` at +4 and +8: M * N records of 8 and 4 bytes; M +12, N +16), the animation values, and the water image at +64
 /// (a reference). `t` is the texture record (the record's +8 word is the water pointer).
-fn water(t: &Src, o: &mut Out) -> Result<(), String> {
+fn water(t: &Src<'_, '_>, o: &mut Out) -> Result<(), String> {
     if !t.has(8) {
         return Ok(());
     }

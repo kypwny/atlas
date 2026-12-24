@@ -7,7 +7,7 @@
 
 use crate::iwi::{Header, MAX_HEADER_LEN};
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,14 @@ pub struct Listing {
 pub trait Provider: Send + Sync {
     fn label(&self) -> &str;
     fn list(&self) -> Result<Vec<Listing>>;
+    /// Like [`Provider::list`], with optional live progress updates and cooperative cancellation.
+    fn list_cancellable(
+        &self,
+        _progress: &Progress,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Listing>> {
+        self.list()
+    }
     fn read(&self, key: &str) -> Result<Vec<u8>>;
     /// First `n` bytes of an entry (headers). Override when cheaper than `read`.
     fn read_head(&self, key: &str, n: usize) -> Result<Vec<u8>> {
@@ -143,11 +151,13 @@ impl Provider for IwdArchive {
 /// A Black Ops II IPAK. Images have no names inside the IPAK itself, only a hash of the name;
 /// when opened from a game folder containing T6 `.ff` zones, `name_map` resolves those hashes to
 /// their real `GfxImage` names lazily on the background scan thread, falling back to `0x<hash>`.
+pub type SharedT6ImageNames = Arc<Mutex<Option<Arc<HashMap<u32, String>>>>>;
+
 pub struct IpakArchive {
     label: String,
     ipak: crate::ipak::Ipak,
     name_root: Option<PathBuf>,
-    name_map: Option<Arc<std::sync::OnceLock<std::collections::HashMap<u32, String>>>>,
+    name_map: Option<SharedT6ImageNames>,
 }
 
 impl IpakArchive {
@@ -159,10 +169,29 @@ impl IpakArchive {
     pub fn open_with_zone_names(
         path: &Path,
         root: PathBuf,
-        shared: Arc<std::sync::OnceLock<std::collections::HashMap<u32, String>>>,
+        shared: SharedT6ImageNames,
     ) -> Result<Self> {
         let label = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Ok(Self { label, ipak: crate::ipak::Ipak::open(path)?, name_root: Some(root), name_map: Some(shared) })
+    }
+
+    fn resolve_names(
+        &self,
+        progress: Option<&Progress>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Arc<HashMap<u32, String>>> {
+        let (lock, root) = self.name_map.as_ref().zip(self.name_root.as_ref())?;
+        let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let map = Arc::new(crate::zone::t6_models::collect_image_names_cancellable(
+            root, progress, cancel,
+        ));
+        if !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            *guard = Some(Arc::clone(&map));
+        }
+        Some(map)
     }
 }
 
@@ -172,9 +201,7 @@ impl Provider for IpakArchive {
     }
 
     fn list(&self) -> Result<Vec<Listing>> {
-        let resolved = self.name_map.as_ref().zip(self.name_root.as_ref()).map(|(lock, root)| {
-            lock.get_or_init(|| crate::zone::t6_models::collect_image_names(root))
-        });
+        let resolved = self.resolve_names(None, None);
         Ok(self
             .ipak
             .entries
@@ -182,9 +209,34 @@ impl Provider for IpakArchive {
             .enumerate()
             .map(|(i, e)| {
                 let name = resolved
+                    .as_ref()
                     .and_then(|m| m.get(&e.name_hash).cloned())
                     .unwrap_or_else(|| format!("0x{:08x}", e.name_hash));
-                Listing { name, key: i.to_string(), size: e.size as u64 }
+                Listing { name, key: i.to_string(), size: u64::from(e.size) }
+            })
+            .collect())
+    }
+
+    fn list_cancellable(
+        &self,
+        progress: &Progress,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Listing>> {
+        let resolved = self.resolve_names(Some(progress), Some(cancel));
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .ipak
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let name = resolved
+                    .as_ref()
+                    .and_then(|m| m.get(&e.name_hash).cloned())
+                    .unwrap_or_else(|| format!("0x{:08x}", e.name_hash));
+                Listing { name, key: i.to_string(), size: u64::from(e.size) }
             })
             .collect())
     }
@@ -282,9 +334,18 @@ impl Provider for ZoneImageProvider {
 /// Looks at the folder itself and at `main`, `hires` and `raw` below it for an
 /// `images` folder of loose files and for `*.iwd` archives.
 pub fn discover(root: &Path) -> Vec<Arc<dyn Provider>> {
+    discover_inner(root, true)
+}
+
+/// Like [`discover`], omitting `.ifs` catalogue providers when callers query [`crate::ifs::IfsStore::tex_image`] directly.
+pub fn discover_without_ifs(root: &Path) -> Vec<Arc<dyn Provider>> {
+    discover_inner(root, false)
+}
+
+fn discover_inner(root: &Path, include_ifs: bool) -> Vec<Arc<dyn Provider>> {
     let mut found: Vec<Arc<dyn Provider>> = Vec::new();
     let mut seen = HashSet::new();
-    let t6_names = Arc::new(std::sync::OnceLock::new());
+    let t6_names: SharedT6ImageNames = Arc::new(Mutex::new(None));
     let mut dirs = vec![root.to_path_buf()];
     for sub in ["main", "hires", "raw", "zone", "zone/all"] {
         dirs.push(root.join(sub));
@@ -334,7 +395,7 @@ pub fn discover(root: &Path) -> Vec<Arc<dyn Provider>> {
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ipak")))
             .collect();
         ipaks.sort();
-        if dir == root {
+        if include_ifs && dir == root {
             found.extend(ifs_providers(root));
         }
         for p in ipaks {
@@ -348,8 +409,10 @@ pub fn discover(root: &Path) -> Vec<Arc<dyn Provider>> {
             }
         }
     }
-    // Inline zone textures (embedded GfxImageLoadDef / NX1 physical pixels) and IW6 (DXGI + .pak):
-    let all_zones = crate::zone::export::survey_files(root);
+    // Inline zone textures (embedded GfxImageLoadDef / NX1 physical pixels) and IW6 (DXGI + .pak).
+    // Use `survey_files_loose` so CoDOL installations never extract gigabytes of `.ff` archives from
+    // `IIPS/*.ifs` during image discovery (CoDOL images come from `ifs_providers`).
+    let all_zones = crate::zone::export::survey_files_loose(root);
     if !all_zones.is_empty() {
         let is_core = |p: &Path| {
             let n = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -466,47 +529,250 @@ pub struct Progress {
     pub total: AtomicUsize,
 }
 
+const MAGIC_HDR_CACHE: &[u8; 8] = b"ATHDR001";
+const MAGIC_HDR_LZ4: &[u8; 8] = b"ATLZ4\x01\0\0";
+
+/// Compact LZ4-compressed cache of 64-byte image headers keyed by `(provider_label, key) -> (size, head_bytes)`.
+/// Skips re-opening loose `.iwi` files and `.iwd` entries on warm launches; never caches pixel payloads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HeaderCache {
+    entries: HashMap<String, (u64, Vec<u8>)>,
+}
+
+impl HeaderCache {
+    fn key(provider_label: &str, entry_key: &str) -> String {
+        format!("{provider_label}\0{entry_key}")
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_HDR_CACHE);
+        let mut keys: Vec<&String> = self.entries.keys().collect();
+        keys.sort();
+        out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        for k in keys {
+            let (sz, head) = &self.entries[k];
+            let kb = k.as_bytes();
+            out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+            out.extend_from_slice(kb);
+            out.extend_from_slice(&sz.to_le_bytes());
+            let hlen = head.len().min(MAX_HEADER_LEN) as u8;
+            out.push(hlen);
+            out.extend_from_slice(&head[..usize::from(hlen)]);
+        }
+        let comp = lz4_flex::compress_prepend_size(&out);
+        let mut payload = Vec::with_capacity(MAGIC_HDR_LZ4.len() + comp.len());
+        payload.extend_from_slice(MAGIC_HDR_LZ4);
+        payload.extend_from_slice(&comp);
+        payload
+    }
+
+    fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let body = raw.strip_prefix(MAGIC_HDR_LZ4)?;
+        let decoded = lz4_flex::decompress_size_prepended(body).ok()?;
+        let mut cur = decoded.as_slice();
+        fn take<'a>(c: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (a, b) = c.split_at_checked(n)?;
+            *c = b;
+            Some(a)
+        }
+        if take(&mut cur, 8)? != MAGIC_HDR_CACHE {
+            return None;
+        }
+        let count = u32::from_le_bytes(take(&mut cur, 4)?.try_into().ok()?) as usize;
+        if count > cur.len() / 13 {
+            return None;
+        }
+        let mut entries = HashMap::with_capacity(count);
+        for _ in 0..count {
+            let klen = u32::from_le_bytes(take(&mut cur, 4)?.try_into().ok()?) as usize;
+            let k = String::from_utf8(take(&mut cur, klen)?.to_vec()).ok()?;
+            let sz = u64::from_le_bytes(take(&mut cur, 8)?.try_into().ok()?);
+            let hlen = usize::from(*take(&mut cur, 1)?.first()?);
+            if hlen > MAX_HEADER_LEN {
+                return None;
+            }
+            let head = take(&mut cur, hlen)?.to_vec();
+            entries.insert(k, (sz, head));
+        }
+        cur.is_empty().then_some(Self { entries })
+    }
+
+    fn load(path: &Path) -> Self {
+        std::fs::read(path).ok().and_then(|b| Self::from_bytes(&b)).unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, self.to_bytes()).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 /// Lists every provider and reads all headers (in parallel for loose files).
 pub fn scan(providers: Vec<Arc<dyn Provider>>, progress: &Progress) -> Catalog {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    scan_cancellable_inner(None, providers, progress, &cancel)
+}
+
+/// Lists every provider and reads all headers with cooperative cancellation support.
+pub fn scan_cancellable(
+    providers: Vec<Arc<dyn Provider>>,
+    progress: &Progress,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Catalog {
+    scan_cancellable_inner(None, providers, progress, cancel)
+}
+
+/// Lists every provider and reads all headers, reusing a compact LZ4 header cache (`zone-imghead-<hash>.bin`)
+/// under the user's cache directory so warm launches skip re-reading 64 bytes per `.iwi`/`.iwd` entry.
+pub fn scan_cancellable_cached(
+    root: &Path,
+    providers: Vec<Arc<dyn Provider>>,
+    progress: &Progress,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Catalog {
+    let cpath = crate::zone_cache::cache_file("zone-imghead", root);
+    scan_cancellable_inner(cpath.as_deref(), providers, progress, cancel)
+}
+
+fn scan_cancellable_inner(
+    cache_path: Option<&Path>,
+    providers: Vec<Arc<dyn Provider>>,
+    progress: &Progress,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Catalog {
+    let prev = cache_path.map(HeaderCache::load).unwrap_or_default();
+    let mut next_entries: HashMap<String, (u64, Vec<u8>)> = HashMap::new();
+    let mut dirty = false;
     let mut by_name: BTreeMap<String, Vec<Variant>> = BTreeMap::new();
     for (pi, p) in providers.iter().enumerate() {
-        let listing = match p.list() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let listing = match p.list_cancellable(progress, cancel) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("{}: {e:#}", p.label());
                 continue;
             }
         };
+        let label = p.label().to_string();
         progress.total.fetch_add(listing.len(), Ordering::Relaxed);
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         let chunk = listing.len().div_ceil(threads).max(1);
-        let results: Vec<Vec<(String, Variant)>> = std::thread::scope(|s| {
+        let results: Vec<Vec<(String, Variant, Option<(String, u64, Vec<u8>)>)>> = std::thread::scope(|s| {
             let handles: Vec<_> = listing
                 .chunks(chunk)
                 .map(|part| {
                     let p = Arc::clone(p);
+                    let prev = &prev;
+                    let label = &label;
                     s.spawn(move || {
-                        part.iter()
-                            .map(|l| {
-                                let head = p.read_head(&l.key, MAX_HEADER_LEN);
-                                let version = head.as_ref().ok().filter(|b| b.len() > 3 && &b[..3] == b"IWi").map(|b| b[3]);
-                                let (header, error) = match head.and_then(|b| Header::parse(&b)) {
-                                    Ok(h) => (Some(h), None),
-                                    Err(e) => (None, Some(format!("{e:#}"))),
-                                };
-                                progress.done.fetch_add(1, Ordering::Relaxed);
-                                (l.name.clone(), Variant { provider: pi, key: l.key.clone(), size: l.size, header, version, error })
-                            })
-                            .collect()
+                        let mut out = Vec::with_capacity(part.len());
+                        for l in part {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let ckey = if cache_path.is_some() {
+                                Some(HeaderCache::key(label, &l.key))
+                            } else {
+                                None
+                            };
+                            let cached_head = ckey
+                                .as_deref()
+                                .and_then(|ck| prev.entries.get(ck))
+                                .filter(|(sz, _)| *sz == l.size)
+                                .map(|(_, h)| h.clone());
+                            let (head, fresh) = match cached_head {
+                                Some(h) => (Ok(h), None),
+                                None => {
+                                    let res = p.read_head(&l.key, MAX_HEADER_LEN);
+                                    let to_store = match (&ckey, &res) {
+                                        (Some(ck), Ok(b)) if b.len() <= MAX_HEADER_LEN => {
+                                            Some((ck.clone(), l.size, b.clone()))
+                                        }
+                                        _ => None,
+                                    };
+                                    (res, to_store)
+                                }
+                            };
+                            let version = head.as_ref().ok().filter(|b| b.len() > 3 && &b[..3] == b"IWi").map(|b| b[3]);
+                            let (header, error) = match head.and_then(|b| Header::parse(&b)) {
+                                Ok(h) => (Some(h), None),
+                                Err(e) => (None, Some(format!("{e:#}"))),
+                            };
+                            progress.done.fetch_add(1, Ordering::Relaxed);
+                            out.push((l.name.clone(), Variant { provider: pi, key: l.key.clone(), size: l.size, header, version, error }, fresh));
+                        }
+                        out
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
-        for (name, v) in results.into_iter().flatten() {
+        for (name, v, fresh) in results.into_iter().flatten() {
+            if let Some(cp_ck) = fresh {
+                dirty = true;
+                next_entries.insert(cp_ck.0, (cp_ck.1, cp_ck.2));
+            } else if cache_path.is_some() {
+                let ck = HeaderCache::key(&label, &v.key);
+                if let Some(old) = prev.entries.get(&ck) {
+                    next_entries.insert(ck, old.clone());
+                }
+            }
             by_name.entry(name).or_default().push(v);
         }
     }
+    if !cancel.load(Ordering::Relaxed)
+        && let Some(cp) = cache_path
+        && (dirty || next_entries.len() != prev.entries.len())
+    {
+        HeaderCache { entries: next_entries }.save(cp);
+    }
     let entries = by_name.into_iter().map(|(name, variants)| ImageEntry { name, variants }).collect();
     Catalog { providers, entries }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyProvider(usize);
+    impl Provider for DummyProvider {
+        fn label(&self) -> &str { "dummy" }
+        fn list(&self) -> Result<Vec<Listing>> {
+            Ok((0..self.0).map(|i| Listing { name: format!("img_{i}"), key: format!("img_{i}.iwi"), size: 64 }).collect())
+        }
+        fn read(&self, _key: &str) -> Result<Vec<u8>> { Ok(Vec::new()) }
+        fn read_head(&self, _key: &str, _n: usize) -> Result<Vec<u8>> { Ok(Vec::new()) }
+    }
+
+    #[test]
+    fn scan_cancellable_stops_when_cancelled() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let prog = Progress::default();
+        let cat = scan_cancellable(vec![Arc::new(DummyProvider(50))], &prog, &cancel);
+        assert!(cat.entries.is_empty());
+        assert_eq!(prog.done.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn header_cache_round_trips_and_rejects_corruption() {
+        let mut hc = HeaderCache::default();
+        hc.entries.insert(HeaderCache::key("main/images", "ak47.iwi"), (1024, b"IWi\x08\x01\x02\x03\x04".to_vec()));
+        let bytes = hc.to_bytes();
+        let back = HeaderCache::from_bytes(&bytes).unwrap();
+        assert_eq!(back, hc);
+        assert!(HeaderCache::from_bytes(&bytes[..bytes.len() - 2]).is_none());
+        assert!(HeaderCache::from_bytes(b"corrupt").is_none());
+    }
 }

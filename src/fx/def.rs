@@ -1477,19 +1477,19 @@ pub fn read_schema_zone(
     let mut fx_names: HashMap<u32, String> = HashMap::new();
     let mut effects: Vec<Effect> = Vec::new();
 
-    let rd_range = |v: &View, at: u32| -> Range {
+    let rd_range = |v: &View<'_, '_>, at: u32| -> Range {
         Range {
             base: v.f32(at).unwrap_or(0.0),
             amp: v.f32(at + 4).unwrap_or(0.0),
         }
     };
-    let rd_vec3_range = |v: &View, at: u32| -> Vec3Range {
+    let rd_vec3_range = |v: &View<'_, '_>, at: u32| -> Vec3Range {
         Vec3Range {
             base: [v.f32(at).unwrap_or(0.0), v.f32(at + 4).unwrap_or(0.0), v.f32(at + 8).unwrap_or(0.0)],
             amp: [v.f32(at + 12).unwrap_or(0.0), v.f32(at + 16).unwrap_or(0.0), v.f32(at + 20).unwrap_or(0.0)],
         }
     };
-    let rd_vis_state = |v: &View, at: u32| -> VisState {
+    let rd_vis_state = |v: &View<'_, '_>, at: u32| -> VisState {
         let color = v.bytes(at, 4).map(|b| [b[0], b[1], b[2], b[3]]).unwrap_or([255, 255, 255, 255]);
         VisState {
             color,
@@ -1499,7 +1499,7 @@ pub fn read_schema_zone(
             scale: v.f32(at + 20).unwrap_or(1.0),
         }
     };
-    let rd_fx_ref = |v: &View, slot: u32, fx_names: &HashMap<u32, String>| -> Option<String> {
+    let rd_fx_ref = |v: &View<'_, '_>, slot: u32, fx_names: &HashMap<u32, String>| -> Option<String> {
         if let Some(id) = v.asset_id_at_slot(slot) {
             if let Some(n) = fx_names.get(&id) {
                 return Some(n.trim_start_matches(',').to_string());
@@ -1513,7 +1513,7 @@ pub fn read_schema_zone(
             .filter(|s| !s.is_empty())
     };
 
-    let mut hook = |v: &View, ty: &str, hdr: u32, id: u32| {
+    let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         match ty {
             "GfxImage" => {
                 if let Some(off) = v.member("GfxImage", "name") {

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const MAGIC: &[u8; 8] = b"CIFSCAC1";
+const MAGIC_LZ4: &[u8; 8] = b"ATLZ4\x01\0\0";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fingerprint {
@@ -83,9 +84,21 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 impl Cache {
-    /// Reads a cache file; anything unexpected (missing, other version, cut off) gives an empty cache.
+    /// Reads a cache file (LZ4-compressed or legacy raw); anything unexpected gives an empty cache.
     pub fn load(path: &Path) -> Cache {
-        Cache::parse(&std::fs::read(path).unwrap_or_default()).unwrap_or_default()
+        let raw = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => return Cache::default(),
+        };
+        let decoded = if let Some(body) = raw.strip_prefix(MAGIC_LZ4) {
+            match lz4_flex::decompress_size_prepended(body) {
+                Ok(b) => b,
+                Err(_) => return Cache::default(),
+            }
+        } else {
+            raw
+        };
+        Cache::parse(&decoded).unwrap_or_default()
     }
 
     fn parse(data: &[u8]) -> Option<Cache> {
@@ -139,8 +152,12 @@ impl Cache {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let compressed = lz4_flex::compress_prepend_size(&out);
+        let mut payload = Vec::with_capacity(MAGIC_LZ4.len() + compressed.len());
+        payload.extend_from_slice(MAGIC_LZ4);
+        payload.extend_from_slice(&compressed);
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &out)?;
+        std::fs::write(&tmp, &payload)?;
         std::fs::rename(&tmp, path)
     }
 }

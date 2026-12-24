@@ -322,11 +322,82 @@ fn write_zone_index(path: &Path, rows: &std::collections::BTreeMap<String, ZoneR
 }
 
 /// `<cache>/codol-zones`: materialised `.ff` zones and their index.
-fn zone_cache_dir() -> Option<PathBuf> {
+pub(crate) fn zone_cache_dir() -> Option<PathBuf> {
     crate::config::env_var_os("CACHE")
         .map(PathBuf::from)
         .or_else(crate::config::cache_dir)
         .map(|d| d.join("codol-zones"))
+}
+
+/// Counts and total size of extracted `.ff` scratch files in `<cache>/codol-zones`.
+#[must_use]
+pub fn scratch_stats() -> (usize, u64) {
+    let Some(dir) = zone_cache_dir() else { return (0, 0) };
+    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
+    let (mut files, mut bytes) = (0usize, 0u64);
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ff"))
+            && let Ok(m) = e.metadata()
+            && m.is_file()
+        {
+            files += 1;
+            bytes = bytes.saturating_add(m.len());
+        }
+    }
+    (files, bytes)
+}
+
+/// Evicts oldest extracted `.ff` scratch files in `<cache>/codol-zones` until total bytes <= `max_bytes`.
+/// Keeps `index.tsv` in sync so evicted zones are re-extracted cleanly if needed later.
+pub fn prune_zone_scratch(max_bytes: u64) -> u64 {
+    let Some(dir) = zone_cache_dir() else { return 0 };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return 0 };
+    let mut entries: Vec<(PathBuf, String, u64, std::time::SystemTime)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ff")) {
+                return None;
+            }
+            let stem = p.file_stem()?.to_string_lossy().to_ascii_lowercase();
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (p, stem, m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))
+        })
+        .collect();
+    let mut total: u64 = entries.iter().map(|(_, _, sz, _)| *sz).sum();
+    if total <= max_bytes {
+        return 0;
+    }
+    entries.sort_by_key(|(_, _, _, t)| *t);
+    let mut freed = 0u64;
+    let mut removed = Vec::new();
+    for (p, stem, sz, _) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(sz);
+            freed = freed.saturating_add(sz);
+            removed.push(stem);
+        }
+    }
+    if !removed.is_empty() {
+        let index_path = dir.join("index.tsv");
+        if let Ok(text) = std::fs::read_to_string(&index_path) {
+            let mut rows = parse_zone_index(&text);
+            for k in removed {
+                rows.remove(&k);
+            }
+            let _ = write_zone_index(&index_path, &rows);
+        }
+    }
+    freed
+}
+
+/// Removes all extracted `.ff` scratch files in `<cache>/codol-zones`.
+pub fn clear_zone_scratch() -> u64 {
+    prune_zone_scratch(0)
 }
 
 /// Loose files win over archive members with the same file name; the result is sorted and de-duplicated.
@@ -551,6 +622,8 @@ pub struct IfsStore {
     entries: Vec<(usize, String)>,
     /// Zone name -> `(archive, member)`, newest archive first, built once from `entries`.
     zones: std::collections::BTreeMap<String, (usize, String)>,
+    /// Lowercase image stem -> `(archive, member)`, preferring `hires\images\` and highest `_V` archive.
+    images: std::sync::OnceLock<std::collections::HashMap<String, (usize, String)>>,
     /// Where the scan is cached, each archive's fingerprint (None when it could not be listed, so it is never cached), and
     /// the image headers read so far ("archive|entry" -> first bytes).
     cache_path: Option<PathBuf>,
@@ -731,6 +804,7 @@ impl IfsStore {
             archives,
             entries,
             zones,
+            images: std::sync::OnceLock::new(),
             cache_path,
             fingerprints,
             head_cache: Mutex::new(head_cache),
@@ -833,6 +907,40 @@ impl IfsStore {
             .collect()
     }
 
+    fn image_index(&self) -> &std::collections::HashMap<String, (usize, String)> {
+        self.images.get_or_init(|| {
+            if self.key.is_none() {
+                return std::collections::HashMap::new();
+            }
+            build_image_index(&self.entries, &self.archives)
+        })
+    }
+
+    /// O(1) lookup of a loose `.iwi` image (`hires\images\` preferred over `main\images\`, newest `_V` archive wins).
+    pub fn resolve_image(&self, name: &str) -> Option<(usize, String)> {
+        let clean = name.trim().strip_prefix(',').unwrap_or(name.trim()).to_ascii_lowercase();
+        let stem = clean.strip_suffix(".iwi").unwrap_or(&clean);
+        self.image_index().get(stem).cloned()
+    }
+
+    /// Decodes a named `.iwi` image directly from its `.ifs` archive without scanning the whole 80,000-image catalogue.
+    pub fn tex_image(&self, name: &str) -> Result<crate::modeltex::TexImage> {
+        if self.key.is_none() {
+            bail!("no client key available to decrypt IFS loose images");
+        }
+        let (archive, member) = self
+            .resolve_image(name)
+            .with_context(|| format!("image {name:?} is not in the IFS archives"))?;
+        let data = self.read(archive, &member)?;
+        if data.len() >= 4 {
+            let hkey = format!("{archive}|{member}");
+            let mut hc = self.head_cache.lock().unwrap();
+            hc.entry(hkey)
+                .or_insert_with(|| data[..HEAD_BYTES.min(data.len())].to_vec());
+        }
+        crate::modeltex::decode_iwi_bytes(name, &data)
+    }
+
     /// Image providers (`main\images`, `hires\images`) for the browser's catalogue.
     pub fn image_providers(self: &Arc<Self>) -> Vec<Arc<dyn Provider>> {
         if self.key.is_none() {
@@ -914,10 +1022,12 @@ impl IfsStore {
         let index_path = dir.join("index.tsv");
         let mut index = std::fs::read_to_string(&index_path).map(|t| parse_zone_index(&t)).unwrap_or_default();
         let (path, changed) = self.ensure_zone_in(name, &dir, &mut index)?;
-        if changed
-            && let Err(e) = write_zone_index(&index_path, &index)
-        {
-            crate::log::log(format!("IIPS: could not save the zone index: {e}"));
+        if changed {
+            if let Err(e) = write_zone_index(&index_path, &index) {
+                crate::log::log(format!("IIPS: could not save the zone index: {e}"));
+            }
+            let own_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let _ = prune_zone_scratch(crate::zone_cache::DEFAULT_MAX_SCRATCH_BYTES.max(own_bytes));
         }
         Some(path)
     }
@@ -936,10 +1046,16 @@ impl IfsStore {
                 changed |= fresh;
             }
         }
-        if changed
-            && let Err(e) = write_zone_index(&index_path, &index)
-        {
-            crate::log::log(format!("IIPS: could not save the zone index: {e}"));
+        if changed {
+            if let Err(e) = write_zone_index(&index_path, &index) {
+                crate::log::log(format!("IIPS: could not save the zone index: {e}"));
+            }
+            let batch_bytes: u64 = out
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum();
+            let _ = prune_zone_scratch(crate::zone_cache::DEFAULT_MAX_SCRATCH_BYTES.max(batch_bytes));
         }
         out
     }
@@ -1002,44 +1118,104 @@ struct IfsImages {
 
 const HEAD_BYTES: usize = 64;
 
+fn build_image_index(
+    entries: &[(usize, String)],
+    archives: &[PathBuf],
+) -> std::collections::HashMap<String, (usize, String)> {
+    let mut map: std::collections::HashMap<String, ((bool, (u32, u32), usize), (usize, String))> =
+        std::collections::HashMap::new();
+    for (archive, member) in entries {
+        let lower = member.to_ascii_lowercase();
+        let is_hires = lower.starts_with("hires\\images\\");
+        let is_main = lower.starts_with("main\\images\\");
+        if !(is_hires || is_main) || !lower.ends_with(".iwi") {
+            continue;
+        }
+        let base = lower.rsplit('\\').next().unwrap_or(&lower);
+        let Some(stem) = base.strip_suffix(".iwi") else { continue };
+        if stem.is_empty() {
+            continue;
+        }
+        let rank = (is_hires, archive_version(archives, *archive), *archive);
+        let replace = map.get(stem).is_none_or(|(prev_rank, _)| rank >= *prev_rank);
+        if replace {
+            map.insert(stem.to_string(), (rank, (*archive, member.clone())));
+        }
+    }
+    map.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
 fn split_key(key: &str) -> Result<(usize, &str)> {
     let (a, n) = key.split_once('|').context("bad IFS key")?;
     Ok((a.parse()?, n))
 }
 
-impl Provider for IfsImages {
-    fn label(&self) -> &str {
-        &self.label
-    }
-
-    fn list(&self) -> Result<Vec<Listing>> {
+impl IfsImages {
+    fn populate_heads(
+        &self,
+        progress: Option<&crate::source::Progress>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut heads = self.heads.lock().unwrap();
+        if !heads.is_empty() {
+            return true;
+        }
+        let mut missing: Vec<(usize, &str, String)> = Vec::new();
         {
-            let mut heads = self.heads.lock().unwrap();
-            if heads.is_empty() {
-                // entries are in archive order, so each archive is opened once; headers read on an earlier run come from the cache
-                let mut fresh = 0usize;
-                for (a, n) in &self.entries {
-                    let key = format!("{a}|{n}");
-                    let known = self.store.head_cache.lock().unwrap().get(&key).cloned();
-                    if let Some(h) = known {
-                        heads.insert(key, h);
-                    } else if let Ok(h) = self.store.read_head(*a, n, HEAD_BYTES) {
-                        self.store
-                            .head_cache
-                            .lock()
-                            .unwrap()
-                            .insert(key.clone(), h.clone());
-                        heads.insert(key, h);
-                        fresh += 1;
-                    }
-                }
-                if fresh > 0 {
-                    self.store.save_cache();
+            let hc = self.store.head_cache.lock().unwrap();
+            heads.reserve(self.entries.len());
+            for (a, n) in &self.entries {
+                let key = format!("{a}|{n}");
+                if let Some(h) = hc.get(&key) {
+                    heads.insert(key, h.clone());
+                } else {
+                    missing.push((*a, n.as_str(), key));
                 }
             }
         }
-        Ok(self
-            .entries
+        if missing.is_empty() {
+            return true;
+        }
+        if let Some(p) = progress {
+            p.total.fetch_add(missing.len(), Ordering::Relaxed);
+        }
+        // Entries are in archive order, so each archive is opened once; checkpoint periodically so progress survives cancel/exit.
+        let mut fresh = 0usize;
+        let mut cancelled = false;
+        for (a, n, key) in missing {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                cancelled = true;
+                break;
+            }
+            if let Ok(h) = self.store.read_head(a, n, HEAD_BYTES) {
+                self.store
+                    .head_cache
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), h.clone());
+                heads.insert(key, h);
+                fresh += 1;
+                if fresh.is_multiple_of(2_000) {
+                    self.store.save_cache();
+                }
+            }
+            if let Some(p) = progress {
+                p.done.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if fresh > 0 && !fresh.is_multiple_of(2_000) {
+            self.store.save_cache();
+        }
+        if cancelled {
+            heads.clear();
+            return false;
+        }
+        true
+    }
+
+    fn build_listings(&self) -> Vec<Listing> {
+        self.entries
             .iter()
             .map(|(a, n)| {
                 let base = n.rsplit('\\').next().unwrap_or(n).to_ascii_lowercase();
@@ -1049,7 +1225,29 @@ impl Provider for IfsImages {
                     size: 0,
                 }
             })
-            .collect())
+            .collect()
+    }
+}
+
+impl Provider for IfsImages {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn list(&self) -> Result<Vec<Listing>> {
+        self.populate_heads(None, None);
+        Ok(self.build_listings())
+    }
+
+    fn list_cancellable(
+        &self,
+        progress: &crate::source::Progress,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Listing>> {
+        if !self.populate_heads(Some(progress), Some(cancel)) {
+            return Ok(Vec::new());
+        }
+        Ok(self.build_listings())
     }
 
     fn read(&self, key: &str) -> Result<Vec<u8>> {
@@ -1242,6 +1440,34 @@ mod tests {
         let ifs = vec![PathBuf::from("cache/codol-zones/common_mp.ff"), PathBuf::from("cache/codol-zones/mp_x.ff")];
         let merged = merge_loose_and_ifs(loose, ifs);
         assert_eq!(merged, vec![PathBuf::from("cache/codol-zones/mp_x.ff"), PathBuf::from("game/client_shipRetail/chinese/common_mp.ff")]);
+    }
+
+    #[test]
+    fn hires_and_newer_archives_win_in_image_index() {
+        let archives = vec![
+            PathBuf::from("images_V7.ifs"),
+            PathBuf::from("images_V112.ifs"),
+            PathBuf::from("hires_V5.ifs"),
+        ];
+        let entries = vec![
+            (0, "main\\images\\brick_col.iwi".to_string()),
+            (1, "main\\images\\brick_col.iwi".to_string()),
+            (1, "main\\images\\road_nml.iwi".to_string()),
+            (2, "hires\\images\\brick_col.iwi".to_string()),
+            (0, "main\\sound\\boom.wav".to_string()),
+        ];
+        let idx = build_image_index(&entries, &archives);
+        assert_eq!(
+            idx.get("brick_col"),
+            Some(&(2, "hires\\images\\brick_col.iwi".to_string())),
+            "hires\\images overrides main\\images even from a lower _V archive"
+        );
+        assert_eq!(
+            idx.get("road_nml"),
+            Some(&(1, "main\\images\\road_nml.iwi".to_string())),
+            "newest _V archive wins within main\\images"
+        );
+        assert!(!idx.contains_key("boom"));
     }
 
     /// A helper that greets and then never answers: the reply times out instead of blocking, and after the second timeout the

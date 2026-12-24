@@ -62,12 +62,12 @@ impl GameKind {
     }
 }
 
-/// Detects the primary supported game of a game folder or single `.ff` file.
+/// Detects the primary supported game of a game folder or single `.ff` file without extracting `.ifs` archives.
 pub fn detect_game_kind(path: &Path) -> Option<GameKind> {
     let files = if path.is_file() {
         vec![path.to_path_buf()]
     } else {
-        zexport::survey_files(path)
+        zexport::survey_files_loose(path)
     };
     for f in files {
         let mut magic = [0u8; 4];
@@ -92,6 +92,9 @@ pub fn detect_game_kind(path: &Path) -> Option<GameKind> {
             }
         }
     }
+    if !path.is_file() && path.join("IIPS").is_dir() {
+        return Some(GameKind::CoDol);
+    }
     None
 }
 
@@ -108,6 +111,8 @@ fn zone_paths(path: &Path) -> Vec<PathBuf> {
 pub struct WeaponCatalog {
     pub game: Option<GameKind>,
     pub weapons: Vec<WeaponBundle>,
+    /// Compact decoded scalar weapon attributes keyed by lowercase weapon name (survives warm cache reload).
+    pub stats_by_weapon: HashMap<String, crate::weapon_def::WeaponStats>,
     pub sound_aliases: Vec<SoundAliasDef>,
     pub localize: BTreeMap<String, String>,
     pub zones_read: usize,
@@ -180,11 +185,15 @@ pub fn collect_weapons_with(
         BTreeSet::<String>::new(),
         BTreeSet::<(String, String)>::new(),
         Vec::<WeaponBundle>::new(),
+        HashMap::<String, crate::weapon_def::WeaponStats>::new(),
         Vec::<SoundAliasDef>::new(),
         Vec::<(String, Vec<(String, String)>)>::new(),
     ));
     let fresh_entries = std::sync::Mutex::new(Vec::<(String, WeaponZoneEntry)>::new());
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6).min(files.len().max(1));
+    let total_bytes: u64 = files.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+    let avg_bytes = total_bytes / files.len().max(1) as u64;
+    let max_workers = if avg_bytes > 20 * 1024 * 1024 { 2 } else { 4 };
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, max_workers).min(files.len().max(1));
 
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -196,7 +205,9 @@ pub fn collect_weapons_with(
             let zones_read = &zones_read;
             let merged = &merged;
             let fresh_entries = &fresh_entries;
-            s.spawn(move || loop {
+            s.spawn(move || {
+                let mut raw_buf = Vec::new();
+                loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 if i >= files.len() {
                     break;
@@ -204,11 +215,16 @@ pub fn collect_weapons_with(
                 let path = &files[i];
                 let (zkey, fp) = (&stamps[i].0, stamps[i].1);
 
-                let (ws, als, locs, ok) = if let Some(fp) = fp
+                let (ws, wstats, als, locs, ok) = if let Some(fp) = fp
                     && let Some(hit) = prev_cache.zones.get(zkey)
                     && hit.fingerprint == fp
                 {
-                    (hit.weapons.clone(), hit.sound_aliases.clone(), hit.localize.clone(), true)
+                    let stats = hit
+                        .weapon_stats
+                        .iter()
+                        .map(|(tag, pairs)| crate::weapon_def::WeaponStats::from_compact_attrs(*tag, pairs))
+                        .collect();
+                    (hit.weapons.clone(), stats, hit.sound_aliases.clone(), hit.localize.clone(), true)
                 } else {
                     let computed = match kind {
                         GameKind::CoDol => {
@@ -224,15 +240,14 @@ pub fn collect_weapons_with(
                         }
                         GameKind::Iw3 | GameKind::T4 | GameKind::Iw4 | GameKind::T5 | GameKind::Iw5 => {
                             let g = kind.schema_game().unwrap();
-                            if let Ok(assets) = iw_assets::read_zone(g, path) {
+                            if let Ok(assets) = iw_assets::read_zone_mode_buf(g, path, iw_assets::ReadMode::MetadataOnly, &mut raw_buf) {
                                 (assets.weapons, assets.sound_aliases, Vec::new(), true)
                             } else {
                                 (Vec::new(), Vec::new(), Vec::new(), false)
                             }
                         }
                         GameKind::T6 => {
-                            if let Ok(ws) = t6_models::read_weapons(path) {
-                                let aliases = t6_models::read_sound_bank_info(path).map(|(_, a)| a).unwrap_or_default();
+                            if let Ok((ws, aliases)) = t6_models::read_weapons_and_sounds(path) {
                                 (ws, aliases, Vec::new(), true)
                             } else {
                                 (Vec::new(), Vec::new(), Vec::new(), false)
@@ -260,18 +275,28 @@ pub fn collect_weapons_with(
                             }
                         }
                     };
+                    let decoded_stats: Vec<crate::weapon_def::WeaponStats> = computed
+                        .0
+                        .iter()
+                        .map(|w| crate::weapon_def::WeaponStats::decode(&w.record))
+                        .collect();
                     if computed.3 && let Some(fp) = fp {
+                        let compact_stats = decoded_stats
+                            .iter()
+                            .map(crate::weapon_def::WeaponStats::to_compact_attrs)
+                            .collect();
                         fresh_entries.lock().unwrap().push((
                             zkey.clone(),
                             WeaponZoneEntry {
                                 fingerprint: fp,
                                 weapons: computed.0.clone(),
+                                weapon_stats: compact_stats,
                                 sound_aliases: computed.1.clone(),
                                 localize: computed.2.clone(),
                             },
                         ));
                     }
-                    computed
+                    (computed.0, decoded_stats, computed.1, computed.2, computed.3)
                 };
 
                 if ok {
@@ -280,8 +305,12 @@ pub fn collect_weapons_with(
                     let mut new_a = Vec::new();
                     {
                         let mut g = merged.lock().unwrap();
-                        for w in ws {
-                            if g.0.insert(w.name.to_ascii_lowercase()) {
+                        for (idx, w) in ws.into_iter().enumerate() {
+                            let key = w.name.to_ascii_lowercase();
+                            if g.0.insert(key.clone()) {
+                                if let Some(st) = wstats.get(idx) {
+                                    g.3.insert(key, st.clone());
+                                }
                                 new_w.push(w.clone());
                                 g.2.push(w);
                             }
@@ -289,11 +318,11 @@ pub fn collect_weapons_with(
                         for a in als {
                             if g.1.insert((a.alias_name.to_ascii_lowercase(), a.sound_file.to_ascii_lowercase())) {
                                 new_a.push(a.clone());
-                                g.3.push(a);
+                                g.4.push(a);
                             }
                         }
                         if !locs.is_empty() {
-                            g.4.push((zkey.clone(), locs));
+                            g.5.push((zkey.clone(), locs));
                         }
                     }
                     if !new_w.is_empty() || !new_a.is_empty() {
@@ -303,6 +332,7 @@ pub fn collect_weapons_with(
                 if let Some(p) = progress {
                     p.0.fetch_add(1, Ordering::Relaxed);
                 }
+            }
             });
         }
     });
@@ -321,7 +351,7 @@ pub fn collect_weapons_with(
         }
     }
 
-    let (_, _, mut weapons, sound_aliases, mut zone_locs) = merged.into_inner().unwrap();
+    let (_, _, mut weapons, stats_by_weapon, sound_aliases, mut zone_locs) = merged.into_inner().unwrap();
     weapons.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     zone_locs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut localize = BTreeMap::new();
@@ -333,6 +363,7 @@ pub fn collect_weapons_with(
     Ok(WeaponCatalog {
         game: Some(kind),
         weapons,
+        stats_by_weapon,
         sound_aliases,
         localize,
         zones_read: zones_read.load(Ordering::Relaxed),
