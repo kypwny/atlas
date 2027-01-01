@@ -4,6 +4,8 @@ The **Build & Zone** workspace turns Atlas into a complete standalone `mod.ff` a
 
 ![Atlas Build & Zone Workspace with Manifest Editor, Build Targets, and Problems Drawer](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-build-zone.png)
 
+![Atlas Build & Zone Workspace with Zone Diff Drawer](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-build-zone-diff.png)
+
 ## Standalone `mod.ff` Compiler (No `base_zone` Required)
 
 Atlas synthesizes CoDOL 3.19 (`v461`) zones from scratch via `ZoneBuilder::new_empty(VERSION_319)` with deduplicated script-string interning, exact block-3 pointer relocation, and full `Replay` + `CodolBackend::validate_zone` readback verification (`0` dangling references):

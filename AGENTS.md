@@ -4,7 +4,9 @@ Atlas is a **GPL-3.0-only** Rust desktop application (`egui`/`eframe` + `wgpu`) 
 
 ## Source of Truth Docs
 
+- **LLM & Agent master index:** [llms.txt](llms.txt) and [docs/LLMS.md](docs/LLMS.md) (read first to jump directly to any doc, wiki page, screenshot, CLI command, or module without full-repo discovery).
 - **Roadmap & phase order:** [ROADMAP.md](ROADMAP.md) (single source of truth; do not create parallel roadmaps).
+- **User manual & Wiki:** [docs/USER_MANUAL.md](docs/USER_MANUAL.md) and [docs/wiki/Home.md](docs/wiki/Home.md).
 - **License & external references:** [.agents/rules/editor-references.md](.agents/rules/editor-references.md) and [ATTRIBUTION.md](ATTRIBUTION.md).
 - **Technical records:** [docs/codol-asset-parity.md](docs/codol-asset-parity.md), [docs/map-editing-v0.6.md](docs/map-editing-v0.6.md).
 

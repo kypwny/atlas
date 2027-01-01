@@ -7,3 +7,4 @@
 - [Build & Zone Compiler](Build-and-Zone-Compiler.md)
 - [CLI Reference](CLI-Reference.md)
 - [Shortcuts & Troubleshooting](Shortcuts-and-Troubleshooting.md)
+- [FAQ](FAQ.md)

@@ -13,4 +13,9 @@ The **Library** workspace unifies all five read-only asset browsers across CoD4 
 
 - **Models:** Multi-renderer 3D viewer (`Direct3D 11`, `Direct3D 9`, `wgpu`) with skeleton/weights, per-surface visibility, and export to **Cast** (for Blender), **glTF (.glb)**, **OBJ+MTL**, **SEModel**, and **XMODEL_EXPORT**.
 - **Animations:** Stream `XAnimParts` with bone-overlap model pairing, skeletal playback, notetracks, and export to **Cast**, **SEAnim**, and **XANIM_EXPORT**.
-- **Scripts & Tables:** Browse and export `RawFile` scripts/menus, `StringTable` CSVs, `LocalizeEntry` strings, and `NetConstStrings`.
+
+![Atlas Library — Animations Browser](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-library-animations.png)
+
+- **Scripts & Tables (Data Mining):** Browse and bulk-export `RawFile` scripts/menus, `StringTable` CSVs, `LocalizeEntry` strings, `WeaponDef` tables, and `NetConstStrings`.
+
+![Atlas Library — Scripts & Tables Data Mining](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-library-data.png)

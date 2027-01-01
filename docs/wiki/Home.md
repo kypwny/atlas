@@ -15,6 +15,8 @@ Welcome to the **Atlas** documentation wiki — the GPL-3.0-only native Rust des
 - **[Build & Zone Compiler (`Ctrl+5`)](Build-and-Zone-Compiler.md)** — Standalone CoDOL 3.19 (`v461`) `mod.ff` & Hybrid `.d3dbsp` Custom Usermap Triplet Compiler
 - **[CLI Reference](CLI-Reference.md)** — Complete headless CLI command reference (`--project`, `--renderworld`, `--exportmodel`, `--convertzone`, etc.)
 - **[Shortcuts & Troubleshooting](Shortcuts-and-Troubleshooting.md)** — Global keymap, caches, themes, and Windows/Linux setup
+- **[FAQ](FAQ.md)** — Frequently asked questions for mapping, weapon modding, SDK management, and data mining
+- **[LLM Reference Index](https://github.com/kypwny/atlas/blob/main/docs/LLMS.md)** (`llms.txt`) — Single-file documentation & architecture map for LLMs and coding agents
 
 ## Application Shell
 

@@ -2,7 +2,11 @@
 
 The **Weapons** workspace is a live 3D first-person viewmodel simulator, CoDOL 3.19 (`v461`) modular attachment workbench, and zero-compile Custom Camo Studio.
 
+![Atlas Weapons Workspace showing AK-47 hipfire simulator and Rig & Anims inspector](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-weapons-hip-rig.png)
+
 ![Atlas Weapons Workspace showing AK-47 ADS viewmodel and Camo Studio](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-weapons-camo.png)
+
+![Atlas Weapons Workspace showing Desert Eagle Parts & Bones and HideTags inspector](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-weapons-parts.png)
 
 ## Key Features
 

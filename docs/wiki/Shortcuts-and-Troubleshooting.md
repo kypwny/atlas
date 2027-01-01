@@ -2,6 +2,8 @@
 
 ## Keyboard Shortcuts
 
+![Atlas Keyboard Shortcuts Overlay (F1)](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/ui-help-shortcuts.png)
+
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
 | `Ctrl+1` .. `Ctrl+5` | Global | Switch SDK Workspace (`Library`, `World`, `Weapons`, `FX & Audio`, `Build & Zone`) |

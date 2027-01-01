@@ -47,7 +47,7 @@ Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com
 | :---: | :---: |
 | ![Atlas Library workspace browsing game textures](docs/images/workspace-library-images.png) | ![Atlas Light theme across the 4-zone SDK shell](docs/images/theme-light.png) |
 
-Full guides and workspace walkthroughs live in the **[Atlas Wiki](docs/wiki/Home.md)** and [docs/USER_MANUAL.md](docs/USER_MANUAL.md).
+Full guides, step-by-step workflows, and FAQs live in the **[Atlas Wiki](docs/wiki/Home.md)** and [docs/USER_MANUAL.md](docs/USER_MANUAL.md). For LLMs and coding agents, see **[llms.txt](llms.txt)** and **[docs/LLMS.md](docs/LLMS.md)**.
 
 ## Tested games
 

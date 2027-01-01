@@ -5,6 +5,9 @@ The **FX & Audio** workspace pairs a live 3D particle/effect stage with a multi-
 ![Atlas FX & Audio Workspace showing loaded sound waveform and metadata](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-fx-audio.png)
 
 ## Effects Player
+
+![Atlas FX & Audio Workspace — 3D Effects Player](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-fx-player.png)
+
 - Browse and play `FxEffectDef` / IW7 `ParticleSystemDef` effects across CoD4, WaW, MW2, BO1, MW3, BO2, CoD Online, Ghosts, and Infinite Warfare.
 - Real Rapier3D ground collision/bounce, child-effect spawning, playback speed control, repeat loop, and headless frame sequence rendering (`atlas --fxrender`).
 

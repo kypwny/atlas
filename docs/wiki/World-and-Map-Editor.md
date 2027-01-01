@@ -4,6 +4,8 @@ The **World** workspace renders full retail and custom Call of Duty maps with se
 
 ![Atlas World Workspace rendering mp_rust in Direct3D 11](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/workspace-world-3d.png)
 
+![Headless Direct3D 11 world render of Black Ops II mp_raid](https://raw.githubusercontent.com/kypwny/atlas/main/docs/images/world-bo2-raid-d3d11.png)
+
 ## Key Features
 
 - **3D Map Rendering:** Precompiled SM3.0/SM4.0 game-client shaders with baked lightmaps, multi-layer terrain blending, dynamic omni/spot/hero lights, animated water, placed static models, `.vision` grading, and live in-map `createfx` / `MapEnts` FX playback.

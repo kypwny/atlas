@@ -1,0 +1,31 @@
+# Atlas (`v0.7.0`)
+
+> GPL-3.0-only native Rust desktop SDK (`egui`/`eframe` + Direct3D 11 / Direct3D 9 / `wgpu` Vulkan) and CLI workbench for browsing, rendering, exporting, converting, editing, and compiling Call of Duty fastfiles (`.ff`), `.ifs` archives, and maps (with full standalone CoDOL 3.19 `v461` `mod.ff` and custom usermap triplet compilation for `r1xo`).
+
+All retail game installations are accessed strictly read-only. Never commit retail game assets or `.local/` scratch captures.
+
+## Primary Documentation
+- [README.md](README.md): Project overview, feature gallery, supported titles, build & quickstart.
+- [docs/USER_MANUAL.md](docs/USER_MANUAL.md): Complete step-by-step user manual, screenshot walkthroughs, CLI reference, shortcuts, and FAQ.
+- [docs/LLMS.md](docs/LLMS.md): Comprehensive single-file LLM architecture, documentation, module, asset-type, and CLI index (read this first to avoid full-repo discovery).
+- [AGENTS.md](AGENTS.md): Contributor/agent guardrails, build/test commands, and licensing rules.
+- [ROADMAP.md](ROADMAP.md): Single source of truth for shipped and planned phases.
+- [ATTRIBUTION.md](ATTRIBUTION.md): Third-party credits and GPL-3.0-only license compliance.
+
+## Multi-Page Wiki (`docs/wiki/`)
+- [docs/wiki/Home.md](docs/wiki/Home.md): Wiki landing page and 4-zone SDK shell overview.
+- [docs/wiki/Library-Workspace.md](docs/wiki/Library-Workspace.md): Workspace 1 (`Ctrl+1`) — Images, Materials, Models, Animations, Scripts & Tables (data mining).
+- [docs/wiki/World-and-Map-Editor.md](docs/wiki/World-and-Map-Editor.md): Workspace 2 (`Ctrl+2`) — Multi-renderer 3D World Viewer, Map Editing, Gizmos, Spatial Validation, Radiant `.map` round-trip.
+- [docs/wiki/Weapons-and-Camo-Studio.md](docs/wiki/Weapons-and-Camo-Studio.md): Workspace 3 (`Ctrl+3`) — First-person Viewmodel Simulator, CoDOL v461 Modular Assembly, Custom Camo Studio, Parts & Bones.
+- [docs/wiki/FX-and-Audio.md](docs/wiki/FX-and-Audio.md): Workspace 4 (`Ctrl+4`) — 3D Effects Player and Sound Explorer (Waveform / Spectrogram / WAV-FLAC-OGG export).
+- [docs/wiki/Build-and-Zone-Compiler.md](docs/wiki/Build-and-Zone-Compiler.md): Workspace 5 (`Ctrl+5`) — Standalone CoDOL 3.19 `mod.ff` compiler, transitive closure, hybrid `.d3dbsp`/`.map` custom usermap triplet compiler (`r1xo`).
+- [docs/wiki/CLI-Reference.md](docs/wiki/CLI-Reference.md): Headless CLI reference (`--project`, `--renderworld`, `--exportmodel`, `--exportweapon`, `--convertzone`, etc.).
+- [docs/wiki/Shortcuts-and-Troubleshooting.md](docs/wiki/Shortcuts-and-Troubleshooting.md): Keyboard shortcuts, caches (`ATLAS_CACHE`), `.ifs` helper, Linux DXVK, and Windows troubleshooting.
+- [docs/wiki/FAQ.md](docs/wiki/FAQ.md): Frequently asked questions for mapping, weapon modding, SDK management, data mining, and verified-vs-assumed status.
+
+## Technical Specifications & Guidelines
+- [docs/ui-guidelines.md](docs/ui-guidelines.md): Mandatory 4-zone UI/UX design system, 4px grid, zero-hardcoded-colors, and non-blocking UI-thread rules.
+- [docs/preview-guidelines.md](docs/preview-guidelines.md): Manifest-driven `ATLAS_SHOT` & `ffmpeg` screenshot/GIF standards and size budgets.
+- [docs/codol-asset-parity.md](docs/codol-asset-parity.md): CoDOL 46-type asset walker and conversion schema parity matrix.
+- [docs/map-editing-v0.6.md](docs/map-editing-v0.6.md): CoDOL map-view editing architecture record.
+- [docs/blender-llm-workflow.md](docs/blender-llm-workflow.md): Blender + Cast export and weapon workbench notes.

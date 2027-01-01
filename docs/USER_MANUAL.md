@@ -86,6 +86,15 @@ Every screen in Atlas follows the same non-blocking 4-zone layout:
 ```
 
 - **Themes & Scaling:** Switch between **Dark**, **Light**, **Slate**, **Midnight**, and **High Contrast** (or custom `.ini` themes) under `View → Theme` or `Edit → Settings…` (`Ctrl+,`).
+
+![Atlas Settings dialog showing Theme, Accent colors, Interface scale, Workspace layout, and Map Editor Markers](images/ui-settings.png)
+
+![Atlas Light theme across the 4-zone SDK shell](images/theme-light.png)
+
+- **Multi-Install Games Manager:** Click **Games** in the bottom-right footer (or `View → Games`) to register multiple owned Call of Duty folders and switch installs instantly without re-scanning.
+
+![Atlas Games Manager dialog for managing read-only game folders](images/ui-games.png)
+
 - **Command Palette:** Press `Ctrl+K` at any time to jump to any workspace, action, or tool without touching the mouse.
 - **Background Job Board:** All zone scans, `.ifs` extractions, model/anim indexing, and exports run on background worker threads with live progress in the bottom-left footer.
 
@@ -105,9 +114,15 @@ The **Library** workspace consolidates all five read-only asset browsers under o
   - **Pack IWD…** stages images (including **Add shown to IWD** from the current filter) and builds a verified `.iwd` archive.
 
 ### 3.2 Materials Inspector & Porting
+
+![Atlas Library — Materials Inspector showing semantic textures, blend/cull state, and Port to Project](images/workspace-library-materials.png)
+
 - Displays every zone material with its image count, blend mode (`opaque`, `alpha blend`, `additive`, `premultiplied`), and cull state (`two-sided`, `back`).
-- **Right Inspector:** Shows semantic texture bindings (`colorMap`, `normalMap`, `specularMap`, etc.), decoded `GfxStateBits`, shader constants (`envMapParms`), and techset metadata.
-- **Export & Port:** Export materials + referenced textures with normal-map channel conversion (`OpenGL` / `DirectX`) and PBR packing, or click **Port to Project** to stage the material and its texture closure into your active `Build & Zone` workspace.
+- **Step-by-step: Porting a Material into a CoDOL Project**
+  1. Open your source game folder in **Library → Materials**.
+  2. Filter by name (`Ctrl+F`), select the material, and inspect its `colorMap` / `normalMap` / `specularMap` slots on the right.
+  3. Click **Port to Project** to write `<project>/ported/materials/<name>.json`, decode textures to `ported/images/*.png`, and append to `zone_source/ported.csv`.
+  4. Switch to **Build & Zone → Techset Remapper** (`Ctrl+5`) and click **Auto-Remap All** to map the techset onto CoDOL 3.19 (`v461`).
 
 ### 3.3 Models Viewer & Indexing
 - **Automatic Indexing:**
@@ -117,11 +132,20 @@ The **Library** workspace consolidates all five read-only asset browsers under o
 - **Export Formats:** `glTF (.glb)`, `Wavefront OBJ+MTL`, `XMODEL_EXPORT`, `SEModel`, and `Cast` (with full skeleton, skin weights, and textures).
 
 ### 3.4 Animations Browser & Exporters
-- Streams `XAnimParts` across all game zones with frame count, FPS, bone count, and loop status.
-- **Model Preview Pairing:** Select any animation on the left to see compatible models ranked by bone overlap on the right, preview skeletal playback with notetracks, and export to `Cast (.cast)`, `XANIM_EXPORT`, or `SEAnim` (with optional key baking and unit scaling: `inches`, `cm`, `m`).
 
-### 3.5 Scripts & Tables (Data)
-- Unified viewer for four structured zone data categories:
+![Atlas Library — Animations Browser showing loaded animations, Cast/XANIM_EXPORT/SEAnim toggles, and Preview pane](images/workspace-library-animations.png)
+
+- Streams `XAnimParts` across all game zones with frame count, FPS, bone count, and loop status.
+- **Step-by-step: Exporting Animations to Blender**
+  1. Filter animations with `Ctrl+F` (multi-select with `Ctrl+Click` or `Shift+Click`).
+  2. Tick **Cast (`.cast`)** (and optionally **Bake keys** and unit scale `inches` / `cm` / `m`).
+  3. Click **Export selected…** (or **Export filtered…**) and import into Blender via `File → Import → Cast (.cast)` with the model armature selected.
+
+### 3.5 Scripts & Tables (Data Mining)
+
+![Atlas Library — Scripts & Tables showing String tables, Weapons, Localised text, Raw files, Export all, and live CSV grid](images/workspace-library-data.png)
+
+- Unified data-mining viewer for four structured zone data categories:
   1. **String tables** (`.csv` spreadsheets with column headers and row counts)
   2. **Weapons** (decoded tabular weapon stats)
   3. **Localised text** (`KEY -> display string` localization entries)
@@ -133,6 +157,11 @@ The **Library** workspace consolidates all five read-only asset browsers under o
 ## 4. Workspace 2: World & Map Editor (`Ctrl+2`)
 
 ### 4.1 3D Map Rendering & Shaders
+
+![Atlas World workspace rendering mp_rust in Direct3D 11 with live shading, sky, and layer controls](images/workspace-world-3d.png)
+
+![Headless Direct3D 11 world render of Black Ops II mp_raid via atlas --renderworld](images/world-bo2-raid-d3d11.png)
+
 - **Map List (`Zones` sidebar):** Lists all zones in the install with size and detected engine; toggle **Maps only** to hide `common`/`localized` zones.
 - **Hardware Renderers:** Switch live between **Direct3D 11** (full HLSL world/FX/sky shaders), **Vulkan (`wgpu`)**, and **Direct3D 9**.
 - **Viewport Controls:**
@@ -155,6 +184,9 @@ The **Library** workspace consolidates all five read-only asset browsers under o
 ## 5. Workspace 3: Weapons & Camo Studio (`Ctrl+3`)
 
 ### 5.1 First-Person Viewmodel Simulator
+
+![Atlas Weapons workspace showing AK-47 hipfire viewmodel simulator and Rig & Anims inspector with 23 weapon slots](images/workspace-weapons-hip-rig.png)
+
 - **Automatic Rig & Anim Loading:** Opening the Weapons tab automatically scans weapon bundles, rigs/models, and XAnims in the background.
 - **Authentic CoD Viewmodel Kinematics:**
   - True CoD Hor+ FOV (`65°` default 4:3 horizontal mapped to vertical FOV).
@@ -166,6 +198,9 @@ The **Library** workspace consolidates all five read-only asset browsers under o
   - `R` Reload (`reload` / `reload_empty`) · `V` Melee · `F` Inspect · `Esc` Unlock cursor
 
 ### 5.2 Custom Camo Studio
+
+![Atlas Weapons workspace showing AK-47 ADS sight alignment and Camo Studio inspector with retail skins, custom texture loader, UV controls, and Target Surfaces](images/workspace-weapons-camo.png)
+
 Preview custom weapon camos and animated shaders **instantly in 3D without compiling a fastfile or launching the game**:
 1. Open the **Camo Studio** tab in the right Weapon Inspector.
 2. Browse **Retail Skins & Camos** (`gunXModel` slots) or click **Load Camo Texture…** (`.png`, `.tga`, `.jpg`, `.bmp`, or `.iwi`).
@@ -177,6 +212,9 @@ Preview custom weapon camos and animated shaders **instantly in 3D without compi
 4. Use **Target Surfaces** checkboxes to apply the camo only to specific receiver/body surfaces while keeping optics, rails, or magazines untouched.
 
 ### 5.3 Weapon Inspector, XAnim Overrides & Export
+
+![Atlas Weapons workspace showing Desert Eagle Parts & Bones inspector with HideTags and Skeleton & Moving Parts](images/workspace-weapons-parts.png)
+
 - **Rig & Anims:** Switch `Weapon Model`, pick compatible player `Viewhands` (ranked by `tag_view`/`tag_weapon` bone support, defaulting to player viewhands), inspect `Weapon Slots`, or assign any loaded XAnim non-destructively via **XAnim Override**.
 - **Attributes / Parts & Bones / Recoil & Sim:** Inspect decoded binary `WeaponDef` fields (with offset provenance `VERIFIED`/`PARTIAL`), toggle `HidePartBits` per bone tag, and tune live recoil/sway/FOV overrides.
 - **Port & Export:** One-click export of a complete weapon bundle (models, animations + notetracks, textures, sound aliases & audio, `weapon.json`, optional `.gdt`) with presets (`cast`, `bo3`, `oat`, `all`).
@@ -186,11 +224,17 @@ Preview custom weapon camos and animated shaders **instantly in 3D without compi
 ## 6. Workspace 4: FX & Audio (`Ctrl+4`)
 
 ### 6.1 Effects Player & Inspector
+
+![Atlas FX & Audio workspace showing Effects player with zone dropdown, speed/repeat/ground controls, and 3D stage](images/workspace-fx-player.png)
+
 - Select any zone from the `Zone` dropdown to load its `FxEffectDef` library (with `common_mp` child-effect resolution).
 - Real-time 3D particle/beam/trail/model playback with `Pause`, `Restart`, `Repeat`, playback `speed` slider, `Ground` grid, `Child effects` toggle, and forward-axis selector (`up` / `x`).
 - Bottom **Elements** panel breaks down every `FxElemDef` (spawn timing, lifetime, velocity, visuals, materials, and child emitters).
 
 ### 6.2 Sound Explorer, Spectrum & Export
+
+![Atlas FX & Audio workspace showing Sound Explorer with loaded WAV list, metadata inspector, and live Waveform player](images/workspace-fx-audio.png)
+
 - Browse loaded zone sounds and streamed `.iwd` / `.pk3` / `.sabs` / `.ifs` audio sources.
 - **Search Query Syntax:** Filter by name or structured predicates (`length:>2`, `rate:44100`, `!ambient`).
 - **Studio Waveform & Spectrum Player:** Real-time audio playback (`Space` play/stop, `Up`/`Down` navigate, `E` export, `Ctrl+C` copy name) with oscilloscope/waveform, peak/RMS dB meters, and spectrogram modes.
@@ -216,6 +260,8 @@ Preview custom weapon camos and animated shaders **instantly in 3D without compi
 ---
 
 ## 8. Bottom Drawer (`Ctrl+\``) & Live Link
+
+![Atlas Build & Zone workspace with the collapsible Zone Diff bottom drawer open](images/workspace-build-zone-diff.png)
 
 Press ``Ctrl+` `` (or click **Drawer** / **Problems (N)** in the footer) to dock the collapsible diagnostics console:
 - **Problems:** Unified list of errors and warnings from the active project workspace and open map editor.
@@ -271,6 +317,8 @@ atlas --cache        info|prune|clear [GAME_FOLDER] --json
 
 ## 10. Keyboard Shortcuts & Controls
 
+![Atlas Keyboard Shortcuts overlay (F1)](images/ui-help-shortcuts.png)
+
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
 | `Ctrl+1` .. `Ctrl+5` | Global | Switch SDK Workspace (`Library`, `World`, `Weapons`, `FX & Audio`, `Build & Zone`) |
@@ -296,3 +344,39 @@ atlas --cache        info|prune|clear [GAME_FOLDER] --json
 - **CoDOL 3.19 `.ifs` Support:** Requires the 32-bit `ifs_helper` binary (`tools/ifs_helper`, built for `i686-pc-windows-msvc`) alongside Atlas when reading encrypted `ff_*.ifs` archives.
 - **Renderer Fallback:** If Direct3D 11 fails to initialize on a given GPU/driver, switch to **Vulkan** or **Direct3D 9** from any 3D viewport's renderer dropdown or `Edit → Settings…`.
 - **Orphaned Processes on Windows:** If a prior crashed session holds a lock on the cache or executable, close any lingering `atlas.exe` in Task Manager (or `Get-Process atlas | Stop-Process -Force`).
+
+---
+
+## 12. Frequently Asked Questions (FAQ)
+
+### General & Safety
+- **Does Atlas ever modify my retail game installation?**
+  No. All game folders (`base_game` and `sources`) are opened strictly read-only. Build outputs always go into `<project>/build/` and optionally `<project>/stage_dir` (Atlas explicitly refuses to stage into `base_game`).
+- **Why do I see `[WARN] base_game not set` in Build & Zone?**
+  Without `base_game`, Atlas still compiles and validates standalone `mod.ff` and usermap triplets through `Replay` (`0` dangling references), writing unsealed zone images. Point `base_game` to your owned CoDOL 3.19 install so Atlas can read its archive key and seal unsigned `IWffu100` fastfiles for `r1xo`.
+- **What is the difference between *verified* and *assumed* in Atlas docs?**
+  *Verified* means tested against real files, `Zone::from_image`, `Replay` (`0` dangling references), and `CodolBackend::validate_zone`. *Assumed* means the binary format follows measured retail/server invariants but has not yet been booted inside a live `r1xo` client.
+
+### Mapping & Custom Usermaps
+- **How do I compile a custom `r1xo` usermap from scratch?**
+  1. Create a project in **Build & Zone** (`target = codol-3.19`).
+  2. Place your compiled `.d3dbsp` (or Radiant `.map`) in `<project>/maps/mp_<name>.d3dbsp` (or `.map`).
+  3. Add a `map` target (`atlas --project add-target . mp_<name> --kind map --map maps/mp_<name>.map`).
+  4. Click **Build Usermap** (or run `atlas --project build . mp_<name> --stage`). Atlas emits and verifies `mp_<name>.ff`, `mp_<name>_load.ff`, and `mp_<name>_const.ff`.
+- **Can I edit a stock CoDOL map without recompiling BSP?**
+  Yes. Open the map in **World** (`Ctrl+2`), move/add/delete static models or entities, run **Check**, and click **Save zone…** (or export to `.map` via `--zone2map`, edit in Radiant, and write back via `--map2zone`).
+
+### Weapon Modding & Camo Studio
+- **Do I need to compile a fastfile to test a custom camo?**
+  No. Open **Weapons** (`Ctrl+3`) → **Camo Studio** → **Load Camo Texture…** (or drag-and-drop any `.png`/`.dds`/`.iwi`), adjust UV scale/tint/animation, and toggle **Target Surfaces** live in 3D.
+- **How do I compile a custom weapon into `mod.ff`?**
+  Place your `.glb` / `.xmodel_export` models in `raw/xmodel/`, `.xanim_export` anims in `raw/xanim/`, material JSONs in `ported/materials/`, textures in `ported/images/`, weapon JSON in `raw/weapons/mp/`, add `weapon,<name>` to `zone_source/mod.zone`, click **Check Closure**, then **Build `mod.ff`**.
+
+### Data Mining & Asset Export
+- **How do I export a weapon or character with animations to Blender?**
+  Install the Cast add-on in Blender 3.6+, then in Atlas **Library → Models** (or **Weapons → Port & Export**) select **Cast (`.cast`)** and click **Export**, or run `atlas --exportweapon GAME WEAPON OUT_DIR --preset cast`.
+- **How do I dump all CSV string tables, localized strings, and GSC scripts from a game?**
+  Open **Library → Scripts & Tables** and click **Export all…**, or run `atlas --exportdata GAME_FOLDER OUT_DIR`.
+
+### For LLMs & Coding Agents
+- See **[llms.txt](../llms.txt)** (concise root index) and **[docs/LLMS.md](LLMS.md)** (complete structured reference map of every workspace, CLI command, binary serializer, and documentation anchor).
