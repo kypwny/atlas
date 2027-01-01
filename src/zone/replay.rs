@@ -235,6 +235,10 @@ pub struct WorldRec {
     pub lists: Vec<(u8, usize, usize)>,
     /// (offset, count) of the 60-byte brush models (surface run at +52 count, +54 start, +56 count without decals).
     pub brush_models: (usize, usize),
+    /// `dpvs.staticSurfaceCount`: number of static world BSP surfaces (`0..static_surface_count`); surfaces beyond this belong to `brush_models[1..]`.
+    pub static_surface_count: Option<usize>,
+    /// Inline `GfxLightmapArray` image header offsets `(primary_start, secondary_start)` in lightmap-index order.
+    pub lightmaps: Vec<(Option<usize>, Option<usize>)>,
 }
 
 /// Where the arrays of a QA / 3.19 collision map's first `ClipInfo` sit in the zone image, as the walk met them. Offsets are stream
@@ -366,6 +370,8 @@ pub struct Recorder {
     /// String tables, localised strings and raw files, in zone order.
     pub data: Vec<DataRec>,
     pub images: HashMap<usize, Option<String>>,
+    /// Inline `GfxImageLoadDef` payloads recorded during replay: header offset -> `(width, height, d3dfmt, pixels_at, pixels_len)`.
+    pub inline_images: HashMap<usize, (u16, u16, u32, usize, usize)>,
     pub surfs: HashMap<usize, Option<String>>,
     /// Surfaces header offset -> per surface: (offset of the surface record, (offset, count) of its vertices, (offset, count) of its
     /// triangles), for the arrays that are in the zone (CoDOL layout; models whose geometry is streamed have none).
@@ -395,7 +401,11 @@ pub struct Recorder {
     pub weapons: Vec<WeaponRec>,
     /// (alias type, block-3 address) -> start of the inline asset in the zone image.
     pub aliases: HashMap<(u32, u32), usize>,
-    g_image_start: i64,
+    /// Block-6 address -> `(stream_offset, vertex_count)` for deduplicated/aliased `XSurface` vertex buffers.
+    surf_vert_addrs: HashMap<u32, (usize, usize)>,
+    /// Block-7 address -> `(stream_offset, tri_count)` for deduplicated/aliased `XSurface` triangle index buffers.
+    surf_tri_addrs: HashMap<u32, (usize, usize)>,
+    pub(super) g_image_start: i64,
     pub(super) g_last_material_start: i64,
     g_last_surfs_start: i64,
     g_last_techset_start: i64,
@@ -744,6 +754,10 @@ impl<'a> Replay<'a> {
     }
 
     pub(super) fn bytes(&mut self, count: u32, stride: usize, alignment: usize) -> Res<usize> {
+        Ok(self.bytes_with_addr(count, stride, alignment)?.0)
+    }
+
+    fn bytes_with_addr(&mut self, count: u32, stride: usize, alignment: usize) -> Res<(usize, u32)> {
         if self.pos > self.end || count as usize > (self.end - self.pos) / stride {
             return Err(self.fail("array runs past the asset"));
         }
@@ -753,7 +767,7 @@ impl<'a> Replay<'a> {
         if self.record_addrs && self.apply {
             self.rec.addrs.push((address, start, count as usize * stride));
         }
-        Ok(start)
+        Ok((start, address))
     }
 
     pub(super) fn string(&mut self) -> Res {
@@ -953,9 +967,21 @@ impl<'a> Replay<'a> {
                 }
                 self.push(6)?;
                 let mut mesh = SurfMesh { header: s, vertices: None, triangles: None };
-                if self.ptr(s + vp) == INLINE {
+                let vp_ptr = self.ptr(s + vp);
+                if vp_ptr == INLINE {
                     let n = self.rd16(s + vc);
-                    mesh.vertices = Some((self.bytes(n, 32, 16)?, n as usize));
+                    let (off, addr) = self.bytes_with_addr(n, 32, 16)?;
+                    mesh.vertices = Some((off, n as usize));
+                    if self.apply && !self.stock {
+                        self.rec.surf_vert_addrs.insert(addr, (off, n as usize));
+                    }
+                } else if vp_ptr != 0 && self.apply && !self.stock {
+                    let n = self.rd16(s + vc) as usize;
+                    if let Some(&(off, stored_n)) = self.rec.surf_vert_addrs.get(&vp_ptr)
+                        && stored_n >= n
+                    {
+                        mesh.vertices = Some((off, n));
+                    }
                 }
                 self.pop()?;
                 if self.ptr(s + rp) == INLINE {
@@ -976,9 +1002,21 @@ impl<'a> Replay<'a> {
                     }
                 }
                 self.push(7)?;
-                if self.ptr(s + tri) == INLINE {
+                let tri_ptr = self.ptr(s + tri);
+                if tri_ptr == INLINE {
                     let n = self.rd16(s + tc);
-                    mesh.triangles = Some((self.bytes(n, 6, 16)?, n as usize));
+                    let (off, addr) = self.bytes_with_addr(n, 6, 16)?;
+                    mesh.triangles = Some((off, n as usize));
+                    if self.apply && !self.stock {
+                        self.rec.surf_tri_addrs.insert(addr, (off, n as usize));
+                    }
+                } else if tri_ptr != 0 && self.apply && !self.stock {
+                    let n = self.rd16(s + tc) as usize;
+                    if let Some(&(off, stored_n)) = self.rec.surf_tri_addrs.get(&tri_ptr)
+                        && stored_n >= n
+                    {
+                        mesh.triangles = Some((off, n));
+                    }
                 }
                 self.pop()?;
                 if self.apply && !self.stock {
@@ -1014,8 +1052,17 @@ impl<'a> Replay<'a> {
                 self.push(0)?;
             }
             let definition = self.bytes(1, 16, 4)?;
+            let d3dfmt = self.rd32(definition + 8);
             let n = self.rd32(definition + 12);
-            self.bytes(n, 1, 1)?;
+            let pixels_at = self.bytes(n, 1, 1)?;
+            if self.apply && !self.stock && n > 0 {
+                let (w, hgt) = if self.qa() {
+                    (self.rd16(h + 32) as u16, self.rd16(h + 34) as u16)
+                } else {
+                    (self.rd16(h + 24) as u16, self.rd16(h + 26) as u16)
+                };
+                self.rec.inline_images.insert(h, (w, hgt, d3dfmt, pixels_at, n as usize));
+            }
             if self.stock {
                 self.pop()?;
             }
@@ -1874,14 +1921,7 @@ impl<'a> Replay<'a> {
                         let start = self.pos;
                         self.asset_reference(r, Kind::Model)?;
                         if let Some(mn) = self.resolved_name(r, start, Kind::Model).filter(|s| !s.is_empty()) {
-                            let clean = mn.trim_start_matches(',').to_string();
-                            if base == 0x010 && j == 0 && !wrec.viewmodels.contains(&clean) {
-                                wrec.viewmodels.push(clean);
-                            } else if base == 0x010 && j == 1 {
-                                wrec.hand_model = Some(clean);
-                            } else if !wrec.worldmodels.contains(&clean) {
-                                wrec.worldmodels.push(clean);
-                            }
+                            classify_weapon_model(&mut wrec, mn.trim_start_matches(','), base == 0x010 && j == 0);
                         }
                     }
                     Effect => {
@@ -2053,14 +2093,7 @@ impl<'a> Replay<'a> {
                         let start = self.pos;
                         self.asset_reference(r, Kind::Model)?;
                         if let Some(mn) = self.resolved_name(r, start, Kind::Model).filter(|s| !s.is_empty()) {
-                            let clean = mn.trim_start_matches(',').to_string();
-                            if base == 16 && j == 0 && !wrec.viewmodels.contains(&clean) {
-                                wrec.viewmodels.push(clean);
-                            } else if base == 16 && j == 1 {
-                                wrec.hand_model = Some(clean);
-                            } else if !wrec.worldmodels.contains(&clean) {
-                                wrec.worldmodels.push(clean);
-                            }
+                            classify_weapon_model(&mut wrec, mn.trim_start_matches(','), base == 16 && j == 0);
                         }
                     }
                     Effect => {
@@ -2758,5 +2791,56 @@ impl<'a> Replay<'a> {
 
     pub fn capacities(&self) -> [usize; 8] {
         self.cap
+    }
+}
+
+/// Classifies a weapon's referenced XModel into `hand_model`, `viewmodels`, `worldmodels`, or `extra_models`.
+///
+/// CoDOL 3.19 (v461) and QA weapon records store multiple XModel pointers starting at offset 16
+/// (primary viewmodel, knife model, world models, clip/mag models, hand model, and modular variants).
+/// Classifying by name prevents `viewmodel_knife` from becoming `hand_model` and `weapon_*_clip`
+/// from becoming the weapon's primary model.
+fn classify_weapon_model(wrec: &mut WeaponRec, clean: &str, is_primary_slot: bool) {
+    if clean.is_empty() {
+        return;
+    }
+    let lc = clean.to_ascii_lowercase();
+    if crate::rig::is_viewhands_name(&lc) {
+        if wrec.hand_model.is_none() {
+            wrec.hand_model = Some(clean.to_string());
+        }
+        return;
+    }
+    let wname_lc = wrec.name.to_ascii_lowercase();
+    let weapon_is_knife = wname_lc.contains("knife") || wname_lc.contains("melee");
+    let is_placeholder = matches!(lc.as_str(), "tag_origin" | "void" | "fx" | "defaultweapon" | "none");
+    let is_sub_part = lc.ends_with("_clip")
+        || lc.ends_with("_mag")
+        || lc.ends_with("_magazine")
+        || lc.ends_with("_bullet")
+        || lc.ends_with("_shell")
+        || lc.ends_with("_casing")
+        || lc.ends_with("_projectile")
+        || lc.contains("_clip_")
+        || lc.contains("_mag_");
+    if is_placeholder || is_sub_part || (!weapon_is_knife && lc.contains("knife")) {
+        let role = if lc.contains("knife") {
+            "knife"
+        } else if is_sub_part {
+            "clip"
+        } else {
+            "placeholder"
+        };
+        if !wrec.extra_models.iter().any(|(_, m)| m.eq_ignore_ascii_case(clean)) {
+            wrec.extra_models.push((role.to_string(), clean.to_string()));
+        }
+        return;
+    }
+    if lc.starts_with("viewmodel_") || is_primary_slot {
+        if !wrec.viewmodels.iter().any(|m| m.eq_ignore_ascii_case(clean)) {
+            wrec.viewmodels.push(clean.to_string());
+        }
+    } else if !wrec.worldmodels.iter().any(|m| m.eq_ignore_ascii_case(clean)) {
+        wrec.worldmodels.push(clean.to_string());
     }
 }

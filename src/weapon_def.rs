@@ -44,6 +44,15 @@ impl WeaponLayout {
     }
 
     #[must_use]
+    pub const fn record_len(self) -> usize {
+        match self {
+            Self::Codol319 => Self::SIZE_319,
+            Self::CodolQa => Self::SIZE_QA,
+            Self::Iw4 => Self::SIZE_IW4,
+        }
+    }
+
+    #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::Codol319 => "codol-3.19",
@@ -527,11 +536,25 @@ impl WeaponStats {
         Self::from_layout_attrs(layout, attrs)
     }
 
-    /// Rounds per minute derived from `iFireTime`.
+    /// Effective rounds per minute derived from `iFireTime` (plus `iRechamberTime` when `bBoltAction` is true).
     #[must_use]
     pub fn rpm(&self) -> Option<f32> {
-        let ms = self.fire_time_ms?;
-        (ms > 0).then_some(60_000.0 / ms as f32)
+        let fire_ms = self.fire_time_ms?;
+        let is_bolt = self
+            .attrs
+            .iter()
+            .find(|a| a.name == "bBoltAction")
+            .is_some_and(|a| matches!(a.value, WeaponAttrValue::Bool(true)) || a.value.as_f32() > 0.5);
+        let rechamber_ms = if is_bolt {
+            self.attrs
+                .iter()
+                .find(|a| a.name == "iRechamberTime")
+                .map_or(0, |a| a.value.as_f32().max(0.0) as i32)
+        } else {
+            0
+        };
+        let cycle_ms = fire_ms.saturating_add(rechamber_ms);
+        (cycle_ms > 0).then_some(60_000.0 / cycle_ms as f32)
     }
 
     /// Compact JSON representation for `--weaponinfo --json` and LLM/Blender tooling.
@@ -646,7 +669,12 @@ pub struct WeaponRigOverrides {
     pub anim_overrides: BTreeMap<String, String>,
     pub hidden_tags: BTreeSet<String>,
     pub viewmodel_offset: [f32; 3],
+    /// World / hip camera FOV (degrees, CoD 4:3 Hor+ `cg_fov`).
     pub hip_fov: f32,
+    /// First-person viewmodel & viewhands FOV (degrees, retail default `65.0°`).
+    pub viewmodel_fov: f32,
+    /// When true, FOV sliders and FP scroll-wheel FOV changes are locked to prevent accidental drift.
+    pub fov_locked: bool,
 }
 
 impl Default for WeaponRigOverrides {
@@ -658,6 +686,8 @@ impl Default for WeaponRigOverrides {
             hidden_tags: BTreeSet::new(),
             viewmodel_offset: [0.0; 3],
             hip_fov: 65.0,
+            viewmodel_fov: 65.0,
+            fov_locked: true,
         }
     }
 }
@@ -673,6 +703,8 @@ impl WeaponRigOverrides {
             "hidden_tags": self.hidden_tags.iter().collect::<Vec<_>>(),
             "viewmodel_offset": self.viewmodel_offset,
             "hip_fov": self.hip_fov,
+            "viewmodel_fov": self.viewmodel_fov,
+            "fov_locked": self.fov_locked,
         });
         serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_string())
     }
@@ -714,6 +746,12 @@ impl WeaponRigOverrides {
         }
         if let Some(fov) = obj.get("hip_fov").and_then(Value::as_f64) {
             out.hip_fov = (fov as f32).clamp(35.0, 120.0);
+        }
+        if let Some(vfov) = obj.get("viewmodel_fov").and_then(Value::as_f64) {
+            out.viewmodel_fov = (vfov as f32).clamp(35.0, 110.0);
+        }
+        if let Some(locked) = obj.get("fov_locked").and_then(Value::as_bool) {
+            out.fov_locked = locked;
         }
         Ok(out)
     }
@@ -974,14 +1012,16 @@ impl WeaponSim {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WeaponBackdrop {
     #[default]
+    SkyboxRange,
     RangeGridRoom,
     StudioCyclorama,
     ClearDark,
 }
 
 impl WeaponBackdrop {
-    pub const ALL: [(Self, &'static str); 3] = [
-        (Self::RangeGridRoom, "Firing range"),
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::SkyboxRange, "Skybox range"),
+        (Self::RangeGridRoom, "Indoor range"),
         (Self::StudioCyclorama, "Studio cyclorama"),
         (Self::ClearDark, "Minimal dark"),
     ];
@@ -989,6 +1029,7 @@ impl WeaponBackdrop {
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
+            Self::SkyboxRange => "skybox",
             Self::RangeGridRoom => "range",
             Self::StudioCyclorama => "studio",
             Self::ClearDark => "dark",
@@ -998,10 +1039,11 @@ impl WeaponBackdrop {
     #[must_use]
     pub fn from_code(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "skybox" | "sky" | "outdoor" => Ok(Self::SkyboxRange),
             "range" | "grid" | "firing" => Ok(Self::RangeGridRoom),
             "studio" | "cyclorama" => Ok(Self::StudioCyclorama),
             "dark" | "clear" | "none" => Ok(Self::ClearDark),
-            other => bail!("unknown weapon backdrop '{other}' (expected range, studio, or dark)"),
+            other => bail!("unknown weapon backdrop '{other}' (expected skybox, range, studio, or dark)"),
         }
     }
 }
@@ -1036,6 +1078,53 @@ pub fn generate_weapon_backdrop(kind: WeaponBackdrop) -> Option<(Model, Vec<Surf
     let (mut verts, mut idxs) = (Vec::new(), Vec::new());
     match kind {
         WeaponBackdrop::ClearDark => return None,
+        WeaponBackdrop::SkyboxRange => {
+            // Open-air sunlit firing range pad rendered against the skybox (no ceiling or enclosing walls).
+            // Floor at z = -60u matches authentic CoD standing eye height (60u).
+            let floor_z = -60.0f32;
+            let half_w = 280.0f32;
+            let x_min = -280.0f32;
+            let x_max = 600.0f32;
+            let nx = 22usize;
+            let ny = 14usize;
+            let dx = (x_max - x_min) / nx as f32;
+            let dy = (2.0 * half_w) / ny as f32;
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    let x0 = x_min + dx * ix as f32;
+                    let x1 = x0 + dx;
+                    let y0 = -half_w + dy * iy as f32;
+                    let y1 = y0 + dy;
+                    let alt = (ix + iy) % 2 == 0;
+                    let lane = iy == 1 || iy == ny - 2;
+                    let col = if lane && alt {
+                        [168, 152, 108, 255]
+                    } else if alt {
+                        [126, 130, 134, 255]
+                    } else {
+                        [102, 106, 112, 255]
+                    };
+                    push_quad(&mut verts, &mut idxs, [x0, y0, floor_z], [x0, y1, floor_z], [x1, y1, floor_z], [x1, y0, floor_z], [0.0, 0.0, 1.0], col);
+                }
+            }
+            // Low perimeter waist-high range curbs (open sky above).
+            let curb_z = floor_z + 28.0;
+            let curb_col = [118, 122, 128, 255];
+            push_quad(&mut verts, &mut idxs, [x_min, -half_w, floor_z], [x_max, -half_w, floor_z], [x_max, -half_w, curb_z], [x_min, -half_w, curb_z], [0.0, 1.0, 0.0], curb_col);
+            push_quad(&mut verts, &mut idxs, [x_min, half_w, floor_z], [x_min, half_w, curb_z], [x_max, half_w, curb_z], [x_max, half_w, floor_z], [0.0, -1.0, 0.0], curb_col);
+            push_quad(&mut verts, &mut idxs, [x_max, -half_w, floor_z], [x_max, half_w, floor_z], [x_max, half_w, curb_z + 18.0], [x_max, -half_w, curb_z + 18.0], [-1.0, 0.0, 0.0], [110, 114, 120, 255]);
+            // Three downrange silhouette targets.
+            for (tx, ty, col) in [
+                (180.0f32, -44.0f32, [224, 146, 64, 255]),
+                (290.0f32, 8.0f32, [228, 86, 78, 255]),
+                (420.0f32, 62.0f32, [86, 178, 232, 255]),
+            ] {
+                push_quad(&mut verts, &mut idxs, [tx, ty - 2.2, floor_z], [tx, ty + 2.2, floor_z], [tx, ty + 2.2, -16.0], [tx, ty - 2.2, -16.0], [-1.0, 0.0, 0.0], [52, 56, 64, 255]);
+                push_quad(&mut verts, &mut idxs, [tx, ty - 14.0, -16.0], [tx, ty + 14.0, -16.0], [tx, ty + 14.0, 28.0], [tx, ty - 14.0, 28.0], [-1.0, 0.0, 0.0], col);
+                push_quad(&mut verts, &mut idxs, [tx - 0.5, ty - 6.0, -2.0], [tx - 0.5, ty + 6.0, -2.0], [tx - 0.5, ty + 6.0, 14.0], [tx - 0.5, ty - 6.0, 14.0], [-1.0, 0.0, 0.0], [244, 246, 250, 255]);
+                push_quad(&mut verts, &mut idxs, [tx - 0.9, ty - 2.2, 3.0], [tx - 0.9, ty + 2.2, 3.0], [tx - 0.9, ty + 2.2, 9.0], [tx - 0.9, ty - 2.2, 9.0], [-1.0, 0.0, 0.0], [34, 38, 44, 255]);
+            }
+        }
         WeaponBackdrop::StudioCyclorama => {
             // Curved studio sweep behind and beneath the weapon viewmodel.
             let half_w = 180.0f32;

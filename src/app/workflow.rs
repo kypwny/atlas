@@ -169,7 +169,7 @@ impl App {
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if folders.is_empty() {
-                    ui.weak("No folder yet: use Add a folder, or open one from the top bar.");
+                    ui.weak("No folder yet: use Add a folder, or File > Open Game Folder…");
                 }
                 for f in &folders {
                     let checking = self.games.is_checking(f);
@@ -256,40 +256,6 @@ impl App {
         if let Some(dir) = open_folder {
             self.open_root(dir);
         }
-    }
-
-    // ---- Log window -----------------------------------------------------------------------------------------
-
-    pub(super) fn log_window(&mut self, ctx: &egui::Context) {
-        if !self.log_open {
-            return;
-        }
-        let mut open = true;
-        super::extras::floater(ctx, "Log", &mut open)
-            .default_width(640.0)
-            .default_height(300.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(log::lines().join("\n"));
-                    }
-                    if ui.button("Clear").clicked() {
-                        log::clear();
-                    }
-                    ui.weak(format!("{} lines", log::count()));
-                });
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for l in log::lines() {
-                            ui.label(egui::RichText::new(l).monospace().size(12.0));
-                        }
-                    });
-            });
-        self.log_open = open;
-        // keep refreshing while it is open, so lines from background jobs appear
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     // ---- Maps tab ---------------------------------------------------------------------------------------------
@@ -414,7 +380,15 @@ impl App {
             }
         }
         let Some(rx) = &self.maps.rx else { return };
-        let Ok(job) = rx.try_recv() else { return };
+        let job = match rx.try_recv() {
+            Ok(job) => job,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.maps.rx = None;
+                self.maps.message = Some("Map job worker ended unexpectedly.".into());
+                return;
+            }
+        };
         self.maps.rx = None;
         match job {
             MapJob::Message(m) => {

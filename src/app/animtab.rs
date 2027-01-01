@@ -16,6 +16,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
+enum AnimScanMsg {
+    Batch(Vec<ExtractedAnim>),
+    Done(Result<Vec<ExtractedAnim>, String>),
+}
+
 pub(super) struct AnimState {
     pub(super) anims: Vec<ExtractedAnim>,
     for_root: Option<PathBuf>,
@@ -33,7 +38,7 @@ pub(super) struct AnimState {
     pub(super) message: Option<String>,
     last_dir: Option<PathBuf>,
     progress: Arc<(AtomicUsize, AtomicUsize)>,
-    rx: Option<Receiver<Result<Vec<ExtractedAnim>, String>>>,
+    rx: Option<(PathBuf, Receiver<AnimScanMsg>)>,
     export_rx: Option<Receiver<(bool, String, Option<PathBuf>)>>,
     preview: Preview,
 }
@@ -69,6 +74,18 @@ impl AnimState {
         self.rx.is_some() || self.export_rx.is_some()
     }
 
+    pub(super) fn is_scanning(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    pub(super) fn scan_progress(&self) -> (usize, usize) {
+        (self.progress.0.load(Ordering::Relaxed), self.progress.1.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn has_scanned_root(&self, root: Option<&std::path::Path>) -> bool {
+        self.for_root.as_deref() == root
+    }
+
     pub(super) fn reset(&mut self) {
         self.anims.clear();
         self.for_root = None;
@@ -94,44 +111,90 @@ impl App {
         progress.1.store(0, Ordering::Relaxed);
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
-        self.anims.rx = Some(rx);
+        self.anims.rx = Some((root.clone(), rx));
         self.anims.for_root = Some(root.clone());
+        self.anims.anims.clear();
+        self.anims.applied = None;
+        self.anims.selected = None;
+        self.anims.multi.clear();
         self.anims.message = None;
         let job = self.jobs.start("Loading animations");
         job.bind_atomics(Arc::clone(&progress));
         std::thread::spawn(move || {
             let _job = job;
-            let r = weapon::collect_anims(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(r);
+            let tx_b = tx.clone();
+            let ctx_b = ctx.clone();
+            let r = weapon::collect_anims_with(&root, Some(&progress), &|batch| {
+                let _ = tx_b.send(AnimScanMsg::Batch(batch.to_vec()));
+                ctx_b.request_repaint();
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AnimScanMsg::Done(r));
             ctx.request_repaint();
         });
     }
 
     pub(super) fn poll_anims(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.anims.rx {
+        if let Some((scan_root, rx)) = &self.anims.rx {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
-            if let Ok(res) = rx.try_recv() {
-                self.anims.rx = None;
-                match res {
-                    Ok(list) => {
-                        self.anims.message = Some(format!("Loaded {} animations", list.len()));
-                        self.anims.anims = list;
-                        self.anims.applied = None;
-                        self.anims.selected = None;
-                        self.anims.multi.clear();
+            let matches_root = self.root.as_ref() == Some(scan_root);
+            let mut finished = false;
+            let mut msgs = Vec::new();
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
                     }
-                    Err(e) => self.anims.message = Some(e),
                 }
+            }
+            for msg in msgs {
+                match msg {
+                    AnimScanMsg::Batch(batch) => {
+                        if matches_root {
+                            self.anims.anims.extend(batch);
+                            self.anims.applied = None;
+                        }
+                    }
+                    AnimScanMsg::Done(res) => {
+                        finished = true;
+                        if matches_root {
+                            match res {
+                                Ok(list) => {
+                                    let sel_name = self.anims.selected.and_then(|i| self.anims.anims.get(i)).map(|a| a.name.clone());
+                                    self.anims.message = Some(format!("Loaded {} animations", list.len()));
+                                    self.anims.selected = sel_name.and_then(|n| list.iter().position(|a| a.name == n));
+                                    self.anims.anims = list;
+                                    self.anims.applied = None;
+                                    self.anims.multi.clear();
+                                }
+                                Err(e) => self.anims.message = Some(e),
+                            }
+                        }
+                    }
+                }
+            }
+            if finished {
+                self.anims.rx = None;
             }
         }
         if let Some(rx) = &self.anims.export_rx {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
-            if let Ok((_ok, msg, dir)) = rx.try_recv() {
-                self.anims.export_rx = None;
-                self.anims.message = Some(msg);
-                if dir.is_some() {
-                    self.anims.last_dir = dir;
+            match rx.try_recv() {
+                Ok((_ok, msg, dir)) => {
+                    self.anims.export_rx = None;
+                    self.anims.message = Some(msg);
+                    if dir.is_some() {
+                        self.anims.last_dir = dir;
+                    }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.anims.export_rx = None;
+                    self.anims.message = Some("Animation export worker ended unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -742,6 +805,7 @@ impl App {
         ui.separator();
 
         let last = anim.num_frames as f32;
+        let mut renderer_changed = false;
         ui.horizontal_wrapped(|ui| {
             if ui.button(if pv.playing { "⏸" } else { "▶" }).clicked() {
                 pv.playing = !pv.playing;
@@ -754,6 +818,12 @@ impl App {
                 pv.uploaded = false;
             }
             ui.add(egui::DragValue::new(&mut pv.speed).speed(0.01).range(0.05..=4.0).prefix("×"));
+            renderer_changed |= viewer::renderer_dropdown_ui(
+                ui,
+                "anim_renderer",
+                &mut self.settings.renderer,
+                pv.viewer.as_mut(),
+            );
             if ui.small_button("Reset view").clicked() {
                 if let Some((lo, hi)) = pv.model.as_ref().and_then(|m| m.base.bounds()) {
                     pv.camera.fit(lo, hi);
@@ -916,6 +986,9 @@ impl App {
                 let msg = if pv.viewer.is_none() { "The GPU renderer is not available" } else { "Pick a model above" };
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(15.0), crate::app::extras::col(self.theme.colors.muted));
             }
+        }
+        if renderer_changed {
+            self.save_settings();
         }
     }
 }

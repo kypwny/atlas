@@ -267,22 +267,52 @@ unsafe impl Send for D3d9Renderer {}
 // SAFETY: Shared references only read immutable scalars/buffers; mutating GPU calls require `&mut self`.
 unsafe impl Sync for D3d9Renderer {}
 
-fn candidate_d3d9_libs() -> Vec<(PathBuf, &'static str)> {
-    let mut out = Vec::new();
-    if let Some(custom) = std::env::var_os("ATLAS_DXVK_PATH").map(PathBuf::from) {
-        if custom.is_file() {
-            out.push((custom, "Direct3D 9 (DXVK)"));
-        } else if custom.is_dir() {
-            for name in ["libdxvk_d3d9.so", "libdxvk_d3d9.so.0", "dxvk_d3d9.dll", "d3d9.dll"] {
-                out.push((custom.join(name), "Direct3D 9 (DXVK)"));
-            }
-        }
-    }
+pub(crate) fn bundled_dxvk_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        for name in ["libdxvk_d3d9.so", "libdxvk_d3d9.so.0", "dxvk_d3d9.dll"] {
-            out.push((dir.join(name), "Direct3D 9 (DXVK)"));
+        dirs.push(dir.join("dxvk"));
+        dirs.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            dirs.push(parent.join("dxvk"));
+            if let Some(root) = parent.parent() {
+                dirs.push(root.join("vendor").join("dxvk"));
+                dirs.push(root.join("dxvk"));
+            }
+        }
+    }
+    dirs.push(PathBuf::from("vendor").join("dxvk"));
+    dirs
+}
+
+fn candidate_d3d9_libs() -> Vec<(PathBuf, &'static str)> {
+    let mut out = Vec::new();
+    let prefer_native = std::env::var("ATLAS_NATIVE_D3D").is_ok_and(|v| v == "1");
+    if let Some(custom) = std::env::var_os("ATLAS_DXVK_PATH").map(PathBuf::from) {
+        if custom.is_file() {
+            out.push((custom, "Direct3D 9 (DXVK -> Vulkan)"));
+        } else if custom.is_dir() {
+            for name in ["libdxvk_d3d9.so", "libdxvk_d3d9.so.0", "dxvk_d3d9.dll", "d3d9.dll"] {
+                out.push((custom.join(name), "Direct3D 9 (DXVK -> Vulkan)"));
+            }
+        }
+    }
+    if !prefer_native {
+        for dir in bundled_dxvk_dirs() {
+            let is_dedicated_dxvk_dir = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("dxvk"));
+            for name in ["libdxvk_d3d9.so", "libdxvk_d3d9.so.0", "dxvk_d3d9.dll"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    out.push((candidate, "Direct3D 9 (Bundled DXVK -> Vulkan)"));
+                }
+            }
+            if is_dedicated_dxvk_dir {
+                let dll = dir.join("d3d9.dll");
+                if dll.is_file() {
+                    out.push((dll, "Direct3D 9 (Bundled DXVK -> Vulkan)"));
+                }
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -291,7 +321,7 @@ fn candidate_d3d9_libs() -> Vec<(PathBuf, &'static str)> {
         if !force_dxvk {
             out.push((PathBuf::from("d3d9.dll"), "Direct3D 9 (Native)"));
         }
-        out.push((PathBuf::from("dxvk_d3d9.dll"), "Direct3D 9 (DXVK)"));
+        out.push((PathBuf::from("dxvk_d3d9.dll"), "Direct3D 9 (DXVK -> Vulkan)"));
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -458,6 +488,10 @@ impl D3d9Renderer {
         self.tex_bytes
     }
 
+    pub fn has_texture(&self, name: &str) -> bool {
+        self.textures.contains_key(&name.to_ascii_lowercase())
+    }
+
     pub fn clear_textures(&mut self) {
         self.textures.retain(|k, _| k == SOFT_SPOT);
         self.tex_bytes = self.textures.values().map(|t| t.bytes).sum();
@@ -530,6 +564,7 @@ impl D3d9Renderer {
         features: u32,
         atmosphere: Option<Atmosphere>,
         studio_sky: Option<([f32; 3], [f32; 3])>,
+        vision: &crate::vision::VisionSettings,
         viewport_bg: [u8; 3],
         extras: &WorldSceneExtras,
         grid_lines: &[D3dLineVertex],
@@ -559,6 +594,7 @@ impl D3d9Renderer {
             features,
             atmosphere,
             studio_sky,
+            vision,
             self.start_time.elapsed().as_secs_f32(),
         );
         let active_lights = populate_dynamic_lights(&extras.analytical_lights, eye, &mut globals);
@@ -597,10 +633,11 @@ impl D3d9Renderer {
             let mut draws_submitted = 0usize;
             let mut culled = 0usize;
 
-            // Upload shared VS (c0..c7) and PS (c4..c39) constants.
+            // Upload shared VS (c0..c3 view_proj, c8 light_time) and PS (c4..c42) constants.
             dev_set_vs_consts(&self.dev, 0, bytemuck::cast_slice(&globals.view_proj), 4);
-            let ps_floats: &[f32] = &bytemuck::cast_slice(std::slice::from_ref(&globals))[16..160];
-            dev_set_ps_consts(&self.dev, 4, ps_floats, 36);
+            dev_set_vs_consts(&self.dev, 8, &globals.light_time, 1);
+            let ps_floats: &[f32] = &bytemuck::cast_slice(std::slice::from_ref(&globals))[16..172];
+            dev_set_ps_consts(&self.dev, 4, ps_floats, 39);
 
             // 1. Sky dome pass
             if (atmosphere.is_some() && shading == Shading::Textured) || studio_sky.is_some() {
@@ -635,7 +672,7 @@ impl D3d9Renderer {
             }
 
             if let Some(scene) = &self.scene {
-                let mut plan: Vec<(usize, bool, u8)> = Vec::with_capacity(scene.draws.len());
+                let mut plan: Vec<(usize, u8, u8)> = Vec::with_capacity(scene.draws.len());
                 for (i, d) in scene.draws.iter().enumerate() {
                     if !(visible.get(i).copied().unwrap_or(true) && d.index_count >= 3) {
                         continue;
@@ -644,10 +681,12 @@ impl D3d9Renderer {
                         culled += 1;
                         continue;
                     }
-                    let blended = shading == Shading::Textured
-                        && (d.is_water || d.state.is_some_and(|st| st.blended()));
-                    let sort_key = d.state.map_or(0, |st| st.sort_key);
-                    plan.push((i, blended, sort_key));
+                    let (pass_bucket, sort_key) = if shading == Shading::Textured {
+                        crate::render_scene::retail_draw_sort_key(d.state, d.is_water)
+                    } else {
+                        (0, 0)
+                    };
+                    plan.push((i, pass_bucket, sort_key));
                 }
                 if shading == Shading::Textured {
                     plan.sort_by(|a, b| {
@@ -843,11 +882,17 @@ impl D3d9Renderer {
             );
         }
 
-        // Polygon offset for decals vs opaque geometry
-        let (dbias, sbias): (f32, f32) = if state.is_some_and(|st| st.polygon_offset) {
-            (-0.000_02, -1.0)
-        } else {
-            (0.000_01, 0.5)
+        // Depth test (retail GfxStateBits `depth_test` / `depth_func`)
+        let z_enable = state.is_none_or(|st| st.depth_test);
+        dev_set_rs(&self.dev, D3DRS_ZENABLE, u32::from(z_enable));
+
+        // 4-level retail polygon offset (`0..=3`: decals level 1/2/3 vs opaque geometry)
+        let poly_level = state.map_or(0, |st| st.polyoffset_level);
+        let (dbias, sbias): (f32, f32) = match poly_level {
+            1 => (-0.000_02, -1.0),
+            2 => (-0.000_05, -2.0),
+            3 => (-0.000_10, -4.0),
+            _ => (0.0, 0.0),
         };
         dev_set_rs(&self.dev, D3DRS_DEPTHBIAS, dbias.to_bits());
         dev_set_rs(&self.dev, D3DRS_SLOPESCALEDEPTHBIAS, sbias.to_bits());
@@ -890,7 +935,14 @@ impl D3d9Renderer {
             dev_set_sampler(&self.dev, stage, D3DSAMP_ADDRESSV, addr_v);
         }
 
-        let premul = state.is_some_and(|st| st.premultiplied());
+        let pass_mode = crate::render_scene::surface_pass_mode(state, d.is_water);
+        let surf_flag = if d.is_water {
+            1.0
+        } else if d.is_foliage {
+            2.0
+        } else {
+            0.0
+        };
         let surf_consts = [
             [
                 d.env_parms[0],
@@ -900,11 +952,12 @@ impl D3d9Renderer {
             ],
             [
                 f32::from(atest),
-                if premul { 1.0 } else { 0.0 },
+                pass_mode,
                 if col2_loaded.is_some() { 1.0 } else { 0.0 },
-                if d.is_water { 1.0 } else { 0.0 },
+                surf_flag,
             ],
         ];
+        dev_set_vs_consts(&self.dev, 15, &surf_consts[1], 1);
         dev_set_ps_consts(&self.dev, 14, bytemuck::cast_slice(&surf_consts), 2);
     }
 
@@ -1081,6 +1134,7 @@ pub(crate) fn build_globals(
     features: u32,
     atmosphere: Option<Atmosphere>,
     studio_sky: Option<([f32; 3], [f32; 3])>,
+    vision: &crate::vision::VisionSettings,
     game_time: f32,
 ) -> D3dGlobals {
     let (light_vec, sun_fog, sky_fog, fog_col) = match (atmosphere, studio_sky) {
@@ -1106,6 +1160,7 @@ pub(crate) fn build_globals(
         ),
         (None, None) => (cam_light, [1.0, 1.0, 1.0, 0.0], [0.0; 4], [0.0; 4]),
     };
+    let (vision_film, vision_light, vision_dark) = vision.to_shader_uniforms();
     D3dGlobals {
         view_proj: mat4_for_hlsl_row_mul(vp),
         inv_view_proj: mat4_for_hlsl_row_mul(inv_vp),
@@ -1120,6 +1175,9 @@ pub(crate) fn build_globals(
             0.0,
             0.85,
         ],
+        vision_film,
+        vision_light,
+        vision_dark,
         ..D3dGlobals::default()
     }
 }

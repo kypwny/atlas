@@ -13,7 +13,7 @@ atlas - the Call of Duty asset workbench
 
 usage:
   atlas [GAME_FOLDER]                     open the browser
-  atlas --project init|info|check|lint-gsc|add-source|add-target|build|export|import ...  manage, build, lint GSC, and share unencrypted .atlasproj workspaces (`atlas-project.ini`)
+  atlas --project init|info|check|check-closure|lint-gsc|add-source|add-target|build|export|import ...  manage, check closure, compile standalone CoDOL 3.19 mod.ff / usermap triplets, lint GSC, and share .atlasproj workspaces (`atlas-project.ini`)
   atlas --selftest GAME_FOLDER            decode every image, report problems
   atlas --zone2map GAME_FOLDER ZONE.ff OUT.map             the collision brushes, brush entities, static models and entities of a CoDOL map as a Radiant .map
   atlas --map2zone GAME_FOLDER ZONE.ff EDITED.map OUT.ff   writes the edits of a .map made by --zone2map into the zone: entities, static model placement and added or deleted static models (a structural model change is staged before other edits; --rebuild-bsp builds the BSP again, terrain collision kept; --render-new-brushes also draws new and moved brushes as GfxWorld surfaces)
@@ -46,7 +46,7 @@ usage:
   atlas --modelcheck GAME_FOLDER          parse every streamed model, report problems
   atlas --rendermap GAME_FOLDER ZONE.ff OUT.png [--layers all|none|brush,static,..] [--world] [--size WxH] [--shading lit|color|normals|surfaces] [--yaw D] [--pitch D] [--zoom F] [--wire]
                                           the editor layers of a map (collision brushes, static model boxes, entity markers), rendered without a window
-  atlas --renderworld GAME_FOLDER ZONE.ff OUT.png [--renderer d3d9|d3d11|wgpu] [--size WxH] [--shading textured|lit|normals|color|surfaces] [--yaw D] [--pitch D] [--zoom F] [--no-fx]
+  atlas --renderworld GAME_FOLDER ZONE.ff OUT.png [--renderer d3d11|vulkan] [--size WxH] [--shading textured|lit|normals|color|surfaces] [--yaw D] [--pitch D] [--zoom F] [--no-fx]
                                           headless game-client render of any supported CoD map (world BSP, static models, lightmaps, dynamic lights, sky & live FX)
   atlas --rendermodel GAME_FOLDER NAME OUT.png [--size WxH] [--shading lit|normals|uv|uvcolor|color|surfaces]
                 [--cull none|back|front] [--wire] [--yaw DEG] [--pitch DEG] [--no-normal] [--no-spec] [--index MODEL_INDEX.tsv]
@@ -977,8 +977,13 @@ fn weaponinfo(args: &[String]) -> Result<()> {
         });
         println!("{}", serde_json::to_string_pretty(&obj)?);
     } else {
+        let rec_bytes = if w.record.is_empty() {
+            stats.layout.map_or(0, WeaponLayout::record_len)
+        } else {
+            w.record.len()
+        };
         println!("weapon: {} ({})", w.name, cat.display_text(&w.display_name));
-        println!("zone: {} | layout: {} ({} B)", w.zone, stats.layout.map_or("none", WeaponLayout::label), w.record.len());
+        println!("zone: {} | layout: {} ({rec_bytes} B)", w.zone, stats.layout.map_or("none", WeaponLayout::label));
         println!("models: vm={} wm={} hands={:?}", w.viewmodels.len(), w.worldmodels.len(), w.hand_model);
         println!("deps: {} anims, {} sounds, {} fx, {} mats", w.anims.len(), w.sound_aliases.len(), w.effects.len(), w.materials.len());
         if let Some(rpm) = stats.rpm() {
@@ -1114,6 +1119,7 @@ fn renderweapon(args: &[String]) -> Result<()> {
     let mut v = viewer::Viewer::headless()?;
     v.set_fov_deg(fov);
     v.set_studio_sky(match bg {
+        WeaponBackdrop::SkyboxRange => Some(([0.44, 0.65, 0.90], [0.22, 0.30, 0.38])),
         WeaponBackdrop::StudioCyclorama => Some(([0.16, 0.18, 0.22], [0.08, 0.09, 0.11])),
         WeaponBackdrop::RangeGridRoom => Some(([0.10, 0.12, 0.15], [0.06, 0.07, 0.09])),
         WeaponBackdrop::ClearDark => None,
@@ -1552,7 +1558,7 @@ fn renderworld(args: &[String]) -> Result<()> {
             "--renderer" => {
                 let s = val()?;
                 backend = atlas::render_scene::RenderBackend::from_code(&s)
-                    .with_context(|| format!("unknown renderer {s:?} (expected d3d9, d3d11 or wgpu)"))?;
+                    .with_context(|| format!("unknown renderer {s:?} (expected d3d11 or vulkan)"))?;
             }
             "--size" => {
                 let v = val()?;
@@ -1970,7 +1976,7 @@ fn fxrender(args: &[String]) -> Result<()> {
         loaded.insert(m, l);
     }
     let ground = atlas::fx::view::ground_model();
-    let floor = modelindex::MaterialState { sort_key: 0, src: 2, dst: 1, op: 0, alpha_test: 0, cull: 1, depth_write: false, polygon_offset: false, technique: 0 };
+    let floor = modelindex::MaterialState { cull: 1, depth_write: false, technique: 0, ..Default::default() };
     v.set_model(Some(&ground), &[Default::default()], &[Some(floor)], &[]);
     let cam = viewer::Camera { dist, radius: dist * 0.5, target: Vec3::new(0.0, 0.0, dist * 0.15), ..Default::default() };
     let (eye, right, up) = cam.eye_axes();

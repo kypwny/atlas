@@ -288,7 +288,15 @@ impl App {
             }
         }
         let Some(rx) = &self.effects.rx else { return };
-        let Ok(r) = rx.try_recv() else { return };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.effects.rx = None;
+                self.effects.message = Some("Effect loader worker ended unexpectedly.".into());
+                return;
+            }
+        };
         self.effects.rx = None;
         match r {
             Ok((lib, note)) => {
@@ -398,7 +406,8 @@ impl App {
         for k in &wanted {
             fx.tex_state.insert(k.clone(), false);
         }
-        let (tx, ctx) = (fx.tex_tx.clone().expect("texture channel"), self.ctx.clone());
+        let Some(tx) = fx.tex_tx.clone() else { return };
+        let ctx = self.ctx.clone();
         let total_tex = wanted.len();
         let job = self.jobs.start(format!("Decoding effect textures ({total_tex})"));
         job.set_progress(0, total_tex);
@@ -821,7 +830,7 @@ impl App {
                 if !fx.ground_uploaded {
                     let g = crate::fx::view::ground_model();
                     // drawn without writing depth: sprites that dip below the floor show through it instead of being cut off
-                    let floor = crate::modelindex::MaterialState { sort_key: 0, src: 2, dst: 1, op: 0, alpha_test: 0, cull: 1, depth_write: false, polygon_offset: false, technique: 0 };
+                    let floor = crate::modelindex::MaterialState { cull: 1, depth_write: false, technique: 0, ..Default::default() };
                     v.set_model(Some(&g), &[SurfaceTextures::default()], &[Some(floor)], &[]);
                     fx.ground_uploaded = true;
                 }

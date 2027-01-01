@@ -149,9 +149,9 @@ impl ImageStore {
         }
         let (_, i, e, h) = best.context("no readable version")?;
         let data = self.ipaks[i].read(&e)?;
-        let mut mips = Vec::with_capacity(h.mip_count());
-        for level in 0..h.mip_count() {
-            let l = iwi::decode_level(&data, &h, level)?;
+        let levels = iwi::decode_all_levels(&data, &h)?;
+        let mut mips = Vec::with_capacity(levels.len());
+        for l in levels {
             mips.push(MipLevel {
                 width: l.width,
                 height: l.height,

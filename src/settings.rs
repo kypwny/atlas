@@ -292,7 +292,106 @@ impl TabId {
             TabId::Materials => "Materials",
             TabId::Sounds => "Sounds",
             TabId::Effects => "Effects",
-            TabId::Data => "Data",
+            TabId::Data => "Scripts & Tables",
+        }
+    }
+}
+
+/// Top-level task-oriented SDK workspaces (`Ctrl+1..5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SdkWorkspace {
+    #[default]
+    Library,
+    World,
+    Weapons,
+    FxAudio,
+    BuildZone,
+}
+
+impl SdkWorkspace {
+    pub const ALL: [Self; 5] = [
+        Self::Library,
+        Self::World,
+        Self::Weapons,
+        Self::FxAudio,
+        Self::BuildZone,
+    ];
+
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Library => "library",
+            Self::World => "world",
+            Self::Weapons => "weapons",
+            Self::FxAudio => "fx_audio",
+            Self::BuildZone => "build",
+        }
+    }
+
+    #[must_use]
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "library" | "assets" | "browser" => Some(Self::Library),
+            "world" | "map" | "maps" | "radiant" => Some(Self::World),
+            "weapons" | "weapon" => Some(Self::Weapons),
+            "fx_audio" | "fx" | "audio" => Some(Self::FxAudio),
+            "build" | "zone" | "linker" | "project" => Some(Self::BuildZone),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Library => "Library",
+            Self::World => "World",
+            Self::Weapons => "Weapons",
+            Self::FxAudio => "FX & Audio",
+            Self::BuildZone => "Build & Zone",
+        }
+    }
+
+    #[must_use]
+    pub const fn shortcut_hint(self) -> &'static str {
+        match self {
+            Self::Library => "Ctrl+1",
+            Self::World => "Ctrl+2",
+            Self::Weapons => "Ctrl+3",
+            Self::FxAudio => "Ctrl+4",
+            Self::BuildZone => "Ctrl+5",
+        }
+    }
+
+    /// Sub-mode tabs belonging to this workspace (`BuildZone` has its own dedicated 3-column workbench).
+    #[must_use]
+    pub const fn modes(self) -> &'static [TabId] {
+        match self {
+            Self::Library => &[
+                TabId::Images,
+                TabId::Materials,
+                TabId::Models,
+                TabId::Animations,
+                TabId::Data,
+            ],
+            Self::World => &[TabId::Maps],
+            Self::Weapons => &[TabId::Weapons],
+            Self::FxAudio => &[TabId::Effects, TabId::Sounds],
+            Self::BuildZone => &[],
+        }
+    }
+
+    /// Maps an asset `TabId` to its owning top-level SDK workspace.
+    #[must_use]
+    pub const fn for_tab(tab: TabId) -> Self {
+        match tab {
+            TabId::Images
+            | TabId::Materials
+            | TabId::Models
+            | TabId::Animations
+            | TabId::Data => Self::Library,
+            TabId::Maps => Self::World,
+            TabId::Weapons => Self::Weapons,
+            TabId::Effects | TabId::Sounds => Self::FxAudio,
         }
     }
 }
@@ -1014,6 +1113,24 @@ mod tests {
         assert_eq!(normalize_tab_order("sounds,images,sounds,nonsense"), vec![TabId::Sounds, TabId::Images, TabId::Models, TabId::Animations, TabId::Weapons, TabId::Maps, TabId::Materials, TabId::Effects, TabId::Data]);
         assert_eq!(normalize_tab_order(""), TabId::ALL.to_vec());
         assert_eq!(TabId::from_code("anims"), Some(TabId::Animations));
+    }
+
+    #[test]
+    fn sdk_workspaces_cover_every_tab_and_round_trip_codes() {
+        for ws in SdkWorkspace::ALL {
+            assert_eq!(SdkWorkspace::from_code(ws.code()), Some(ws));
+            assert!(!ws.label().is_empty());
+        }
+        assert_eq!(SdkWorkspace::for_tab(TabId::Images), SdkWorkspace::Library);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Materials), SdkWorkspace::Library);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Models), SdkWorkspace::Library);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Animations), SdkWorkspace::Library);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Data), SdkWorkspace::Library);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Maps), SdkWorkspace::World);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Weapons), SdkWorkspace::Weapons);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Effects), SdkWorkspace::FxAudio);
+        assert_eq!(SdkWorkspace::for_tab(TabId::Sounds), SdkWorkspace::FxAudio);
+        assert!(SdkWorkspace::BuildZone.modes().is_empty());
     }
 
     #[test]

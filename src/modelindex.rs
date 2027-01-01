@@ -57,6 +57,16 @@ pub struct Texture {
 /// (1 none, 2 back, 3 front). Second word: bit 0 depth write, bit 4 polygon offset. Blend factors use the
 /// D3D9 numbering the engine keeps: 1 zero, 2 one, 3 src colour, 4 inv src colour, 5 src alpha, 6 inv src
 /// alpha, 7 dest alpha, 8 inv dest alpha, 9 dest colour, 10 inv dest colour.
+/// Retail CoD world draw-pass bucket (`GfxWorldDpvsStatic` / `CameraRangeKind`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SurfacePassKind {
+    #[default]
+    LitOpaque = 0,
+    LitTrans = 1,
+    Decal = 2,
+    Emissive = 3,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaterialState {
     pub sort_key: u8,
@@ -64,17 +74,83 @@ pub struct MaterialState {
     pub dst: u8,
     /// 0 disabled, 1 add, 2 subtract, 3 reverse subtract, 4 min, 5 max
     pub op: u8,
+    /// Independent alpha blend factors (`(b0 >> 16) & 0x7ff`; 0 = mirrors color blend).
+    pub alpha_src: u8,
+    pub alpha_dst: u8,
+    pub alpha_op: u8,
     /// 0 off, 1 alpha > 0, 2 alpha < 128, 3 alpha >= 128
     pub alpha_test: u8,
     /// 1 none, 2 back, 3 front
     pub cull: u8,
+    /// `D3DRS_SRGBWRITEENABLE` (`b0 & 0x4000_0000 != 0`): shader outputs linear RGB to be sRGB-encoded.
+    pub srgb_write: bool,
     pub depth_write: bool,
+    /// True when depth testing is enabled (`b1 & 2 == 0`).
+    pub depth_test: bool,
+    /// Packed D3D9 depth compare func (`(b1 >> 2) & 3`).
+    pub depth_func: u8,
+    /// True when `polyoffset_level > 0`.
     pub polygon_offset: bool,
-    /// Technique slot whose state was used.
+    /// 4-level CoD polygon offset (`(b1 >> 4) & 3`: 0 none, 1..3 increasing decal bias).
+    pub polyoffset_level: u8,
+    /// Technique slot whose state was used (9 = lit, 4 = emissive/unlit).
     pub technique: u8,
 }
 
+impl Default for MaterialState {
+    fn default() -> Self {
+        Self {
+            sort_key: 0,
+            src: 2,
+            dst: 1,
+            op: 0,
+            alpha_src: 0,
+            alpha_dst: 0,
+            alpha_op: 0,
+            alpha_test: 0,
+            cull: 2,
+            srgb_write: false,
+            depth_write: true,
+            depth_test: true,
+            depth_func: 1,
+            polygon_offset: false,
+            polyoffset_level: 0,
+            technique: 9,
+        }
+    }
+}
+
 impl MaterialState {
+    /// Decodes a packed retail `GfxStateBits` `[word0, word1]` pair (verified against MW2/IW4/CoDOL/T6).
+    #[must_use]
+    pub fn from_packed_words(sort_key: u8, b0: u32, b1: u32, technique: u8) -> Self {
+        let alpha_bits = (b0 >> 16) & 0x7ff;
+        let polyoffset_level = ((b1 >> 4) & 3) as u8;
+        Self {
+            sort_key,
+            src: (b0 & 15) as u8,
+            dst: ((b0 >> 4) & 15) as u8,
+            op: ((b0 >> 8) & 7) as u8,
+            alpha_src: (alpha_bits & 15) as u8,
+            alpha_dst: ((alpha_bits >> 4) & 15) as u8,
+            alpha_op: ((alpha_bits >> 8) & 7) as u8,
+            alpha_test: match (b0 >> 11) & 7 {
+                2 => 1,
+                4 => 2,
+                6 => 3,
+                _ => 0,
+            },
+            cull: ((b0 >> 14) & 3) as u8,
+            srgb_write: (b0 & 0x4000_0000) != 0,
+            depth_write: (b1 & 1) != 0,
+            depth_test: (b1 & 1) != 0 || (b1 & 2) == 0,
+            depth_func: ((b1 >> 2) & 3) as u8,
+            polygon_offset: polyoffset_level > 0,
+            polyoffset_level,
+            technique,
+        }
+    }
+
     /// Decodes the state the lit technique uses (slot 9), falling back to the unlit one (slot 4) and then to the
     /// first slot in use. `header` is the 104-byte material header, `table` the state-bits table.
     pub fn decode(header: &[u8], table: &[u8]) -> Option<MaterialState> {
@@ -87,22 +163,70 @@ impl MaterialState {
         let e = entries[slot] as usize;
         let b0 = u32::from_le_bytes(table[8 * e..8 * e + 4].try_into().ok()?);
         let b1 = u32::from_le_bytes(table[8 * e + 4..8 * e + 8].try_into().ok()?);
-        Some(MaterialState {
-            sort_key: header[28],
-            src: (b0 & 15) as u8,
-            dst: ((b0 >> 4) & 15) as u8,
-            op: ((b0 >> 8) & 7) as u8,
-            alpha_test: match (b0 >> 11) & 7 {
-                2 => 1,
-                4 => 2,
-                6 => 3,
-                _ => 0,
-            },
-            cull: ((b0 >> 14) & 3) as u8,
-            depth_write: b1 & 1 != 0,
-            polygon_offset: b1 & 0x10 != 0,
-            technique: slot as u8,
-        })
+        Some(Self::from_packed_words(header[28], b0, b1, slot as u8))
+    }
+
+    /// Returns `true` for shadowcaster / occluder / Radiant tool materials that the game client never draws
+    /// in any camera pass (`CAMERA_REGION_NONE` with no lit or emissive technique, or known tool material names).
+    pub fn is_camera_hidden_material(name: &str, qa_header: Option<&[u8]>) -> bool {
+        if let Some(h) = qa_header
+            && h.len() >= 85
+            && h[84] == 5
+            && h[32 + 9] == 255
+            && h[32 + 4] == 255
+        {
+            return true;
+        }
+        let clean = name.trim_start_matches(',').to_ascii_lowercase();
+        let base = clean.rsplit('/').next().unwrap_or(&clean);
+        // Shadow-only gobo surfaces (e.g. `mc/t5_foliage_palm_coco_gobo1`) have no lit camera pass and only cast sun shadows.
+        if base.contains("_gobo") || base.starts_with("gobo") {
+            return true;
+        }
+        matches!(
+            base,
+            "shadowcaster"
+                | "shadow_caster"
+                | "caulk_shadow"
+                | "$opaque"
+                | "caulk"
+                | "nodraw"
+                | "portal"
+                | "portalnodraw"
+                | "hint"
+                | "clip"
+                | "clip_nosight"
+                | "playerclip"
+                | "monsterclip"
+                | "vehicleclip"
+                | "missileclip"
+                | "mantle_on"
+                | "mantle_over"
+        )
+    }
+
+    /// Fallback name check for world BSP water surfaces when a title does not expose `semantic == 11` (`water_t`).
+    /// Never matches placed `XModel` props (`!is_world_bsp`) or foliage/tree/prop materials such as `river_birch`.
+    pub fn is_water_material_name(name: &str, is_world_bsp: bool) -> bool {
+        if !is_world_bsp {
+            return false;
+        }
+        let clean = name.trim_start_matches(',').to_ascii_lowercase();
+        if clean.starts_with("mc/")
+            || [
+                "foliage", "tree", "birch", "leaf", "leaves", "palm", "bush", "grass", "weed",
+                "fern", "vine", "ivy", "bark", "wood", "brick", "wall", "rock", "metal", "glass",
+                "decal", "stain", "splatter", " puddle", "bottle", "tower", "tank", "pipe", "can",
+                "cooler", "heater", "damaged", " trim",
+            ]
+            .iter()
+            .any(|bad| clean.contains(bad))
+        {
+            return false;
+        }
+        let base = clean.rsplit('/').next().unwrap_or(&clean);
+        base.split(['_', '-', '.'])
+            .any(|tok| matches!(tok, "water" | "ocean" | "sea"))
     }
 
     pub fn blended(&self) -> bool {
@@ -114,9 +238,34 @@ impl MaterialState {
         self.op == 1 && self.src == 2 && self.dst == 6
     }
 
+    /// Multiplicative decal/grime blend (`Zero / SrcColor` or `DestColor / Zero`): must not be lightmapped or fogged to black.
+    pub fn is_multiply(&self) -> bool {
+        self.op == 1 && ((self.src == 1 && self.dst == 3) || (self.src == 9 && self.dst == 1))
+    }
+
+    /// Additive glow/emissive blend (`One / One` or `SrcAlpha / One`).
+    pub fn is_additive(&self) -> bool {
+        self.op == 1 && self.dst == 2 && (self.src == 2 || self.src == 5)
+    }
+
+    /// Classifies this material into its ordered retail CoD draw pass.
+    pub fn pass_kind(&self) -> SurfacePassKind {
+        if self.is_additive() || self.technique == 4 {
+            SurfacePassKind::Emissive
+        } else if self.polyoffset_level > 0 || self.is_multiply() {
+            SurfacePassKind::Decal
+        } else if self.blended() {
+            SurfacePassKind::LitTrans
+        } else {
+            SurfacePassKind::LitOpaque
+        }
+    }
+
     pub fn describe(&self) -> String {
         let blend = if !self.blended() {
             "opaque".to_string()
+        } else if self.is_multiply() {
+            "multiply".to_string()
         } else if self.src == 2 && self.dst == 2 {
             "additive".to_string()
         } else if self.src == 5 && self.dst == 6 {
@@ -213,7 +362,14 @@ impl Skeleton {
                 local.push(([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]));
             } else {
                 let k = i - roots;
-                parent.push(i as i32 - parents[k] as i32);
+                if parents[k] == 0 {
+                    return None;
+                }
+                let p = i as i32 - parents[k] as i32;
+                if p < 0 || p >= i as i32 {
+                    return None;
+                }
+                parent.push(p);
                 let q = |c: usize| i16::from_le_bytes([quats[8 * k + 2 * c], quats[8 * k + 2 * c + 1]]) as f32 / 32768.0;
                 local.push(([q(0), q(1), q(2), q(3)], [f(&trans, 12 * k), f(&trans, 12 * k + 4), f(&trans, 12 * k + 8)]));
             }
@@ -283,15 +439,18 @@ impl ModelIndex {
                     }
                 }
                 Some("skel") if f.len() >= 7 && !skipping_model => {
-                    let m = idx.models.last_mut().unwrap();
-                    if m.name == f[1] {
+                    if let Some(m) = idx.models.last_mut()
+                        && m.name == f[1]
+                    {
                         m.skeleton = Skeleton::parse(f[2], f[3], f[4], f[5], f[6], m.roots as usize);
                     }
                 }
                 Some("lod") if f.len() >= 5 && !skipping_model => {
                     let raw = hex_bytes(f[3]);
-                    let m = idx.models.last_mut().unwrap();
-                    if raw.len() >= 8 && m.name == f[1] {
+                    if raw.len() >= 8
+                        && let Some(m) = idx.models.last_mut()
+                        && m.name == f[1]
+                    {
                         m.lods.push(Lod {
                             distance: f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
                             num_surfaces: u16::from_le_bytes([raw[4], raw[5]]),
@@ -301,41 +460,61 @@ impl ModelIndex {
                     }
                 }
                 Some("mat") if f.len() >= 4 && !skipping_model => {
-                    let m = idx.models.last_mut().unwrap();
-                    if m.name == f[1] {
+                    if let Some(m) = idx.models.last_mut()
+                        && m.name == f[1]
+                    {
                         m.materials.push(dash(f[3]));
                     }
                 }
                 Some("material") if f.len() >= 3 => {
-                    idx.materials.entry(f[1].to_ascii_lowercase()).or_insert_with(|| Material { name: f[1].to_string(), textures: Vec::new(), techset: None, render: None, constants: Vec::new() });
+                    let key = f[1].trim_start_matches(',').to_ascii_lowercase();
+                    idx.materials.entry(key).or_insert_with(|| Material {
+                        name: f[1].trim_start_matches(',').to_string(),
+                        textures: Vec::new(),
+                        techset: None,
+                        render: None,
+                        constants: Vec::new(),
+                    });
                 }
                 Some("tex") if f.len() >= 7 => {
-                    if let Some(mat) = idx.materials.get_mut(&f[1].to_ascii_lowercase()) {
+                    let key = f[1].trim_start_matches(',').to_ascii_lowercase();
+                    if let Some(mat) = idx.materials.get_mut(&key) {
                         let j: usize = f[2].parse().unwrap_or(usize::MAX);
-                        // A material repeated in another zone must not gain duplicate textures.
+                        let img = dash(f[6]);
+                        // A material repeated in another zone must not gain duplicate textures,
+                        // but a later zone may resolve an image name that was `-` in an earlier stub zone.
                         if j == mat.textures.len() {
                             mat.textures.push(Texture {
                                 semantic: f[3].parse().unwrap_or(0),
                                 sampler: f[4].parse().unwrap_or(0),
                                 hash: u32::from_str_radix(f[5], 16).unwrap_or(0),
-                                image: dash(f[6]),
+                                image: img,
                             });
+                        } else if let Some(existing) = mat.textures.get_mut(j)
+                            && existing.image.is_none()
+                            && img.is_some()
+                        {
+                            existing.image = img;
                         }
                     }
                 }
                 Some("state") if f.len() >= 5 => {
-                    if let Some(mat) = idx.materials.get_mut(&f[1].to_ascii_lowercase()) {
-                        if mat.render.is_none() && mat.techset.is_none() {
+                    let key = f[1].trim_start_matches(',').to_ascii_lowercase();
+                    if let Some(mat) = idx.materials.get_mut(&key) {
+                        if mat.techset.is_none() {
                             mat.techset = dash(f[2]);
+                        }
+                        if mat.render.is_none() {
                             mat.render = MaterialState::decode(&hex_bytes(f[3]), &hex_bytes(f[4]));
                         }
                     }
                 }
                 Some("const") if f.len() >= 7 => {
-                    if let Some(mat) = idx.materials.get_mut(&f[1].to_ascii_lowercase()) {
+                    let key = f[1].trim_start_matches(',').to_ascii_lowercase();
+                    if let Some(mat) = idx.materials.get_mut(&key) {
                         // Only the first definition of a material counts (it can repeat in other zones).
                         let v: Vec<f32> = f[3..7].iter().map(|x| x.parse().unwrap_or(0.0)).collect();
-                        if !mat.constants.iter().any(|(n, _)| n == f[2]) && mat.constants.len() < 64 && mat.render.is_some() {
+                        if !mat.constants.iter().any(|(n, _)| n == f[2]) && mat.constants.len() < 64 {
                             mat.constants.push((f[2].to_string(), [v[0], v[1], v[2], v[3]]));
                         }
                     }
@@ -354,7 +533,7 @@ impl ModelIndex {
     }
 
     pub fn material(&self, name: &str) -> Option<&Material> {
-        self.materials.get(&name.to_ascii_lowercase())
+        self.materials.get(&name.trim_start_matches(',').to_ascii_lowercase())
     }
 
     /// Every material, by name.
@@ -502,8 +681,43 @@ const\tmc/x\tenvMapParms\t0.33\t1.3\t1.1\t1.23\n";
         let idx = ModelIndex::parse(text);
         let t = &idx.surface_textures("m10", 1)[0];
         assert_eq!((t.color.as_deref(), t.normal.as_deref(), t.spec.as_deref()), (Some("x_col"), Some("x_nml"), Some("x_spc")));
-        // constants are only kept for materials that have a decoded state; this one has none, so none are stored
-        assert!(idx.surface_env("m10", 1)[0].is_none());
+        // Material constants are preserved even when the state-bits table is absent.
+        assert_eq!(idx.surface_env("m10", 1)[0], Some([0.33, 1.3, 1.1, 1.23]));
+    }
+
+    #[test]
+    fn malformed_tsv_and_invalid_skeleton_parents_do_not_panic() {
+        // skel/lod/mat lines appearing before any model line must be ignored cleanly, never panic.
+        let orphan = "skel\tghost\troot,child\t00\t0000000000000000\t000000000000000000000000\t00\n\
+lod\tghost\t0\t0000964301000000\tghost10\n\
+mat\tghost\t0\tmc/a\n";
+        let idx = ModelIndex::parse(orphan);
+        assert!(idx.models.is_empty());
+
+        // A self-parent (parent delta = 0) or out-of-range delta (> i) must be rejected.
+        let base_2 = "00".repeat(64);
+        let q_1 = "00".repeat(8);
+        let t_1 = "00".repeat(12);
+        assert!(Skeleton::parse("root,child", "00", &q_1, &t_1, &base_2, 1).is_none());
+        assert!(Skeleton::parse("root,child", "05", &q_1, &t_1, &base_2, 1).is_none());
+        let valid = Skeleton::parse("root,child", "01", &q_1, &t_1, &base_2, 1).unwrap();
+        assert_eq!(valid.parents, vec![-1, 0]);
+    }
+
+    #[test]
+    fn cross_zone_comma_materials_and_later_zone_textures_resolve() {
+        let text = "zone\tstub.ff\t461\n\
+model\tmp_gun\t1\t1\t1\n\
+lod\tmp_gun\t0\t0000964301000000\tmp_gun10\n\
+mat\tmp_gun\t0\t,mc/mtl_mp_gun\n\
+material\t,mc/mtl_mp_gun\t1\n\
+tex\t,mc/mtl_mp_gun\t0\t2\t11\ta0ab1041\t-\n\
+zone\treal.ff\t461\n\
+material\tmc/mtl_mp_gun\t1\n\
+tex\tmc/mtl_mp_gun\t0\t2\t11\ta0ab1041\tmp_gun_col\n";
+        let idx = ModelIndex::parse(text);
+        let m = idx.surface_material("mp_gun10", 0).expect("comma-prefixed material should resolve");
+        assert_eq!(m.color_image(), Some("mp_gun_col"));
     }
 
     #[test]
@@ -517,5 +731,31 @@ const\tmc/x\tenvMapParms\t0.33\t1.3\t1.1\t1.23\n";
         assert!(idx.surface_material("gun_a_vmgun10", 2).is_none(), "outside the LOD's surfaces");
         assert!(idx.surface_material("nothing", 0).is_none());
         assert_eq!(idx.material("mc/mtl_a").unwrap().textures.len(), 2, "repeated materials must not duplicate textures");
+    }
+
+    #[test]
+    fn hides_camera_region_none_and_tool_materials() {
+        let mut hdr = vec![0u8; 104];
+        hdr[32..80].fill(255);
+        hdr[32 + 2] = 0; // only shadowmap depth slot populated
+        hdr[84] = 5; // CAMERA_REGION_NONE
+        assert!(MaterialState::is_camera_hidden_material("wc/custom_shadow", Some(&hdr)));
+        assert!(MaterialState::is_camera_hidden_material("wc/shadowcaster", None));
+        assert!(MaterialState::is_camera_hidden_material("wc/caulk_shadow", None));
+        assert!(MaterialState::is_camera_hidden_material("mc/t5_foliage_palm_coco_gobo1", None));
+        assert!(MaterialState::is_camera_hidden_material(",wc/$opaque", None));
+        assert!(!MaterialState::is_camera_hidden_material("wc/us_art_wall_vinylsiding_yellow", None));
+        hdr[32 + 9] = 0; // lit slot present
+        assert!(!MaterialState::is_camera_hidden_material("wc/lit_surface", Some(&hdr)));
+    }
+
+    #[test]
+    fn water_name_fallback_excludes_props_and_river_birch_foliage() {
+        assert!(!MaterialState::is_water_material_name("mc/mtl_foliage_tree_river_birch", true));
+        assert!(!MaterialState::is_water_material_name("foliage_tree_river_birch_med_a", true));
+        assert!(!MaterialState::is_water_material_name("wc/water_ocean", false));
+        assert!(!MaterialState::is_water_material_name("wc/water_tower_metal", true));
+        assert!(MaterialState::is_water_material_name("wc/water_ocean_mp_carrier", true));
+        assert!(MaterialState::is_water_material_name("wpc/bri_water_river", true));
     }
 }

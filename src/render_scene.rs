@@ -11,52 +11,35 @@ use std::collections::HashMap;
 
 /// Selectable 3D viewport rendering backend.
 ///
-/// - [`Self::D3d9`]: Native Direct3D 9 (`d3d9.dll` on Windows, `libdxvk_d3d9.so` -> Vulkan via DXVK on Linux).
-/// - [`Self::D3d11`]: Native Direct3D 11 (`d3d11.dll` on Windows, `libdxvk_d3d11.so` -> Vulkan via DXVK on Linux).
-/// - [`Self::Wgpu`]: Cross-platform `wgpu` preview renderer.
+/// - [`Self::D3d11`]: Direct3D 11 hardware renderer.
+/// - [`Self::Wgpu`]: Vulkan hardware renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RenderBackend {
     #[default]
-    D3d9,
     D3d11,
     Wgpu,
 }
 
 impl RenderBackend {
-    pub const ALL: [(Self, &'static str); 3] = [
-        (
-            Self::D3d9,
-            if cfg!(target_os = "windows") {
-                "Direct3D 9 (Game)"
-            } else {
-                "Direct3D 9 (DXVK)"
-            },
-        ),
-        (
-            Self::D3d11,
-            if cfg!(target_os = "windows") {
-                "Direct3D 11 (BO2+)"
-            } else {
-                "Direct3D 11 (DXVK)"
-            },
-        ),
-        (Self::Wgpu, "wgpu (Preview)"),
+    pub const ALL: [(Self, &'static str); 2] = [
+        (Self::D3d11, "Direct3D 11"),
+        (Self::Wgpu, "Vulkan"),
     ];
 
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
-            Self::D3d9 => "d3d9",
             Self::D3d11 => "d3d11",
-            Self::Wgpu => "wgpu",
+            Self::Wgpu => "vulkan",
         }
     }
 
     #[must_use]
     pub fn from_code(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "d3d9" | "dx9" | "direct3d9" | "dxvk" => Some(Self::D3d9),
-            "d3d11" | "dx11" | "direct3d11" => Some(Self::D3d11),
+            "d3d11" | "dx11" | "direct3d11" | "direct3d" | "d3d9" | "dx9" | "direct3d9" | "dxvk" => {
+                Some(Self::D3d11)
+            }
             "wgpu" | "vulkan" | "preview" => Some(Self::Wgpu),
             _ => None,
         }
@@ -65,35 +48,176 @@ impl RenderBackend {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::D3d9 => {
-                if cfg!(target_os = "windows") {
-                    "Direct3D 9 (Game)"
-                } else {
-                    "Direct3D 9 (DXVK)"
-                }
-            }
-            Self::D3d11 => {
-                if cfg!(target_os = "windows") {
-                    "Direct3D 11 (BO2+)"
-                } else {
-                    "Direct3D 11 (DXVK)"
-                }
-            }
-            Self::Wgpu => "wgpu (Preview)",
+            Self::D3d11 => "Direct3D 11",
+            Self::Wgpu => "Vulkan",
         }
     }
 
     #[must_use]
     pub const fn tooltip(self) -> &'static str {
         match self {
-            Self::D3d9 => {
-                "Native Direct3D 9 SM3.0 game-client pipeline (d3d9.dll on Windows; translated to Vulkan via DXVK libdxvk_d3d9.so on Linux)"
-            }
-            Self::D3d11 => {
-                "Native Direct3D 11 SM4/SM5 game-client pipeline for BO2/Ghosts/IW7 (d3d11.dll on Windows; translated to Vulkan via DXVK libdxvk_d3d11.so on Linux)"
-            }
-            Self::Wgpu => "Lightweight cross-platform wgpu preview renderer",
+            Self::D3d11 => "Direct3D 11 hardware renderer",
+            Self::Wgpu => "Vulkan hardware renderer",
         }
+    }
+}
+
+/// Retail Call of Duty graphics quality presets (`Extra` = default 1:1 in-game max fidelity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum QualityPreset {
+    #[default]
+    Extra,
+    High,
+    Normal,
+    Low,
+    Custom,
+}
+
+impl QualityPreset {
+    pub const SELECTABLE: [(Self, &'static str); 4] = [
+        (Self::Extra, "Quality: Extra (In-Game)"),
+        (Self::High, "Quality: High"),
+        (Self::Normal, "Quality: Normal"),
+        (Self::Low, "Quality: Low"),
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Extra => "Quality: Extra",
+            Self::High => "Quality: High",
+            Self::Normal => "Quality: Normal",
+            Self::Low => "Quality: Low",
+            Self::Custom => "Quality: Custom",
+        }
+    }
+
+    #[must_use]
+    pub const fn settings(self) -> RenderQuality {
+        match self {
+            Self::Extra | Self::Custom => RenderQuality {
+                preset: Self::Extra,
+                picmip: 0,
+                tex_lod_bias: 0.0,
+                anisotropy: 16,
+                model_lod: 0,
+                normal_maps: true,
+                specular_maps: true,
+                foliage_sway: true,
+                live_fx: true,
+                lightmap_strength: 1.0,
+            },
+            Self::High => RenderQuality {
+                preset: Self::High,
+                picmip: 0,
+                tex_lod_bias: 0.0,
+                anisotropy: 8,
+                model_lod: 0,
+                normal_maps: true,
+                specular_maps: true,
+                foliage_sway: true,
+                live_fx: true,
+                lightmap_strength: 1.0,
+            },
+            Self::Normal => RenderQuality {
+                preset: Self::Normal,
+                picmip: 1,
+                tex_lod_bias: 0.5,
+                anisotropy: 4,
+                model_lod: 1,
+                normal_maps: true,
+                specular_maps: true,
+                foliage_sway: true,
+                live_fx: true,
+                lightmap_strength: 1.0,
+            },
+            Self::Low => RenderQuality {
+                preset: Self::Low,
+                picmip: 2,
+                tex_lod_bias: 1.5,
+                anisotropy: 1,
+                model_lod: 2,
+                normal_maps: false,
+                specular_maps: false,
+                foliage_sway: false,
+                live_fx: false,
+                lightmap_strength: 1.0,
+            },
+        }
+    }
+}
+
+/// Live graphics quality & LOD bias state shared across Direct3D 11 and Vulkan.
+/// Defaults to [`QualityPreset::Extra`] (full-res mip 0, 16x anisotropy, 0.0 LOD bias, LOD 0 models).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderQuality {
+    pub preset: QualityPreset,
+    /// Texture mip floor (`r_picmip`: `0` = full-res, `1` = half-res, `2` = quarter-res, `3` = eighth-res).
+    pub picmip: u8,
+    /// Sampler mip LOD bias (`r_texFilterMipBias`, `-1.0..=3.0`).
+    pub tex_lod_bias: f32,
+    /// Maximum anisotropic filtering taps (`r_texFilterAnisoMax`: `1`, `2`, `4`, `8`, `16`).
+    pub anisotropy: u8,
+    /// Static XModel LOD bias (`r_lodBiasRigid`: `0` = LOD0 full detail .. `3` = lowest LOD).
+    pub model_lod: u8,
+    pub normal_maps: bool,
+    pub specular_maps: bool,
+    pub foliage_sway: bool,
+    pub live_fx: bool,
+    /// Baked lightmap influence (`0.0..=1.5`, default `1.0`).
+    pub lightmap_strength: f32,
+}
+
+impl Default for RenderQuality {
+    fn default() -> Self {
+        QualityPreset::Extra.settings()
+    }
+}
+
+/// Shared retail pass-order key `(pass_bucket, sort_key)` for `GfxWorldDpvsStatic` draw ordering:
+/// `0 = LitOpaque`, `1 = LitTrans` (including water), `2 = Decal`, `3 = Emissive`.
+#[must_use]
+pub fn retail_draw_sort_key(state: Option<MaterialState>, is_water: bool) -> (u8, u8) {
+    if is_water {
+        let sk = match state {
+            Some(st) => st.sort_key,
+            None => 0,
+        };
+        return (1, sk);
+    }
+    match state {
+        Some(st) => (st.pass_kind() as u8, st.sort_key),
+        None => (0, 0),
+    }
+}
+
+/// Shared shader pass-mode encoding for `u_surf_extra.y` across D3D9, D3D11, and native Vulkan/wgpu:
+/// - `0.0`: lit standard
+/// - `1.0`: lit premultiplied
+/// - `2.0`: multiply decal (unlit, fogged toward white `1.0`)
+/// - `3.0`: emissive / unlit alpha-blended (unlit, fogged toward `fog_col`)
+/// - `4.0`: emissive / unlit additive or premultiplied (unlit, fogged toward `0.0`)
+#[must_use]
+pub fn surface_pass_mode(state: Option<MaterialState>, is_water: bool) -> f32 {
+    if is_water {
+        return 0.0;
+    }
+    let Some(st) = state else {
+        return 0.0;
+    };
+    if st.is_multiply() {
+        return 2.0;
+    }
+    if matches!(st.pass_kind(), crate::modelindex::SurfacePassKind::Emissive) {
+        if st.is_additive() || st.premultiplied() {
+            return 4.0;
+        }
+        return 3.0;
+    }
+    if st.premultiplied() {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -112,6 +236,8 @@ pub struct WorldSurfaceExtra {
     pub color2: Option<String>,
     /// True when this surface is an animated water/ocean/river material.
     pub is_water: bool,
+    /// True when this surface is wind-swayed foliage (leaves, palms, grass, bushes).
+    pub is_foliage: bool,
     /// Optional retail compiled D3D9 SM3.0 `(vs_bytes, ps_bytes)` bytecode from the fastfile.
     pub retail_d3d9: Option<(Vec<u8>, Vec<u8>)>,
     /// Optional retail compiled D3D11 `DXBC` `(vs_bytes, ps_bytes)` bytecode from the fastfile.
@@ -151,7 +277,7 @@ pub struct D3dLineVertex {
     pub color: [f32; 4],
 }
 
-/// Shared float4 constant block (`40 * 16 = 640` bytes, `c0..c39` in D3D9 and `cbuffer Globals : b0` in D3D11).
+/// Shared float4 constant block (`43 * 16 = 688` bytes, `c0..c42` in D3D9 and `cbuffer Globals : b0` in D3D11).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct D3dGlobals {
@@ -168,6 +294,12 @@ pub struct D3dGlobals {
     pub dyn_pos_rad: [[f32; 4]; 8],
     pub dyn_col_spot: [[f32; 4]; 8],
     pub dyn_dir_inner: [[f32; 4]; 8],
+    /// `[brightness, contrast, desaturation, glow_boost]` from `.vision`.
+    pub vision_film: [f32; 4],
+    /// `[light_tint_r, light_tint_g, light_tint_b, special_mode (0=normal,1=invert,2=thermal,3=nvg)]`.
+    pub vision_light: [f32; 4],
+    /// `[dark_tint_r, dark_tint_g, dark_tint_b, vision_enable (0/1)]`.
+    pub vision_dark: [f32; 4],
 }
 
 impl Default for D3dGlobals {
@@ -190,6 +322,7 @@ pub struct D3dSurfaceDraw {
     pub state: Option<MaterialState>,
     pub env_parms: [f32; 4],
     pub is_water: bool,
+    pub is_foliage: bool,
     pub bounds: [Vec3; 2],
     pub center: Vec3,
     pub retail_d3d9: Option<(Vec<u8>, Vec<u8>)>,
@@ -277,6 +410,10 @@ impl PreparedD3dScene {
             } else {
                 Vec3::ZERO
             };
+            let is_water = ext.is_some_and(|e| e.is_water);
+            let is_foliage = ext.is_some_and(|e| e.is_foliage)
+                || (!is_water
+                    && textures[0].as_deref().is_some_and(is_foliage_texture_name));
             draws.push(D3dSurfaceDraw {
                 chunk,
                 base_vertex,
@@ -288,7 +425,8 @@ impl PreparedD3dScene {
                 textures,
                 state: states.get(si).copied().flatten(),
                 env_parms: env.get(si).copied().flatten().unwrap_or([0.0; 4]),
-                is_water: ext.is_some_and(|e| e.is_water),
+                is_water,
+                is_foliage,
                 bounds: [bmin, bmax],
                 center,
                 retail_d3d9: ext.and_then(|e| e.retail_d3d9.clone()),
@@ -423,4 +561,17 @@ pub fn mat4_for_hlsl_row_mul(m: Mat4) -> [[f32; 4]; 4] {
     // `c0` is row 0 of `M`, and `mul(v, M)` computes `v.x * row0 + v.y * row1 + v.z * row2 + v.w * row3`.
     // For that to equal `M_glam * v` (`col0 * v.x + col1 * v.y + ...`), HLSL `row_i` must equal glam `col_i`!
     m.to_cols_array_2d()
+}
+
+fn is_foliage_texture_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("foliage")
+        || n.contains("leaf")
+        || n.contains("leaves")
+        || n.contains("frond")
+        || n.contains("palm")
+        || n.contains("fern")
+        || n.contains("bush")
+        || n.contains("ivy")
+        || n.contains("canopy")
 }

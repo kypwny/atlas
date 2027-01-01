@@ -6,11 +6,11 @@
 
 Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com/dtzxporter/cast) for Blender, and edit zones.
 
-![Atlas showcase gallery: Call of Duty Online 3.19 maps, map editor, models, images, effects and sounds](docs/images/showcase.gif)
+![Atlas v0.7.0 5-Workspace SDK showcase: Welcome, Library, 3D World Viewer, Weapons & Camo Studio, FX & Audio, and Build & Zone Compiler](docs/images/showcase.gif)
 
-**Models, animations and maps export to [Cast](https://github.com/dtzxporter/cast) and import into Blender.**
+**Models, animations and maps export to [Cast](https://github.com/dtzxporter/cast) and import into Blender. Standalone CoDOL 3.19 (`v461`) `mod.ff` and custom usermap triplet compilation is built in.**
 
-[What it does](#what-it-does) · [Tested games](#tested-games) · [Build](#build) · [Usage](#usage) · [Licence](#licence)
+[What it does](#what-it-does) · [Gallery](#gallery) · [Tested games](#tested-games) · [Build](#build) · [Usage](#usage) · [Wiki](docs/wiki/Home.md) · [User Manual](docs/USER_MANUAL.md) · [Licence](#licence)
 
 </div>
 
@@ -24,13 +24,30 @@ Open Call of Duty fastfiles, export models and maps to [Cast](https://github.com
 - Export models, weapons and animations to Cast for Blender, or to glTF, OBJ, SEModel, SEAnim, XMODEL_EXPORT and XANIM_EXPORT, in the unit you pick, with animations baked to a key per frame if you want.
 - Dump string tables, localize strings, weapon tables and raw files to CSV and JSON across every supported offline title.
 - Unpack a zone to files, edit them, build it again (Call of Duty Online, Black Ops II).
+- Compile standalone Call of Duty Online 3.19 (`v461`) `mod.ff` zones (Tier-1 `RawFile`, `LocalizeEntry`, `StringTable`, `GfxImage`, `Material`, `AddonMapEnts`, `NetConstStrings` + Tier-2 `XModel`/`XModelSurfs`, `XAnimParts`, `WeaponDef`, `WeaponAttachment`, `FxEffectDef`, `SoundAliasList`/`LoadedSound`) with transitive dependency closure, and compile hybrid `.d3dbsp` / Radiant `.map` custom usermap triplets (`mp_<map>.ff`, `mp_<map>_load.ff`, `mp_<map>_const.ff`) for `r1xo` via `Build & Zone` or `atlas --project build|check-closure`. *(Verified on unit & `Replay` round-trip suites with 0 dangling references; live `r1xo` client boot remains assumed until tested in-game.)*
 - Convert zones between Call of Duty 4, Modern Warfare 2, Modern Warfare 3 and Call of Duty Online (`--convertzone SRC.ff --to GAME`).
 - Check whether a zone reads cleanly (`--zonewalk iw3|t4|iw4|t5|iw5|t6|nx1|iw6|iw7`).
 - Pack IWDs, convert DDS to IWI.
 - Resolve hashed names via `hash_pkg/*.cdb` (`--hashpkg`) and detect modern packages (BO7, MW 2019+, Vanguard, WZM: detection and name lookup, `--newinfo`).
 
 > [!NOTE]
-> Nothing atlas converts or writes has been tried in a game. The Black Ops II zones it writes are unsigned and the game may refuse them.
+> Standalone CoDOL 3.19 `mod.ff` and custom usermap triplet outputs are **verified** through `Zone::from_image`, `Replay` (0 dangling references), and `CodolBackend::validate_zone`; live in-game boot in `r1xo` remains **assumed** until tested in a running client. Black Ops II zones written by Atlas are unsigned and the retail game may refuse them.
+
+## Gallery
+
+| 3D World Viewer (`Direct3D 11` / `Vulkan` / `D3D9`) | Weapons Viewmodel Simulator & Camo Studio |
+| :---: | :---: |
+| ![Atlas World workspace rendering mp_rust in Direct3D 11](docs/images/workspace-world-3d.png) | ![Atlas Weapons workspace showing AK-47 ADS viewmodel and Camo Studio](docs/images/workspace-weapons-camo.png) |
+
+| Build & Zone SDK (`mod.ff` & Usermap Compiler) | FX & Audio Explorer (Waveform / Spectrogram) |
+| :---: | :---: |
+| ![Atlas Build & Zone workspace with manifest editor, build targets, and Problems drawer](docs/images/workspace-build-zone.png) | ![Atlas FX & Audio workspace showing loaded sound waveform and metadata](docs/images/workspace-fx-audio.png) |
+
+| Library Browser (Images & Materials) | Light Theme Support |
+| :---: | :---: |
+| ![Atlas Library workspace browsing game textures](docs/images/workspace-library-images.png) | ![Atlas Light theme across the 4-zone SDK shell](docs/images/theme-light.png) |
+
+Full guides and workspace walkthroughs live in the **[Atlas Wiki](docs/wiki/Home.md)** and [docs/USER_MANUAL.md](docs/USER_MANUAL.md).
 
 ## Tested games
 
@@ -139,15 +156,12 @@ Reads loaded zone sounds, streamed `.iwd`/`.pk3` audio, `.sabs`/`.sabl` sound ba
 
 ### Look at and edit a map
 
-Maps tab, pick a zone, View map (or double-click a map row). Drag rotates, right-drag pans, wheel zooms, Shift for fine. Pick **Direct3D 9 (Game)**, **Direct3D 11 (BO2+)**, or **wgpu (Preview)** in the viewport toolbar (or Settings), and toggle **FX** for live in-map `createfx` / `MapEnts` particle playback. The Lights box shows the sun and the omni, spot and hero lights. Map viewing supports Call of Duty 4, World at War, Modern Warfare 2 (PC), Black Ops, Modern Warfare 3, Call of Duty Online (all builds), Black Ops II, Future Warfare (NX1), Ghosts (IW6) and Infinite Warfare (IW7).
+Maps tab, pick a zone, View map (or double-click a map row). Drag rotates, right-drag pans, wheel zooms, Shift for fine. Pick **Direct3D 9 (Game)**, **Direct3D 11 (BO2+)**, or **wgpu (Preview)** in the viewport toolbar (or Settings), switch **Vision** presets (`.vision` filmic color grading, Thermal, Night Vision), switch **Camera** between Orbit, Fly, and 1:1 CoD **Walk** (`PM_Move`), filter **Spawns** and **Clip** overlays, and toggle **FX** for live in-map `createfx` / `MapEnts` particle playback. The Lights box shows the sun and the omni, spot and hero lights. Map viewing supports Call of Duty 4, World at War, Modern Warfare 2 (PC), Black Ops, Modern Warfare 3, Call of Duty Online (all builds), Black Ops II, Future Warfare (NX1), Ghosts (IW6) and Infinite Warfare (IW7).
+
+For Call of Duty Online maps, the map view also supports a synchronized **2D View** (`XY`/`XZ`/`YZ` with drag-to-draw brushes), selecting static models, entities and brushes, Move/Rotate/Scale world-axis gizmo edits with grid snapping, CSG Hollow/Clip/Subtract and brush surface/contents editing, preset entity placement, Rapier-backed model scatter painting, undo/redo, **Live Link** (`r1xo` loopback camera/vision/reload sync), and saving changes back to a `.ff` zone. The same round-trip is available from the command line via Radiant `.map` files:
 
 ```text
 atlas --renderworld GAME_FOLDER ZONE.ff OUT.png [--renderer d3d9|d3d11|wgpu] [--size WxH] [--no-fx]
-```
-
-For Call of Duty Online maps, the map view also supports selecting static models and entities, Move/Rotate/Scale world-axis gizmo edits with grid snapping, adding/deleting static models and entities, undo/redo, and saving changes back to a `.ff` zone. The same round-trip is available from the command line via Radiant `.map` files:
-
-```text
 atlas --zone2map GAME_FOLDER ZONE.ff OUT.map
 atlas --map2zone GAME_FOLDER ZONE.ff EDITED.map OUT.ff [--rebuild-bsp] [--render-new-brushes]
 ```

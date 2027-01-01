@@ -362,6 +362,45 @@ pub fn open(path: &Path, key: &ArchiveKey) -> Result<Opened> {
     open_bytes(&raw, key).with_context(|| path.display().to_string())
 }
 
+/// Reads only the 0x115-byte fastfile header from an existing CoDOL `.ff` to obtain an unsigned
+/// [`Container`] (reusing its valid RSA-wrapped AES key/IV without inflating the zone).
+pub fn container_from_header(path: &Path, key: &ArchiveKey) -> Result<Container> {
+    let mut raw = [0u8; HEADER];
+    std::fs::File::open(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .read_exact(&mut raw)
+        .with_context(|| format!("{}: file too short for CoDOL fastfile header", path.display()))?;
+    let magic = &raw[..8];
+    if magic != b"IWffu100" && magic != b"IWff0100" {
+        bail!("{}: not a CoDOL fastfile ({:?})", path.display(), String::from_utf8_lossy(magic));
+    }
+    let version = u32::from_le_bytes(raw[8..12].try_into().map_err(|_| anyhow::anyhow!("short version"))?);
+    if !matches!(version, VERSION_C1 | VERSION_QA | VERSION_319) {
+        bail!("{}: unsupported CoDOL fastfile version {version}", path.display());
+    }
+    let blob = &raw[0x15..0x15 + 256];
+    let key_iv = if version == VERSION_C1 {
+        key.key.decrypt(Oaep::<Sha256>::new(), blob)
+    } else {
+        key.key.decrypt(Pkcs1v15Encrypt, blob)
+    }
+    .map_err(|e| anyhow::anyhow!("cannot unwrap archive key from {}: {e}", path.display()))?;
+    if key_iv.len() != 40 {
+        bail!("unexpected key blob size {}", key_iv.len());
+    }
+    let mut header_tail = [0u8; 9];
+    header_tail.copy_from_slice(&raw[12..0x15]);
+    let mut kiv = [0u8; 40];
+    kiv.copy_from_slice(&key_iv);
+    Ok(Container {
+        signed: false,
+        header_tail,
+        key_blob: blob.to_vec(),
+        key_iv: kiv,
+        signed_header: None,
+    })
+}
+
 /// Body bytes the client decrypts in an unsigned file: its first 0x40000-byte read chunk minus the header.
 const UNSIGNED_ENCRYPTED: usize = 0x40000 - HEADER;
 

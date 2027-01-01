@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 mod animtab;
 pub(crate) mod assetlist;
+mod buildtab;
 mod datatab;
+mod drawer;
 pub(crate) mod extras;
 mod effecttab;
 pub(crate) mod jobs;
@@ -75,6 +77,14 @@ fn launch(root: Option<PathBuf>, vulkan_only: bool) -> Result<()> {
     if vulkan_only && std::env::var_os("WGPU_BACKEND").is_none() {
         setup.instance_descriptor.backends = wgpu::Backends::VULKAN;
     }
+    let prev_dev_desc = setup.device_descriptor;
+    setup.device_descriptor = Arc::new(move |adapter| {
+        let mut desc = prev_dev_desc(adapter);
+        if adapter.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
+            desc.required_features |= wgpu::Features::POLYGON_MODE_LINE;
+        }
+        desc
+    });
     let mut size = [1360.0, 840.0];
     if let Ok(spec) = crate::config::env_var("SIZE") {
         if let Some((w, h)) = spec.split_once('x') {
@@ -426,6 +436,11 @@ struct Toast {
 
 struct App {
     tab: TabId,
+    workspace: crate::settings::SdkWorkspace,
+    library_mode: TabId,
+    fx_mode: TabId,
+    drawer: drawer::DrawerState,
+    build_zone: buildtab::BuildZoneState,
     models: ModelTab,
     wgpu_state: Option<eframe::egui_wgpu::RenderState>,
     capture: Option<Capture>,
@@ -451,6 +466,8 @@ struct App {
     settings: Settings,
     /// The active theme (built-in or user file) with the INI overrides merged.
     theme: crate::theme::Theme,
+    /// Cached `(code, label)` list of built-in + user themes (avoiding per-frame disk I/O in `menu_bar`).
+    discovered_themes: Vec<(String, String)>,
     /// The theme's colours for the 3D renderers, rebuilt with the theme.
     render_chrome: crate::viewer::RenderChrome,
     /// What loading the active theme reported; sent to the Log window and shown as a toast.
@@ -506,6 +523,8 @@ struct App {
     scope: OpenScope,
     /// App-wide background job tracker feeding the footer status bar.
     jobs: jobs::JobBoard,
+    /// Cheat-gated loopback Live Link client (`r1xo` / `IW4x` / `iw3xo` / `T6`).
+    livelink: crate::livelink::LiveLinkClient,
 }
 
 fn config_file() -> Option<PathBuf> {
@@ -538,6 +557,11 @@ impl App {
         models.set_jobs(jobs.clone());
         let mut app = Self {
             tab: TabId::Images,
+            workspace: crate::settings::SdkWorkspace::Library,
+            library_mode: TabId::Images,
+            fx_mode: TabId::Effects,
+            drawer: drawer::DrawerState::default(),
+            build_zone: buildtab::BuildZoneState::default(),
             models,
             wgpu_state: cc.wgpu_render_state.clone(),
             capture,
@@ -561,6 +585,7 @@ impl App {
             versions: Vec::new(),
             settings: Settings::default(),
             theme: Default::default(),
+            discovered_themes: Self::discover_theme_choices(),
             render_chrome: Default::default(),
             theme_warnings: Vec::new(),
             toasts: Vec::new(),
@@ -599,9 +624,14 @@ impl App {
             image_marks: HashMap::new(),
             scope: OpenScope::Game,
             jobs,
+            livelink: crate::livelink::LiveLinkClient::default(),
         };
         // settings: a test capture uses the defaults (and `ATLAS_UI` can ask for a look), the user's own run reads the file
         if app.capture.is_none() {
+            // Keep metadata caches and extracted CoDOL .ff scratch within budget asynchronously.
+            std::thread::spawn(|| {
+                let _ = crate::zone_cache::enforce_all_budgets();
+            });
             if let Some(p) = crate::settings::config_path() {
                 app.settings = Settings::load(&p);
             }
@@ -613,7 +643,7 @@ impl App {
             app.settings.renderer = backend;
         }
         // the last tab, then the TAB hook (for screenshots), then ATLAS_UI below
-        app.tab = app.settings.last_tab;
+        app.set_active_tab(app.settings.last_tab);
         // a capture uses the defaults, but ATLAS_THEME can still name a built-in or a file in the themes folder
         if app.capture.is_some() {
             if let Ok(name) = crate::config::env_var("THEME") {
@@ -627,7 +657,9 @@ impl App {
         }
         if let Ok(t) = crate::config::env_var("TAB") {
             if let Some(tab) = TabId::from_code(&t) {
-                app.tab = tab;
+                app.set_active_tab(tab);
+            } else if let Some(ws) = crate::settings::SdkWorkspace::from_code(&t) {
+                app.switch_workspace(ws);
             }
         }
         if let Ok(ui) = crate::config::env_var("UI") {
@@ -644,11 +676,15 @@ impl App {
                     }
                     "demo" => app.ui_demo = true,
                     "games" => app.games_open = true,
-                    "project" => app.project_open = true,
-                    "log" => app.log_open = true,
+                    "project" | "build" => app.workspace = crate::settings::SdkWorkspace::BuildZone,
+                    "log" | "drawer" => app.drawer.open_tab(drawer::DrawerTab::OutputLog),
+                    "problems" => app.drawer.open_tab(drawer::DrawerTab::Problems),
+                    "diff" => app.drawer.open_tab(drawer::DrawerTab::ZoneDiff),
                     _ => {
                         if let Some(tab) = TabId::from_code(part) {
-                            app.tab = tab;
+                            app.set_active_tab(tab);
+                        } else if let Some(ws) = crate::settings::SdkWorkspace::from_code(part) {
+                            app.switch_workspace(ws);
                         }
                     }
                 }
@@ -675,7 +711,7 @@ impl App {
                 || (r.is_dir() && r.join(crate::project::PROJECT_FILE).is_file())
             {
                 app.open_project(&r);
-                app.project_open = true;
+                app.workspace = crate::settings::SdkWorkspace::BuildZone;
             } else if r.is_file() && r.extension().is_some_and(|e| e.eq_ignore_ascii_case("ff")) {
                 app.open_fastfile(r);
             } else if r.is_dir() {
@@ -774,9 +810,37 @@ impl App {
         self.root = Some(root.clone());
         self.models.set_root(&root);
         self.models.set_images(None);
-        self.tab = TabId::Maps;
+        self.set_active_tab(TabId::Maps);
         self.status = format!("Zone: {name} (fastfile mode — full-game scan skipped)");
         self.open_map(zone, name);
+    }
+
+    pub(super) fn set_active_tab(&mut self, tab: TabId) {
+        self.tab = tab;
+        self.workspace = crate::settings::SdkWorkspace::for_tab(tab);
+        match self.workspace {
+            crate::settings::SdkWorkspace::Library => self.library_mode = tab,
+            crate::settings::SdkWorkspace::FxAudio => self.fx_mode = tab,
+            crate::settings::SdkWorkspace::World
+            | crate::settings::SdkWorkspace::Weapons
+            | crate::settings::SdkWorkspace::BuildZone => {}
+        }
+    }
+
+    pub(super) fn switch_workspace(&mut self, ws: crate::settings::SdkWorkspace) {
+        self.workspace = ws;
+        let next_tab = match ws {
+            crate::settings::SdkWorkspace::Library => Some(self.library_mode),
+            crate::settings::SdkWorkspace::World => Some(TabId::Maps),
+            crate::settings::SdkWorkspace::Weapons => Some(TabId::Weapons),
+            crate::settings::SdkWorkspace::FxAudio => Some(self.fx_mode),
+            crate::settings::SdkWorkspace::BuildZone => None,
+        };
+        if let Some(t) = next_tab {
+            self.tab = t;
+            self.settings.last_tab = t;
+            self.save_settings();
+        }
     }
 
     fn loading_game_ui(&mut self, ui: &mut egui::Ui) {
@@ -1085,6 +1149,7 @@ impl App {
         self.poll_maps();
         self.poll_mapview();
         self.poll_map_textures();
+        self.poll_build_zone();
     }
 
     fn sync_texture(&mut self) {
@@ -1114,53 +1179,70 @@ impl App {
     // ---- UI ------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        const WORKSPACES: [(&str, crate::theme::Icon, &[TabId]); 5] = [
-            ("Assets", crate::theme::Icon::TabImages, &[TabId::Images, TabId::Materials]),
-            ("3D", crate::theme::Icon::TabModels, &[TabId::Models, TabId::Animations, TabId::Weapons]),
-            ("World", crate::theme::Icon::TabMaps, &[TabId::Maps]),
-            ("Audio & FX", crate::theme::Icon::TabSounds, &[TabId::Sounds, TabId::Effects]),
-            ("Data", crate::theme::Icon::TabData, &[TabId::Data]),
+        use crate::settings::SdkWorkspace;
+        const WS_ICONS: [(SdkWorkspace, crate::theme::Icon); 5] = [
+            (SdkWorkspace::Library, crate::theme::Icon::FolderOpen),
+            (SdkWorkspace::World, crate::theme::Icon::TabMaps),
+            (SdkWorkspace::Weapons, crate::theme::Icon::TabWeapons),
+            (SdkWorkspace::FxAudio, crate::theme::Icon::TabEffects),
+            (SdkWorkspace::BuildZone, crate::theme::Icon::Pack),
         ];
         ui.horizontal_wrapped(|ui| {
-            // 5 cohesive SDK workspaces
-            let mut active_modes: &[TabId] = &[];
-            for (ws_label, ws_icon, modes) in WORKSPACES {
-                let is_active = modes.contains(&self.tab);
-                if is_active {
-                    active_modes = modes;
-                }
-                let text = extras::icon_label_text(ws_icon, ws_label, &self.theme.icons);
-                if ui.selectable_label(is_active, text).clicked() && !is_active {
-                    self.tab = modes[0];
-                    self.settings.last_tab = modes[0];
-                    self.save_settings();
+            let mut switched: Option<SdkWorkspace> = None;
+            for (ws, ws_icon) in WS_ICONS {
+                let is_active = self.workspace == ws;
+                let text = extras::icon_label_text(ws_icon, ws.label(), &self.theme.icons);
+                if ui
+                    .selectable_label(is_active, text)
+                    .on_hover_text(format!("{} ({})", ws.label(), ws.shortcut_hint()))
+                    .clicked()
+                    && !is_active
+                {
+                    switched = Some(ws);
                 }
             }
-            // Sub-mode switcher when the active workspace groups multiple tabs
-            if active_modes.len() > 1 {
+            if let Some(ws) = switched {
+                self.switch_workspace(ws);
+            }
+
+            let modes = self.workspace.modes();
+            if modes.len() > 1 {
                 ui.separator();
-                for &mode in active_modes {
+                for &mode in modes {
                     let text = extras::icon_label_text(tab_icon(mode), mode.label(), &self.theme.icons);
                     if ui.selectable_label(self.tab == mode, text).clicked() && self.tab != mode {
-                        self.tab = mode;
+                        self.set_active_tab(mode);
                         self.settings.last_tab = mode;
                         self.save_settings();
                     }
                 }
             }
-            if self.tab == TabId::Images || (self.tab == TabId::Maps && self.mapview.active) {
+
+            let show_details = self.root.is_some() && self.workspace == SdkWorkspace::Library && self.tab == TabId::Images;
+            let show_zones = self.workspace == SdkWorkspace::World && self.mapview.active;
+            if show_details || show_zones {
                 ui.separator();
             }
-            if self.tab == TabId::Images && ui.selectable_label(self.settings.layout.details_open, "Details").on_hover_text("Show the details panel").clicked() {
+            if show_details
+                && ui
+                    .selectable_label(self.settings.layout.details_open, "Details")
+                    .on_hover_text("Toggle image inspector panel")
+                    .clicked()
+            {
                 self.settings.layout.details_open = !self.settings.layout.details_open;
                 self.save_settings();
             }
-            if self.tab == TabId::Maps && self.mapview.active && ui.selectable_label(self.settings.layout.map_zones_open, "Zones").on_hover_text("Show the zone list").clicked() {
+            if show_zones
+                && ui
+                    .selectable_label(self.settings.layout.map_zones_open, "Zones")
+                    .on_hover_text("Toggle map zones sidebar")
+                    .clicked()
+            {
                 self.settings.layout.map_zones_open = !self.settings.layout.map_zones_open;
                 self.save_settings();
             }
         });
-        if self.tab != TabId::Images {
+        if self.workspace != SdkWorkspace::Library || self.tab != TabId::Images {
             return;
         }
         let Some(cat) = self.catalog.clone() else { return };
@@ -1240,18 +1322,35 @@ impl App {
             ui.set_height(bar_h);
             // right side first: buttons, the engine, the folder
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(extras::icon_label_text(crate::theme::Icon::Log, "Log", &self.theme.icons)).on_hover_text("What the long jobs report").clicked() {
-                    self.log_open = true;
+                let (errs, warns) = self.problem_counts();
+                let drawer_label = if errs + warns > 0 {
+                    format!("Problems ({})", errs + warns)
+                } else {
+                    "Drawer".to_string()
+                };
+                if ui
+                    .small_button(extras::icon_label_text(crate::theme::Icon::Log, &drawer_label, &self.theme.icons))
+                    .on_hover_text("Toggle Problems / Port Queue / Zone Diff / Output Log drawer (Ctrl+`)")
+                    .clicked()
+                {
+                    if errs + warns > 0 && !self.drawer.open {
+                        self.drawer.open_tab(drawer::DrawerTab::Problems);
+                    } else {
+                        self.drawer.toggle();
+                    }
                 }
                 if ui.small_button(extras::icon_label_text(crate::theme::Icon::Games, "Games", &self.theme.icons)).on_hover_text("The folders you have opened and whether each is ready").clicked() {
                     self.games_open = true;
                 }
-                let proj_status = match self.project.label() {
-                    Some(name) => format!("Project: {name}"),
-                    None => "Project".to_string(),
-                };
-                if ui.small_button(extras::icon_label_text(crate::theme::Icon::Pack, &proj_status, &self.theme.icons)).on_hover_text("Manage the active Atlas SDK project workspace").clicked() {
-                    self.project_open = true;
+                if let Some(name) = self.project.label() {
+                    let proj_status = format!("Project: {name}");
+                    if ui
+                        .small_button(extras::icon_label_text(crate::theme::Icon::Pack, &proj_status, &self.theme.icons))
+                        .on_hover_text("Switch to Build & Zone SDK workspace (Ctrl+5)")
+                        .clicked()
+                    {
+                        self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
+                    }
                 }
                 if let Some(r) = &self.root {
                     match &self.scope {
@@ -1788,7 +1887,35 @@ impl App {
             }
             return;
         }
-        if !models_tab && matches!(self.scope, OpenScope::Game) {
+        if !models_tab && self.tab == TabId::Weapons && self.root.is_some() {
+            if let Some(want) = c.select.clone()
+                && self.weapons.selected.is_none()
+                && let Some(cat) = self.weapons.catalog.as_ref()
+                && let Some(idx) = cat
+                    .weapons
+                    .iter()
+                    .position(|w| w.name.eq_ignore_ascii_case(&want))
+                    .or_else(|| cat.weapons.iter().position(|w| w.name.to_ascii_lowercase().contains(&want.to_ascii_lowercase())))
+            {
+                self.weapons.select_weapon(idx);
+                if crate::config::env_var("WEAPON_ADS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+                    self.weapons.sim.ads_target = 1.0;
+                    self.weapons.sim.ads_blend = 1.0;
+                }
+                if let Ok(tab) = crate::config::env_var("WEAPON_TAB") {
+                    self.weapons.inspector_tab = match tab.to_ascii_lowercase().as_str() {
+                        "camo" => weapontab::WeaponInspectorTab::CamoStudio,
+                        "attrs" | "attributes" => weapontab::WeaponInspectorTab::Attributes,
+                        "parts" | "bones" => weapontab::WeaponInspectorTab::PartsBones,
+                        "recoil" | "sim" => weapontab::WeaponInspectorTab::RecoilSim,
+                        "export" | "port" => weapontab::WeaponInspectorTab::PortExport,
+                        _ => weapontab::WeaponInspectorTab::RigAnims,
+                    };
+                }
+                return;
+            }
+        }
+        if self.tab == TabId::Images && matches!(self.scope, OpenScope::Game) && self.root.is_some() {
             let Some(cat) = self.catalog.clone() else { return };
             if let (Some(name), None) = (c.select.clone(), self.selected) {
                 if let Some(i) = cat.entries.iter().position(|e| e.name == name) {
@@ -1803,7 +1930,10 @@ impl App {
         } else if self.tab == TabId::Animations {
             self.anims.is_busy()
         } else if self.tab == TabId::Weapons {
-            self.weapons.is_busy()
+            let waiting_sel = c.select.is_some()
+                && (self.weapons.selected.is_none()
+                    || (self.weapons.rig.is_none() && self.weapons.rig_error.is_none()));
+            self.weapons.is_busy() || waiting_sel
         } else if self.tab == TabId::Maps {
             self.scan.is_some() || self.mapview.is_busy()
         } else if self.tab == TabId::Data {
@@ -2021,21 +2151,21 @@ impl eframe::App for App {
                     match crate::project::Workspace::import_archive(&p, &dest, false) {
                         Ok(ws) => {
                             self.open_project(&ws.root);
-                            self.project_open = true;
+                            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                         }
                         Err(e) => self.toast(ToastKind::Error, format!("Import failed: {e:#}")),
                     }
                 }
             } else if p.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::project::PROJECT_FILE)) {
                 self.open_project(&p);
-                self.project_open = true;
+                self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
             } else if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ff")) {
                 self.open_fastfile(p);
             } else {
                 let dir = if p.is_dir() { p } else { p.parent().map(|d| d.to_path_buf()).unwrap_or(p) };
                 if dir.join(crate::project::PROJECT_FILE).is_file() {
                     self.open_project(&dir);
-                    self.project_open = true;
+                    self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                 } else {
                     self.open_root(dir);
                 }
@@ -2068,6 +2198,28 @@ impl eframe::App for App {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.palette.toggle();
         }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backtick)) {
+            self.drawer.toggle();
+        }
+        for (key, ws) in [
+            (egui::Key::Num1, crate::settings::SdkWorkspace::Library),
+            (egui::Key::Num2, crate::settings::SdkWorkspace::World),
+            (egui::Key::Num3, crate::settings::SdkWorkspace::Weapons),
+            (egui::Key::Num4, crate::settings::SdkWorkspace::FxAudio),
+            (egui::Key::Num5, crate::settings::SdkWorkspace::BuildZone),
+        ] {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
+                self.switch_workspace(ws);
+            }
+        }
+        if self.project_open {
+            self.project_open = false;
+            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
+        }
+        if self.log_open {
+            self.log_open = false;
+            self.drawer.open_tab(drawer::DrawerTab::OutputLog);
+        }
         self.palette_window(ui.ctx());
         if let Some((ok, m)) = self.convert.show(ui.ctx(), &self.theme.colors) {
             self.toast(if ok { ToastKind::Ok } else { ToastKind::Error }, m);
@@ -2076,8 +2228,6 @@ impl eframe::App for App {
         self.settings_window(ui.ctx());
         self.help_window(ui.ctx());
         self.games_window(ui.ctx());
-        self.project_window(ui.ctx());
-        self.log_window(ui.ctx());
 
         let layout = self.settings.layout.clone();
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
@@ -2088,11 +2238,25 @@ impl eframe::App for App {
         if layout.tab_strip == crate::settings::TabStrip::Bottom {
             egui::Panel::bottom("tabs").show(ui, |ui| self.top_bar(ui));
         }
-        if self.tab != TabId::Maps || !self.mapview.active {
+        if self.drawer.open {
+            let shown = egui::Panel::bottom("bottom_drawer")
+                .resizable(true)
+                .default_size(self.drawer.height)
+                .min_size(120.0)
+                .max_size(460.0)
+                .show(ui, |ui| fixed_panel_ui(ui, |ui| self.bottom_drawer_ui(ui)));
+            self.drawer.height = shown.response.rect.height().clamp(120.0, 460.0);
+        }
+        if self.workspace != crate::settings::SdkWorkspace::World || !self.mapview.active {
             self.mapview.release_cursor_lock(ui.ctx());
         }
+        if self.workspace != crate::settings::SdkWorkspace::Weapons {
+            self.weapons.release_cursor_lock(ui.ctx());
+        }
         let dragging = ui.input(|i| i.pointer.any_released());
-        if self.root.is_none() && self.project.workspace.is_none() {
+        if self.workspace == crate::settings::SdkWorkspace::BuildZone {
+            self.build_zone_ui(ui);
+        } else if self.root.is_none() && self.project.workspace.is_none() {
             egui::CentralPanel::default().show(ui, |ui| self.welcome_ui(ui));
         } else {
         match self.tab {

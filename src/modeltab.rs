@@ -46,8 +46,9 @@ enum TexState {
     Failed(String),
 }
 
-fn index_config_file() -> Option<std::path::PathBuf> {
-    crate::config::config_dir().map(|d| d.join("model_index.txt"))
+enum ZoneModelScanMsg {
+    Batch(Vec<ExtractedModel>),
+    Done(Result<usize, String>),
 }
 
 pub struct ModelTab {
@@ -95,8 +96,8 @@ pub struct ModelTab {
     export_message: Option<(bool, String)>,
     export_anims: String,
     export_rx: Option<std::sync::mpsc::Receiver<(bool, String)>>,
-    index_tx: Sender<Result<ModelIndex, String>>,
-    index_rx: Receiver<Result<ModelIndex, String>>,
+    index_tx: Sender<(u64, bool, Result<ModelIndex, String>)>,
+    index_rx: Receiver<(u64, bool, Result<ModelIndex, String>)>,
     images: Option<Arc<Catalog>>,
     surface_tex: Vec<SurfaceTextures>,
     use_normal: bool,
@@ -108,7 +109,7 @@ pub struct ModelTab {
     tex_rx: Receiver<(String, Result<TexImage, String>)>,
     zone_models: Vec<ExtractedModel>,
     zone_selected: Option<usize>,
-    zone_models_rx: Option<Receiver<Result<Vec<ExtractedModel>, String>>>,
+    zone_models_rx: Option<(u64, Receiver<ZoneModelScanMsg>)>,
     zone_models_progress: Arc<(AtomicUsize, AtomicUsize)>,
     jobs: Option<crate::app::jobs::JobBoard>,
 }
@@ -229,9 +230,11 @@ impl ModelTab {
         self.zone_models.clear();
         self.zone_selected = None;
         self.zone_models_rx = None;
+        self.index = None;
+        self.index_jobs = 0;
+        self.index_status.clear();
         for candidate in [
             crate::config::env_var_os("INDEX").map(std::path::PathBuf::from),
-            index_config_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| std::path::PathBuf::from(s.trim())),
             Some(root.join("atlas-model-index.tsv")),
             Some(root.join("codol-assets-model-index.tsv")),
         ]
@@ -243,39 +246,64 @@ impl ModelTab {
                 return;
             }
         }
-        if self.index.is_none() {
-            self.index_status = "No model index loaded: models are shown without textures.".into();
+        // Per-root cached CoDOL model export (isolated by canonical root hash; never leaks across games).
+        if crate::export::weapon::detect_game_kind(root) == Some(crate::export::weapon::GameKind::CoDol)
+            && let Some(cpath) = crate::zone_cache::cache_file("zone-models", root)
+            && cpath.is_file()
+        {
+            self.load_cached_index(cpath);
+            return;
         }
+        self.index_status = "No model index loaded: models are shown without textures.".into();
     }
 
-    /// Loads the model index (see the modelindex module) on a background thread.
-    pub fn load_index(&mut self, path: std::path::PathBuf) {
+    /// Loads the per-root `ModelExportCache` (`zone-models-<hash>.bin`) on a background thread.
+    fn load_cached_index(&mut self, cache_path: std::path::PathBuf) {
         self.index_jobs += 1;
-        self.index_status = format!("Reading {} ...", path.display());
-        if let Some(f) = index_config_file() {
-            if let Some(dir) = f.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(f, path.to_string_lossy().as_bytes());
-        }
+        self.index_status = "Loading cached model index…".into();
+        let scan_gen = self.generation;
         let (tx, ctx) = (self.index_tx.clone(), self.ctx.clone());
-        let job = self.jobs.as_ref().map(|j| j.start("Loading model index"));
+        let job = self.jobs.as_ref().map(|j| j.start("Loading cached model index"));
         std::thread::spawn(move || {
             let _job = job;
-            let _ = tx.send(ModelIndex::load(&path).map_err(|e| format!("{e:#}")));
+            let cache = crate::zone_cache::ModelExportCache::load(&cache_path);
+            let res = if cache.zones.is_empty() {
+                Err("cached model index is empty".into())
+            } else {
+                Ok(ModelIndex::parse(&cache.to_index_text()))
+            };
+            let _ = tx.send((scan_gen, true, res));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
         });
     }
 
-    /// Builds the model index by replaying the game's zones in-process, caches it and loads it.
+    /// Loads an explicit TSV model index (see the `modelindex` module) on a background thread.
+    pub fn load_index(&mut self, path: std::path::PathBuf) {
+        self.index_jobs += 1;
+        self.index_status = format!("Reading {} ...", path.display());
+        let scan_gen = self.generation;
+        let (tx, ctx) = (self.index_tx.clone(), self.ctx.clone());
+        let job = self.jobs.as_ref().map(|j| j.start("Loading model index"));
+        std::thread::spawn(move || {
+            let _job = job;
+            let _ = tx.send((scan_gen, true, ModelIndex::load(&path).map_err(|e| format!("{e:#}"))));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Builds the CoDOL model index by replaying the game's zones in parallel, caches it per-root in
+    /// `zone-models-<hash>.bin`, and loads it.
     pub fn build_index(&mut self) {
         let Some(root) = self.root.clone() else { return };
         self.index_jobs += 1;
         self.index_progress.0.store(0, std::sync::atomic::Ordering::Relaxed);
         self.index_progress.1.store(0, std::sync::atomic::Ordering::Relaxed);
         self.index_status = "Reading the game's zones ...".into();
+        let scan_gen = self.generation;
         let (tx, ctx, progress) = (self.index_tx.clone(), self.ctx.clone(), Arc::clone(&self.index_progress));
         let job = self.jobs.as_ref().map(|j| {
             let h = j.start("Building model index");
@@ -284,16 +312,17 @@ impl ModelTab {
         });
         std::thread::spawn(move || {
             let _job = job;
-            let result = crate::zone::export::build_index(&root, &progress).map_err(|e| format!("{e:#}")).map(|text| {
-                if let Some(f) = index_config_file() {
-                    let cache = f.with_file_name("model_index_cache.tsv");
-                    if std::fs::write(&cache, &text).is_ok() {
-                        let _ = std::fs::write(&f, cache.to_string_lossy().as_bytes());
-                    }
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let result = crate::zone::export::build_index_with(&root, &progress, &|partial_text| {
+                let _ = tx_p.send((scan_gen, false, Ok(ModelIndex::parse(&partial_text))));
+                if let Some(ctx) = &ctx_p {
+                    ctx.request_repaint();
                 }
-                ModelIndex::parse(&text)
-            });
-            let _ = tx.send(result);
+            })
+            .map_err(|e| format!("{e:#}"))
+            .map(|text| ModelIndex::parse(&text));
+            let _ = tx.send((scan_gen, true, result));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -332,12 +361,26 @@ impl ModelTab {
 
     /// Changes whenever the set `preview_models` returns does.
     pub fn preview_key(&self) -> usize {
-        self.index.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize) ^ self.zone_models.len().wrapping_mul(0x9E37_79B9)
+        let idx_ptr = self.index.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize);
+        let cat_ptr = self.catalog.as_ref().map_or(0, |c| (Arc::as_ptr(c) as usize).rotate_left(17));
+        let zm_sig = self.zone_models.len().wrapping_mul(0x9E37_79B9) ^ (self.zone_models.as_ptr() as usize).rotate_left(7);
+        idx_ptr ^ cat_ptr ^ zm_sig
+    }
+
+    /// True while the initial folder catalog or zone survey is still running.
+    pub fn is_surveying(&self) -> bool {
+        self.zones_rx.is_some() || self.catalog_rx.is_some()
+    }
+
+    /// True when this game stores models inside zones and supports zone-model scanning (including rescan).
+    pub fn supports_zone_model_scan(&self) -> bool {
+        self.catalog.is_none()
+            && self.root.as_deref().and_then(crate::export::weapon::detect_game_kind).is_some_and(|k| k != crate::export::weapon::GameKind::CoDol)
     }
 
     /// True when the game's models live in its zones and have not been scanned yet.
     pub fn can_scan_zone_models(&self) -> bool {
-        self.catalog.is_none() && self.zone_models.is_empty() && self.zone_models_rx.is_none() && self.root.as_deref().and_then(crate::export::weapon::detect_game_kind).is_some_and(|k| k != crate::export::weapon::GameKind::CoDol)
+        self.supports_zone_model_scan() && self.zone_models.is_empty() && self.zone_models_rx.is_none()
     }
 
     pub fn zone_scan_running(&self) -> bool {
@@ -353,8 +396,15 @@ impl ModelTab {
         self.scan_zone_models();
     }
 
+    /// True when this game supports building/rebuilding a CoDOL-style model index from zones.
+    pub fn supports_model_index(&self) -> bool {
+        self.root.is_some()
+            && (self.catalog.is_some()
+                || self.root.as_deref().and_then(crate::export::weapon::detect_game_kind) == Some(crate::export::weapon::GameKind::CoDol))
+    }
+
     pub fn can_build_index(&self) -> bool {
-        self.index.is_none() && self.index_jobs == 0 && self.root.is_some() && self.zones.total > 0
+        self.index.is_none() && self.index_jobs == 0 && self.supports_model_index() && self.zones.total > 0
     }
 
     pub fn index_building(&self) -> bool {
@@ -495,14 +545,22 @@ impl ModelTab {
     }
 
     pub fn select_by_name(&mut self, name: &str) -> bool {
-        let Some(cat) = self.catalog.clone() else { return false };
-        match cat.entries.iter().position(|e| e.name.eq_ignore_ascii_case(name)) {
-            Some(i) => {
-                self.select(i);
-                true
-            }
-            None => false,
+        if let Some(cat) = self.catalog.clone()
+            && let Some(i) = cat.entries.iter().position(|e| e.name.eq_ignore_ascii_case(name))
+        {
+            self.select(i);
+            return true;
         }
+        if let Some(i) = self
+            .zone_models
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(name))
+            .or_else(|| self.zone_models.iter().position(|m| m.name.to_ascii_lowercase().contains(&name.to_ascii_lowercase())))
+        {
+            self.select_zone_model(i);
+            return true;
+        }
+        false
     }
 
     fn scan_zone_models(&mut self) {
@@ -515,7 +573,11 @@ impl ModelTab {
         progress.1.store(0, Ordering::Relaxed);
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
-        self.zone_models_rx = Some(rx);
+        let scan_gen = self.generation;
+        self.zone_models_rx = Some((scan_gen, rx));
+        self.zone_models.clear();
+        self.zone_selected = None;
+        self.applied = None;
         let job = self.jobs.as_ref().map(|j| {
             let h = j.start("Loading zone models");
             h.bind_atomics(Arc::clone(&progress));
@@ -523,8 +585,16 @@ impl ModelTab {
         });
         std::thread::spawn(move || {
             let _job = job;
-            let res = crate::export::weapon::collect_zone_models(&root, Some(&progress)).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
+            let tx_b = tx.clone();
+            let ctx_b = ctx.clone();
+            let res = crate::export::weapon::collect_zone_models_with(&root, Some(&progress), &|batch| {
+                let _ = tx_b.send(ZoneModelScanMsg::Batch(batch));
+                if let Some(c) = &ctx_b {
+                    c.request_repaint();
+                }
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(ZoneModelScanMsg::Done(res));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -577,17 +647,53 @@ impl ModelTab {
     }
 
     fn poll(&mut self) {
-        if let Some(rx) = &self.zone_models_rx {
-            if let Ok(r) = rx.try_recv() {
-                self.zone_models_rx = None;
-                match r {
-                    Ok(list) => {
-                        self.index_status = format!("Zone models: {} models loaded", list.len());
-                        self.zone_models = list;
-                        self.applied = None;
+        if (self.zone_models_rx.is_some() || self.index_jobs > 0)
+            && let Some(ctx) = &self.ctx
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        if let Some((scan_gen, rx)) = &self.zone_models_rx {
+            let scan_gen = *scan_gen;
+            let mut finished = false;
+            let mut msgs = Vec::new();
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
                     }
-                    Err(e) => self.error = Some(e),
                 }
+            }
+            for msg in msgs {
+                match msg {
+                    ZoneModelScanMsg::Batch(batch) => {
+                        if scan_gen == self.generation {
+                            self.zone_models.extend(batch);
+                            self.index_status = format!("Zone models: {} loaded (scanning…)", self.zone_models.len());
+                            self.applied = None;
+                        }
+                    }
+                    ZoneModelScanMsg::Done(r) => {
+                        finished = true;
+                        if scan_gen == self.generation {
+                            match r {
+                                Ok(_) => {
+                                    let sel_name = self.zone_selected.and_then(|i| self.zone_models.get(i)).map(|m| m.name.clone());
+                                    self.zone_models.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                                    self.index_status = format!("Zone models: {} models loaded", self.zone_models.len());
+                                    self.zone_selected = sel_name.and_then(|n| self.zone_models.iter().position(|m| m.name == n));
+                                    self.applied = None;
+                                }
+                                Err(e) => self.error = Some(e),
+                            }
+                        }
+                    }
+                }
+            }
+            if finished {
+                self.zone_models_rx = None;
             }
         }
         if let Some(rx) = &self.zones_rx {
@@ -619,15 +725,32 @@ impl ModelTab {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        while let Ok(r) = self.index_rx.try_recv() {
-            self.index_jobs = self.index_jobs.saturating_sub(1);
-            match r {
-                Ok(idx) => {
-                    self.index_status = format!("Model index: {} models, {} materials from {} zones", idx.models.len(), idx.material_count(), idx.zones);
-                    self.index = Some(Arc::new(idx));
-                    self.resolve_surface_images();
+        loop {
+            match self.index_rx.try_recv() {
+                Ok((scan_gen, is_final, r)) => {
+                    if scan_gen == self.generation {
+                        if is_final {
+                            self.index_jobs = self.index_jobs.saturating_sub(1);
+                        }
+                        match r {
+                            Ok(idx) => {
+                                self.index_status = if is_final {
+                                    format!("Model index: {} models, {} materials from {} zones", idx.models.len(), idx.material_count(), idx.zones)
+                                } else {
+                                    format!("Preloaded {} common models ({} zones)…", idx.models.len(), idx.zones)
+                                };
+                                self.index = Some(Arc::new(idx));
+                                self.resolve_surface_images();
+                            }
+                            Err(e) => self.index_status = format!("Model index failed to load: {e}"),
+                        }
+                    }
                 }
-                Err(e) => self.index_status = format!("Model index failed to load: {e}"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.index_jobs = 0;
+                    break;
+                }
             }
         }
         while let Ok((name, r)) = self.tex_rx.try_recv() {
@@ -889,9 +1012,16 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
         self.ctx = Some(ui.ctx().clone());
         self.poll();
         if let Some(rx) = &self.export_rx {
-            if let Ok(m) = rx.try_recv() {
-                self.export_message = Some(m);
-                self.export_rx = None;
+            match rx.try_recv() {
+                Ok(m) => {
+                    self.export_message = Some(m);
+                    self.export_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.export_message = Some((false, "Model export worker ended unexpectedly.".into()));
+                    self.export_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         self.refilter();
@@ -963,9 +1093,17 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
             return;
         }
 
-        if ui.small_button("Rescan").clicked() {
-            self.scan_zone_models();
-        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.zone_models_rx.is_none(), egui::Button::new("Rescan").small()).clicked() {
+                self.scan_zone_models();
+            }
+            if self.zone_models_rx.is_some() {
+                let d = self.zone_models_progress.0.load(Ordering::Relaxed);
+                let t = self.zone_models_progress.1.load(Ordering::Relaxed);
+                ui.spinner();
+                ui.weak(if t > 0 { format!("Scanning zones {d}/{t}…") } else { "Scanning zones…".into() });
+            }
+        });
         crate::app::assetlist::controls(
             ui,
             crate::settings::TabId::Models,
@@ -1127,5 +1265,44 @@ The model index reads CoDOL QA 3.3.3.3 (v423) and 3.19 (v461) zones; others are 
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(16.0), crate::app::extras::col(self.colors.muted));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_rejects_stale_index_and_handles_disconnected_zone_scan() {
+        let mut mt = ModelTab::new();
+        mt.generation = 2;
+        mt.index_jobs = 1;
+        // Stale completion from generation 1 must be ignored.
+        let stale = ModelIndex::parse("zone\told.ff\t423\nmodel\tstale_m\t1\t1\t1\n");
+        let _ = mt.index_tx.send((1, true, Ok(stale)));
+        // Disconnected zone_models_rx must clear zone_scan_running().
+        let (tx, rx) = channel::<ZoneModelScanMsg>();
+        drop(tx);
+        mt.zone_models_rx = Some((2, rx));
+        mt.poll();
+        assert!(mt.index.is_none(), "stale generation index must not overwrite current state");
+        assert_eq!(mt.index_jobs, 1, "stale generation must not decrement current index_jobs");
+        assert!(!mt.zone_scan_running(), "disconnected channel must clear zone_scan_running");
+
+        // Fresh completion for generation 2 must be accepted.
+        let fresh = ModelIndex::parse("zone\tnew.ff\t423\nmodel\tfresh_m\t1\t1\t1\n");
+        let _ = mt.index_tx.send((2, true, Ok(fresh)));
+        mt.poll();
+        assert_eq!(mt.index.as_ref().map(|i| i.models.len()), Some(1));
+        assert_eq!(mt.index_jobs, 0);
+    }
+
+    #[test]
+    fn supports_model_index_is_false_for_non_codol_even_with_zones() {
+        let mut mt = ModelTab::new();
+        mt.root = Some(std::path::PathBuf::from("nonexistent_non_codol_root"));
+        mt.zones.total = 42;
+        assert!(!mt.supports_model_index());
+        assert!(!mt.can_build_index());
     }
 }

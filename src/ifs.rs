@@ -51,16 +51,23 @@ fn name_crc(base: &str) -> u32 {
     !v
 }
 
-/// AES in counter mode with the counter incremented as a big-endian 128-bit integer.
-fn ctr_be(cipher: &Aes192, iv: [u8; 16], data: &[u8]) -> Vec<u8> {
+/// AES in counter mode with the counter incremented as a big-endian 128-bit integer (in-place XOR).
+fn ctr_be_in_place(cipher: &Aes192, iv: [u8; 16], buf: &mut [u8]) {
     let mut counter = u128::from_be_bytes(iv);
-    let mut out = Vec::with_capacity(data.len());
-    for chunk in data.chunks(16) {
+    for chunk in buf.chunks_mut(16) {
         let mut block = Block::<Aes192>::from(counter.to_be_bytes());
         cipher.encrypt_block(&mut block);
-        out.extend(chunk.iter().zip(block.iter()).map(|(a, b)| a ^ b));
+        for (dst, &ks) in chunk.iter_mut().zip(block.iter()) {
+            *dst ^= ks;
+        }
         counter = counter.wrapping_add(1);
     }
+}
+
+/// AES in counter mode with the counter incremented as a big-endian 128-bit integer.
+fn ctr_be(cipher: &Aes192, iv: [u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    ctr_be_in_place(cipher, iv, &mut out);
     out
 }
 
@@ -105,33 +112,26 @@ impl LooseKey {
         exes.iter().find_map(|p| LooseKey::from_exe(p).ok())
     }
 
-    fn chunks(&self, base: &str, stored: &[u8]) -> Result<Vec<Vec<u8>>> {
+    /// Removes the protection layer from a loose file as the archive hands it out. `base` is the file's name without folders.
+    pub fn decode(&self, base: &str, stored: &[u8]) -> Result<Vec<u8>> {
         if stored.len() < 8 {
             bail!("{base}: too short for a protected file");
         }
         let (body, trailer) = stored.split_at(stored.len() - 4);
         let trailer = u32::from_le_bytes(trailer.try_into().unwrap());
         let crc = name_crc(base);
-        Ok(body
-            .chunks(0x8000)
-            .enumerate()
-            .map(|(i, c)| {
-                let mut iv = [0u8; 16];
-                for (k, v) in [crc, trailer, (i * 0x8000) as u32, c.len() as u32]
-                    .into_iter()
-                    .enumerate()
-                {
-                    iv[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                ctr_be(&self.cipher, iv, c)
-            })
-            .collect())
-    }
-
-    /// Removes the protection layer from a loose file as the archive hands it out. `base` is the file's name without folders.
-    pub fn decode(&self, base: &str, stored: &[u8]) -> Result<Vec<u8>> {
-        let plain: Vec<u8> = self.chunks(base, stored)?.concat();
-        let mut out = Vec::new();
+        let mut plain = body.to_vec();
+        for (i, chunk) in plain.chunks_mut(0x8000).enumerate() {
+            let mut iv = [0u8; 16];
+            for (k, v) in [crc, trailer, (i * 0x8000) as u32, chunk.len() as u32]
+                .into_iter()
+                .enumerate()
+            {
+                iv[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            ctr_be_in_place(&self.cipher, iv, chunk);
+        }
+        let mut out = Vec::with_capacity(plain.len().saturating_mul(2));
         flate2::read::ZlibDecoder::new(&plain[..])
             .read_to_end(&mut out)
             .with_context(|| format!("{base}: inflating"))?;
@@ -923,22 +923,45 @@ impl IfsStore {
         self.image_index().get(stem).cloned()
     }
 
-    /// Decodes a named `.iwi` image directly from its `.ifs` archive without scanning the whole 80,000-image catalogue.
-    pub fn tex_image(&self, name: &str) -> Result<crate::modeltex::TexImage> {
+    /// Reads the raw stored bytes of a named `.iwi` image from its `.ifs` archive (IPC only; no CPU decryption/wavelet decode).
+    pub fn read_stored_image(&self, name: &str) -> Result<(usize, String, Vec<u8>)> {
         if self.key.is_none() {
             bail!("no client key available to decrypt IFS loose images");
         }
         let (archive, member) = self
             .resolve_image(name)
             .with_context(|| format!("image {name:?} is not in the IFS archives"))?;
-        let data = self.read(archive, &member)?;
-        if data.len() >= 4 {
+        let stored = self.read_stored(archive, &member)?;
+        Ok((archive, member, stored))
+    }
+
+    /// Decrypts, inflates, and decodes raw stored `.iwi` bytes previously fetched by [`Self::read_stored_image`].
+    /// Lock-free on the IFS helper so multiple worker threads can decode in parallel.
+    pub fn decode_stored_image(
+        &self,
+        name: &str,
+        archive: usize,
+        member: &str,
+        stored: &[u8],
+    ) -> Result<crate::modeltex::TexImage> {
+        let data = match (&self.key, is_loose(member)) {
+            (Some(k), true) => k.decode(base_name(member), stored)?,
+            _ => stored.to_vec(),
+        };
+        if data.len() >= 4
+            && let Ok(mut hc) = self.head_cache.try_lock()
+        {
             let hkey = format!("{archive}|{member}");
-            let mut hc = self.head_cache.lock().unwrap();
             hc.entry(hkey)
                 .or_insert_with(|| data[..HEAD_BYTES.min(data.len())].to_vec());
         }
         crate::modeltex::decode_iwi_bytes(name, &data)
+    }
+
+    /// Decodes a named `.iwi` image directly from its `.ifs` archive without scanning the whole 80,000-image catalogue.
+    pub fn tex_image(&self, name: &str) -> Result<crate::modeltex::TexImage> {
+        let (archive, member, stored) = self.read_stored_image(name)?;
+        self.decode_stored_image(name, archive, &member, &stored)
     }
 
     /// Image providers (`main\images`, `hires\images`) for the browser's catalogue.

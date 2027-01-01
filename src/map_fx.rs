@@ -213,7 +213,7 @@ fn resolve_effect_name(
         .map(|e| e.name.clone())
 }
 
-fn collect_map_rawfiles(
+pub(crate) fn collect_map_rawfiles(
     map_zone_path: &Path,
     root: &Path,
     peek: &fastfile::Peek,
@@ -378,13 +378,15 @@ pub fn parse_createfx_placements(script: &str, out: &mut Vec<(String, [f32; 3], 
             continue;
         }
         let lower = line.to_ascii_lowercase();
+        let is_exploder = lower.contains("createexploder");
+        let is_sound = lower.contains("createsound") || lower.contains("createloopsound");
         if lower.contains("createoneshoteffect")
             || lower.contains("createloopeffect")
-            || lower.contains("createexploder")
-            || lower.contains("createsound")
+            || is_exploder
+            || is_sound
         {
             flush(&mut cur_fxid, &mut cur_origin, &mut cur_angles, out);
-            if !lower.contains("createsound") {
+            if !is_exploder && !is_sound {
                 cur_fxid = first_quoted(line);
             }
             continue;

@@ -25,12 +25,12 @@ impl PaletteState {
 
 #[derive(Clone)]
 enum PaletteAction {
+    SwitchWorkspace(crate::settings::SdkWorkspace),
     SwitchTab(TabId),
     NewProject,
     OpenProject,
     ExportProject,
     ImportProject,
-    ShowProjectWindow,
     CheckProject,
     BuildAll,
     CloseProject,
@@ -39,7 +39,7 @@ enum PaletteAction {
     OpenConvert,
     OpenIwd,
     OpenGames,
-    OpenLog,
+    ToggleDrawer,
     OpenSettings,
     OpenHelp,
     ToggleDetails,
@@ -84,18 +84,18 @@ impl App {
             .is_some_and(|ws| !ws.project.targets.is_empty());
 
         let mut items: Vec<PaletteItem> = vec![
-            PaletteItem { group: "Workspace", label: "Assets: Images".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Images) },
-            PaletteItem { group: "Workspace", label: "Assets: Materials".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Materials) },
-            PaletteItem { group: "Workspace", label: "3D: Models".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Models) },
-            PaletteItem { group: "Workspace", label: "3D: Animations".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Animations) },
-            PaletteItem { group: "Workspace", label: "3D: Weapons".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Weapons) },
-            PaletteItem { group: "Workspace", label: "World: Maps".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Maps) },
-            PaletteItem { group: "Workspace", label: "Audio & FX: Sounds".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Sounds) },
-            PaletteItem { group: "Workspace", label: "Audio & FX: Effects".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Effects) },
-            PaletteItem { group: "Workspace", label: "Data".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Data) },
+            PaletteItem { group: "Workspace", label: "1. Library: Images".into(), shortcut: "Ctrl+1", action: PaletteAction::SwitchTab(TabId::Images) },
+            PaletteItem { group: "Workspace", label: "1. Library: Materials".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Materials) },
+            PaletteItem { group: "Workspace", label: "1. Library: Models".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Models) },
+            PaletteItem { group: "Workspace", label: "1. Library: Animations".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Animations) },
+            PaletteItem { group: "Workspace", label: "1. Library: Scripts & Tables".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Data) },
+            PaletteItem { group: "Workspace", label: "2. World: Map Editor & Porter".into(), shortcut: "Ctrl+2", action: PaletteAction::SwitchWorkspace(crate::settings::SdkWorkspace::World) },
+            PaletteItem { group: "Workspace", label: "3. Weapons: Viewmodel & Rig Studio".into(), shortcut: "Ctrl+3", action: PaletteAction::SwitchWorkspace(crate::settings::SdkWorkspace::Weapons) },
+            PaletteItem { group: "Workspace", label: "4. FX & Audio: Effects Stage".into(), shortcut: "Ctrl+4", action: PaletteAction::SwitchTab(TabId::Effects) },
+            PaletteItem { group: "Workspace", label: "4. FX & Audio: Sounds & Aliases".into(), shortcut: "", action: PaletteAction::SwitchTab(TabId::Sounds) },
+            PaletteItem { group: "Workspace", label: "5. Build & Zone: Linker, Unlinker & Porter".into(), shortcut: "Ctrl+5", action: PaletteAction::SwitchWorkspace(crate::settings::SdkWorkspace::BuildZone) },
             PaletteItem { group: "Project", label: "New Project…".into(), shortcut: "", action: PaletteAction::NewProject },
             PaletteItem { group: "Project", label: "Open Project…".into(), shortcut: "", action: PaletteAction::OpenProject },
-            PaletteItem { group: "Project", label: "Open Project Workspace Window".into(), shortcut: "", action: PaletteAction::ShowProjectWindow },
             PaletteItem { group: "Project", label: "Import Project Archive…".into(), shortcut: "", action: PaletteAction::ImportProject },
         ];
         if has_project {
@@ -115,7 +115,7 @@ impl App {
         items.push(PaletteItem { group: "View", label: "Toggle Details Panel".into(), shortcut: "", action: PaletteAction::ToggleDetails });
         items.push(PaletteItem { group: "View", label: "Toggle Map Zones Panel".into(), shortcut: "", action: PaletteAction::ToggleZones });
         items.push(PaletteItem { group: "View", label: "Open Games Window".into(), shortcut: "", action: PaletteAction::OpenGames });
-        items.push(PaletteItem { group: "View", label: "Open Log Window".into(), shortcut: "", action: PaletteAction::OpenLog });
+        items.push(PaletteItem { group: "View", label: "Toggle Bottom Drawer (Problems / Log / Diff)".into(), shortcut: "Ctrl+`", action: PaletteAction::ToggleDrawer });
         items.push(PaletteItem { group: "Edit", label: "Settings…".into(), shortcut: "Ctrl+,", action: PaletteAction::OpenSettings });
         items.push(PaletteItem { group: "Help", label: "Keyboard Shortcuts".into(), shortcut: "F1", action: PaletteAction::OpenHelp });
         for (code, label) in available_themes() {
@@ -222,19 +222,20 @@ impl App {
         }
         let Some(action) = run else { return };
         match action {
+            PaletteAction::SwitchWorkspace(ws) => self.switch_workspace(ws),
             PaletteAction::SwitchTab(tab) => {
-                self.tab = tab;
+                self.set_active_tab(tab);
                 self.settings.last_tab = tab;
                 self.save_settings();
             }
             PaletteAction::NewProject => {
-                self.project_open = true;
+                self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                 self.project.open_new_form(self.root.clone());
             }
             PaletteAction::OpenProject => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Open Atlas project folder").pick_folder() {
                     self.open_project(&dir);
-                    self.project_open = true;
+                    self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                 }
             }
             PaletteAction::ExportProject => {
@@ -268,19 +269,18 @@ impl App {
                     match crate::project::Workspace::import_archive(&arc, &dest, false) {
                         Ok(ws) => {
                             self.open_project(&ws.root);
-                            self.project_open = true;
+                            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                         }
                         Err(e) => self.toast(ToastKind::Error, format!("Import failed: {e:#}")),
                     }
                 }
             }
-            PaletteAction::ShowProjectWindow => self.project_open = true,
             PaletteAction::CheckProject => {
-                self.project_open = true;
+                self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                 self.validate_active_project();
             }
             PaletteAction::BuildAll => {
-                self.project_open = true;
+                self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                 self.build_all_project_targets();
             }
             PaletteAction::CloseProject => self.close_project(),
@@ -297,7 +297,7 @@ impl App {
             PaletteAction::OpenConvert => self.convert.open = true,
             PaletteAction::OpenIwd => self.iwd.open = true,
             PaletteAction::OpenGames => self.games_open = true,
-            PaletteAction::OpenLog => self.log_open = true,
+            PaletteAction::ToggleDrawer => self.drawer.toggle(),
             PaletteAction::OpenSettings => self.settings_open = true,
             PaletteAction::OpenHelp => self.help_open = true,
             PaletteAction::ToggleDetails => {

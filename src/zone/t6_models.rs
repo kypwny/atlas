@@ -463,24 +463,18 @@ fn read_material(v: &View<'_, '_>, o: &Offsets, hdr: u32, images: &HashMap<u32, 
         if let Some((slot, idx)) = picked {
             let at = sb_table + idx as u32 * sb_stride;
             if let (Some(b0), Some(b1)) = (v.u32(at), v.u32(at + 4)) {
-                let alpha_test = if (b0 >> 11) & 1 != 0 {
+                // In T6 (BO2), slots 4/5/6 are lit and slots 2/3 are unlit/emissive (unlike IW4 where 4 is emissive).
+                let canonical_tech = if slot == 2 || slot == 3 { 4u8 } else { 0u8 };
+                let mut st = MaterialState::from_packed_words(sort_key, b0, b1, canonical_tech);
+                st.depth_test = true;
+                st.alpha_test = if (b0 >> 11) & 1 != 0 {
                     0
                 } else if (b0 >> 12) & 1 != 0 {
                     3
                 } else {
                     1
                 };
-                m.state = Some(MaterialState {
-                    sort_key,
-                    src: (b0 & 15) as u8,
-                    dst: ((b0 >> 4) & 15) as u8,
-                    op: ((b0 >> 8) & 7) as u8,
-                    alpha_test,
-                    cull: ((b0 >> 14) & 3) as u8,
-                    depth_write: (b1 & 1) != 0,
-                    polygon_offset: ((b1 >> 4) & 3) != 0,
-                    technique: slot as u8,
-                });
+                m.state = Some(st);
             }
         }
     }

@@ -49,7 +49,7 @@ pub fn batches(list: &DrawList, right: Vec3, up: Vec3) -> Vec<FxBatch> {
             }
         }
         // additive (source alpha, one)
-        let state = crate::modelindex::MaterialState { sort_key: 48, src: 5, dst: 2, op: 1, alpha_test: 0, cull: 1, depth_write: false, polygon_offset: false, technique: 0 };
+        let state = crate::modelindex::MaterialState { sort_key: 48, src: 5, dst: 2, op: 1, cull: 1, depth_write: false, technique: 0, ..Default::default() };
         out.push(FxBatch { texture: None, state: Some(state), vertices });
     }
     out

@@ -31,8 +31,8 @@ const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
 const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
 const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
 const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+const DXGI_FORMAT_D32_FLOAT: u32 = 40;
 const DXGI_FORMAT_R32_UINT: u32 = 42;
-const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45;
 
 const D3D11_USAGE_DEFAULT: u32 = 0;
 const D3D11_USAGE_IMMUTABLE: u32 = 1;
@@ -54,14 +54,16 @@ const D3D11_MAP_WRITE_DISCARD: u32 = 4;
 const D3D11_PRIMITIVE_TOPOLOGY_LINELIST: u32 = 2;
 const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
 
+const D3D11_FILL_WIREFRAME: u32 = 2;
 const D3D11_FILL_SOLID: u32 = 3;
 const D3D11_CULL_NONE: u32 = 1;
 const D3D11_CULL_FRONT: u32 = 2;
 const D3D11_CULL_BACK: u32 = 3;
 
-const D3D11_COMPARISON_LESS_EQUAL: u32 = 4;
+const D3D11_COMPARISON_GREATER_EQUAL: u32 = 7;
 const D3D11_COMPARISON_ALWAYS: u32 = 8;
 
+const D3D11_FILTER_MIN_MAG_MIP_LINEAR: u32 = 0x15;
 const D3D11_FILTER_ANISOTROPIC: u32 = 0x55;
 const D3D11_TEXTURE_ADDRESS_WRAP: u32 = 1;
 const D3D11_TEXTURE_ADDRESS_CLAMP: u32 = 3;
@@ -279,7 +281,6 @@ struct D3d11Tex {
 struct D3d11Scene {
     vbs: Vec<ComPtr>,
     ib: ComPtr,
-    edge_ib: ComPtr,
     draws: Vec<D3dSurfaceDraw>,
     _retail_shaders: Vec<Option<(ComPtr, ComPtr)>>,
 }
@@ -306,7 +307,7 @@ pub struct D3d11Renderer {
     white: D3d11Tex,
     flat_normal: D3d11Tex,
     black: D3d11Tex,
-    rs_cache: HashMap<(u32, u32, bool), ComPtr>,
+    rs_cache: HashMap<(u32, u32, u8), ComPtr>,
     bs_cache: HashMap<(bool, u8, u8, u8), ComPtr>,
     ds_sky: ComPtr,
     ds_opaque: ComPtr,
@@ -329,9 +330,11 @@ pub struct D3d11Renderer {
     ctx: ComPtr,
     dev: ComPtr,
     _lib: libloading::Library,
+    _dxgi_lib: Option<libloading::Library>,
     driver_label: &'static str,
     tex_bytes: u64,
     rgba_frame: Vec<u8>,
+    quality: crate::render_scene::RenderQuality,
     start_time: std::time::Instant,
     pub last_draw_calls: usize,
     pub last_culled_draws: usize,
@@ -345,26 +348,40 @@ unsafe impl Sync for D3d11Renderer {}
 
 fn candidate_d3d11_libs() -> Vec<(PathBuf, &'static str)> {
     let mut out = Vec::new();
+    let prefer_native = std::env::var("ATLAS_NATIVE_D3D").is_ok_and(|v| v == "1");
     if let Some(custom) = std::env::var_os("ATLAS_DXVK_PATH").map(PathBuf::from) {
         if custom.is_file() {
-            out.push((custom, "Direct3D 11 (DXVK)"));
+            out.push((custom, "Direct3D 11"));
         } else if custom.is_dir() {
             for name in ["libdxvk_d3d11.so", "libdxvk_d3d11.so.0", "dxvk_d3d11.dll", "d3d11.dll"] {
-                out.push((custom.join(name), "Direct3D 11 (DXVK)"));
+                out.push((custom.join(name), "Direct3D 11"));
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for name in ["libdxvk_d3d11.so", "libdxvk_d3d11.so.0", "dxvk_d3d11.dll"] {
-            out.push((dir.join(name), "Direct3D 11 (DXVK)"));
+    if !prefer_native {
+        for dir in crate::d3d9::bundled_dxvk_dirs() {
+            let is_dedicated_dxvk_dir = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("dxvk"));
+            for name in ["libdxvk_d3d11.so", "libdxvk_d3d11.so.0", "dxvk_d3d11.dll"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    out.push((candidate, "Direct3D 11"));
+                }
+            }
+            if is_dedicated_dxvk_dir {
+                let dll = dir.join("d3d11.dll");
+                if dll.is_file() {
+                    out.push((dll, "Direct3D 11"));
+                }
+            }
         }
     }
     #[cfg(target_os = "windows")]
     {
-        out.push((PathBuf::from("d3d11.dll"), "Direct3D 11 (Native)"));
-        out.push((PathBuf::from("dxvk_d3d11.dll"), "Direct3D 11 (DXVK)"));
+        let force_dxvk = std::env::var("ATLAS_FORCE_DXVK").is_ok_and(|v| v == "1");
+        if !force_dxvk {
+            out.push((PathBuf::from("d3d11.dll"), "Direct3D 11"));
+        }
+        out.push((PathBuf::from("dxvk_d3d11.dll"), "Direct3D 11"));
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -377,7 +394,7 @@ fn candidate_d3d11_libs() -> Vec<(PathBuf, &'static str)> {
             "/usr/lib/x86_64-linux-gnu/libdxvk_d3d11.so",
             "/usr/lib/x86_64-linux-gnu/libdxvk_d3d11.so.0",
         ] {
-            out.push((PathBuf::from(path), "Direct3D 11 (DXVK -> Vulkan)"));
+            out.push((PathBuf::from(path), "Direct3D 11"));
         }
     }
     out
@@ -388,18 +405,26 @@ impl D3d11Renderer {
         let mut last_err = String::from("no Direct3D 11 or DXVK library candidates found");
         let mut loaded = None;
         for (path, label) in candidate_d3d11_libs() {
+            let sibling_dxgi = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("dxgi.dll"))
+                .filter(|p| p.is_file());
+            // SAFETY: Preloading sibling DXVK `dxgi.dll` (when present in a dedicated `dxvk/` bundle folder)
+            // ensures DXVK's `d3d11.dll` binds to DXVK DXGI rather than `System32\dxgi.dll`.
+            let dxgi_guard = sibling_dxgi.and_then(|dxgi| unsafe { libloading::Library::new(dxgi).ok() });
             // SAFETY: Loading native `d3d11.dll` or `libdxvk_d3d11.so` shared library.
             match unsafe { libloading::Library::new(&path) } {
                 Ok(lib) => {
-                    loaded = Some((lib, label));
+                    loaded = Some((lib, dxgi_guard, label));
                     break;
                 }
                 Err(e) => last_err = format!("{}: {e}", path.display()),
             }
         }
-        let Some((lib, driver_label)) = loaded else {
+        let Some((lib, dxgi_lib, driver_label)) = loaded else {
             bail!(
-                "Direct3D 11 / DXVK runtime unavailable ({last_err}); install dxvk-native (libdxvk_d3d11.so) on Linux or use wgpu"
+                "Direct3D 11 / DXVK runtime unavailable ({last_err}); place DXVK in dxvk/ or use wgpu"
             );
         };
 
@@ -441,15 +466,16 @@ impl D3d11Renderer {
             bytemuck::cast_slice(&sky_quad),
         )?;
 
+        let quality = crate::render_scene::RenderQuality::default();
         let samplers = [
-            dev11_create_sampler(&dev, false, false)?,
-            dev11_create_sampler(&dev, true, false)?,
-            dev11_create_sampler(&dev, false, true)?,
-            dev11_create_sampler(&dev, true, true)?,
+            dev11_create_sampler(&dev, false, false, quality.picmip, quality.tex_lod_bias, u32::from(quality.anisotropy))?,
+            dev11_create_sampler(&dev, true, false, quality.picmip, quality.tex_lod_bias, u32::from(quality.anisotropy))?,
+            dev11_create_sampler(&dev, false, true, quality.picmip, quality.tex_lod_bias, u32::from(quality.anisotropy))?,
+            dev11_create_sampler(&dev, true, true, quality.picmip, quality.tex_lod_bias, u32::from(quality.anisotropy))?,
         ];
         let ds_sky = dev11_create_ds_state(&dev, false, false, D3D11_COMPARISON_ALWAYS)?;
-        let ds_opaque = dev11_create_ds_state(&dev, true, true, D3D11_COMPARISON_LESS_EQUAL)?;
-        let ds_no_write = dev11_create_ds_state(&dev, true, false, D3D11_COMPARISON_LESS_EQUAL)?;
+        let ds_opaque = dev11_create_ds_state(&dev, true, true, D3D11_COMPARISON_GREATER_EQUAL)?;
+        let ds_no_write = dev11_create_ds_state(&dev, true, false, D3D11_COMPARISON_GREATER_EQUAL)?;
         let ds_always = dev11_create_ds_state(&dev, true, false, D3D11_COMPARISON_ALWAYS)?;
 
         let white = create_solid_tex11(&dev, [255, 255, 255, 255])?;
@@ -464,6 +490,7 @@ impl D3d11Renderer {
 
         Ok(Self {
             _lib: lib,
+            _dxgi_lib: dxgi_lib,
             dev,
             ctx,
             driver_label,
@@ -496,11 +523,32 @@ impl D3d11Renderer {
             scene: None,
             target: None,
             rgba_frame: Vec::new(),
+            quality,
             start_time: std::time::Instant::now(),
             last_draw_calls: 0,
             last_culled_draws: 0,
             retail_compiled_count: 0,
         })
+    }
+
+    pub fn set_quality(&mut self, quality: crate::render_scene::RenderQuality) {
+        let sampler_changed = self.quality.picmip != quality.picmip
+            || (self.quality.tex_lod_bias - quality.tex_lod_bias).abs() > 1e-4
+            || self.quality.anisotropy != quality.anisotropy;
+        self.quality = quality;
+        if sampler_changed {
+            let p = quality.picmip;
+            let b = quality.tex_lod_bias;
+            let a = u32::from(quality.anisotropy);
+            if let (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) = (
+                dev11_create_sampler(&self.dev, false, false, p, b, a),
+                dev11_create_sampler(&self.dev, true, false, p, b, a),
+                dev11_create_sampler(&self.dev, false, true, p, b, a),
+                dev11_create_sampler(&self.dev, true, true, p, b, a),
+            ) {
+                self.samplers = [s0, s1, s2, s3];
+            }
+        }
     }
 
     #[must_use]
@@ -526,6 +574,10 @@ impl D3d11Renderer {
     #[must_use]
     pub const fn texture_memory_bytes(&self) -> u64 {
         self.tex_bytes
+    }
+
+    pub fn has_texture(&self, name: &str) -> bool {
+        self.textures.contains_key(&name.to_ascii_lowercase())
     }
 
     pub fn clear_textures(&mut self) {
@@ -569,13 +621,6 @@ impl D3d11Renderer {
         ) else {
             return;
         };
-        let Ok(edge_ib) = dev11_create_immutable_buf(
-            &self.dev,
-            D3D11_BIND_INDEX_BUFFER,
-            bytemuck::cast_slice(&prep.edges),
-        ) else {
-            return;
-        };
 
         // Pre-compile any retail DXBC (`vs_4_0`/`ps_4_0`/`vs_5_0`/`ps_5_0`) shaders directly on the D3D11/DXVK device.
         let mut retail_compiled = 0usize;
@@ -593,7 +638,6 @@ impl D3d11Renderer {
         self.scene = Some(D3d11Scene {
             vbs,
             ib,
-            edge_ib,
             draws: prep.draws.clone(),
             _retail_shaders: retail_shaders,
         });
@@ -613,6 +657,7 @@ impl D3d11Renderer {
         features: u32,
         atmosphere: Option<Atmosphere>,
         studio_sky: Option<([f32; 3], [f32; 3])>,
+        vision: &crate::vision::VisionSettings,
         viewport_bg: [u8; 3],
         extras: &WorldSceneExtras,
         grid_lines: &[D3dLineVertex],
@@ -646,10 +691,12 @@ impl D3d11Renderer {
             features,
             atmosphere,
             studio_sky,
+            vision,
             self.start_time.elapsed().as_secs_f32(),
         );
         let active_lights = populate_dynamic_lights(&extras.analytical_lights, eye, &mut globals);
         globals.feat_counts[2] = active_lights as f32;
+        globals.feat_counts[3] = self.quality.lightmap_strength;
         ctx11_update_cb(&self.ctx, &self.cb_globals, bytemuck::bytes_of(&globals))?;
 
         ctx11_set_rt(&self.ctx, rtv_ptr, dsv_ptr);
@@ -668,7 +715,7 @@ impl D3d11Renderer {
 
         // 1. Sky dome pass
         if (atmosphere.is_some() && shading == Shading::Textured) || studio_sky.is_some() {
-            let rs = self.get_rs(D3D11_FILL_SOLID, D3D11_CULL_NONE, false)?;
+            let rs = self.get_rs(D3D11_FILL_SOLID, D3D11_CULL_NONE, 0)?;
             let bs = self.get_bs(false, 2, 1, 1)?;
             ctx11_set_rs(&self.ctx, rs);
             ctx11_set_bs(&self.ctx, bs);
@@ -682,17 +729,7 @@ impl D3d11Renderer {
             draws_submitted += 1;
         }
 
-        // 2. Reference ground grid
-        if !grid_lines.is_empty() {
-            draws_submitted += self.draw_unlit11(
-                grid_lines,
-                D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-                false,
-                &globals,
-            )?;
-        }
-
-        // 3. World & Static Model Surfaces
+        // 2. World & Static Model Surfaces
         let frustum = Frustum::from_view_proj(vp);
         // Bind clamp sampler at s1 for lightmaps
         ctx11_set_sampler(&self.ctx, 1, self.samplers[3].as_ptr());
@@ -703,7 +740,7 @@ impl D3d11Renderer {
                 let Some(scene) = self.scene.as_ref() else {
                     bail!("missing scene");
                 };
-                let mut p: Vec<(usize, bool, u8)> = Vec::with_capacity(scene.draws.len());
+                let mut p: Vec<(usize, u8, u8)> = Vec::with_capacity(scene.draws.len());
                 for (i, d) in scene.draws.iter().enumerate() {
                     if !(visible.get(i).copied().unwrap_or(true) && d.index_count >= 3) {
                         continue;
@@ -712,10 +749,12 @@ impl D3d11Renderer {
                         culled += 1;
                         continue;
                     }
-                    let blended = shading == Shading::Textured
-                        && (d.is_water || d.state.is_some_and(|st| st.blended()));
-                    let sk = d.state.map_or(0, |st| st.sort_key);
-                    p.push((i, blended, sk));
+                    let (pass_bucket, sk) = if shading == Shading::Textured {
+                        crate::render_scene::retail_draw_sort_key(d.state, d.is_water)
+                    } else {
+                        (0, 0)
+                    };
+                    p.push((i, pass_bucket, sk));
                 }
                 if shading == Shading::Textured {
                     p.sort_by(|a, b| {
@@ -761,7 +800,7 @@ impl D3d11Renderer {
                 let rs = self.get_rs(
                     D3D11_FILL_SOLID,
                     cull_mode,
-                    state.is_some_and(|st| st.polygon_offset),
+                    state.map_or(0, |st| st.polyoffset_level),
                 )?;
                 ctx11_set_rs(&self.ctx, rs);
 
@@ -776,14 +815,14 @@ impl D3d11Renderer {
                     )
                 };
                 ctx11_set_bs(&self.ctx, bs);
-                ctx11_set_ds(
-                    &self.ctx,
-                    if zwrite {
-                        self.ds_opaque.as_ptr()
-                    } else {
-                        self.ds_no_write.as_ptr()
-                    },
-                );
+                let ds_ptr = if state.is_some_and(|st| !st.depth_test) {
+                    self.ds_always.as_ptr()
+                } else if zwrite {
+                    self.ds_opaque.as_ptr()
+                } else {
+                    self.ds_no_write.as_ptr()
+                };
+                ctx11_set_ds(&self.ctx, ds_ptr);
 
                 if bound_chunk != Some(d.chunk)
                     && let Some(vb) = self.scene.as_ref().and_then(|s| s.vbs.get(d.chunk))
@@ -819,7 +858,7 @@ impl D3d11Renderer {
                 ctx11_set_srvs(&self.ctx, &srvs);
 
                 let atest = state.map_or(0, |st| st.alpha_test);
-                let premul = state.is_some_and(|st| st.premultiplied());
+                let pass_mode = crate::render_scene::surface_pass_mode(state, d.is_water);
                 globals.surf_params = [
                     d.env_parms[0],
                     d.env_parms[1],
@@ -828,9 +867,15 @@ impl D3d11Renderer {
                 ];
                 globals.surf_extra = [
                     f32::from(atest),
-                    if premul { 1.0 } else { 0.0 },
+                    pass_mode,
                     if col2.is_some() { 1.0 } else { 0.0 },
-                    if d.is_water { 1.0 } else { 0.0 },
+                    if d.is_water {
+                        1.0
+                    } else if d.is_foliage && self.quality.foliage_sway {
+                        2.0
+                    } else {
+                        0.0
+                    },
                 ];
                 ctx11_update_cb(&self.ctx, &self.cb_globals, bytemuck::bytes_of(&globals))?;
                 ctx11_draw_indexed(&self.ctx, d.index_count, d.first_index, d.base_vertex as i32);
@@ -838,18 +883,36 @@ impl D3d11Renderer {
             }
 
             if wireframe {
-                let rs = self.get_rs(D3D11_FILL_SOLID, D3D11_CULL_NONE, false)?;
+                // Hardware wireframe overlay using `D3D11_FILL_WIREFRAME` + slight depth bias so it
+                // works cleanly on maps of any triangle count without an extra edge index buffer.
+                let rs = self.get_rs(D3D11_FILL_WIREFRAME, D3D11_CULL_NONE, 1)?;
                 let bs = self.get_bs(false, 2, 1, 1)?;
                 ctx11_set_rs(&self.ctx, rs);
                 ctx11_set_bs(&self.ctx, bs);
-                ctx11_set_ds(&self.ctx, self.ds_opaque.as_ptr());
-                ctx11_set_ps(&self.ctx, &self.ps_line);
-                ctx11_set_topology(&self.ctx, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                ctx11_set_ds(&self.ctx, self.ds_no_write.as_ptr());
+                ctx11_set_layout(&self.ctx, &self.layout_world);
+                ctx11_set_vs(&self.ctx, &self.vs_world);
+                ctx11_set_ps(&self.ctx, &self.ps_world);
+                ctx11_set_topology(&self.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                let srvs = [
+                    self.black.srv.as_ptr(),
+                    self.flat_normal.srv.as_ptr(),
+                    self.black.srv.as_ptr(),
+                    self.white.srv.as_ptr(),
+                    self.white.srv.as_ptr(),
+                ];
+                ctx11_set_srvs(&self.ctx, &srvs);
+                let saved_mode = globals.eye_mode[3];
+                globals.eye_mode[3] = 8.0; // Albedo mode with black texture = crisp dark wireframe
+                globals.surf_extra = [0.0, 0.0, 0.0, 0.0];
+                globals.surf_params[3] = 0.0;
+                ctx11_update_cb(&self.ctx, &self.cb_globals, bytemuck::bytes_of(&globals))?;
+                globals.eye_mode[3] = saved_mode;
                 if let Some(scene) = self.scene.as_ref() {
-                    ctx11_set_ib(&self.ctx, &scene.edge_ib);
-                    for (i, d) in scene.draws.iter().enumerate() {
-                        if visible.get(i).copied().unwrap_or(true)
-                            && d.edge_count >= 2
+                    ctx11_set_ib(&self.ctx, &scene.ib);
+                    for (di, _, _) in &plan {
+                        if let Some(d) = scene.draws.get(*di)
+                            && d.index_count >= 3
                             && let Some(vb) = scene.vbs.get(d.chunk)
                         {
                             if bound_chunk != Some(d.chunk) {
@@ -862,8 +925,8 @@ impl D3d11Renderer {
                             }
                             ctx11_draw_indexed(
                                 &self.ctx,
-                                d.edge_count,
-                                d.first_edge,
+                                d.index_count,
+                                d.first_index,
                                 d.base_vertex as i32,
                             );
                             draws_submitted += 1;
@@ -871,6 +934,29 @@ impl D3d11Renderer {
                     }
                 }
             }
+        }
+
+        // 3. Reference ground grid (drawn after world geometry: subtle ghost pass + crisp depth-tested pass)
+        if !grid_lines.is_empty() {
+            let ghost_grid: Vec<D3dLineVertex> = grid_lines
+                .iter()
+                .map(|v| D3dLineVertex {
+                    pos: v.pos,
+                    color: [v.color[0], v.color[1], v.color[2], v.color[3] * 0.28],
+                })
+                .collect();
+            draws_submitted += self.draw_unlit11(
+                &ghost_grid,
+                D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                true,
+                &globals,
+            )?;
+            draws_submitted += self.draw_unlit11(
+                grid_lines,
+                D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                false,
+                &globals,
+            )?;
         }
 
         // 4. Live In-Map Particle FX Batches
@@ -979,7 +1065,7 @@ impl D3d11Renderer {
             return Ok(0);
         }
         let vb_ptr = self.upload_dyn_vb(bytemuck::cast_slice(verts))?;
-        let rs = self.get_rs(D3D11_FILL_SOLID, D3D11_CULL_NONE, false)?;
+        let rs = self.get_rs(D3D11_FILL_SOLID, D3D11_CULL_NONE, 0)?;
         let bs = self.get_bs(true, 5, 6, 1)?;
         ctx11_update_cb(&self.ctx, &self.cb_globals, bytemuck::bytes_of(globals))?;
         ctx11_set_rs(&self.ctx, rs);
@@ -1006,7 +1092,7 @@ impl D3d11Renderer {
         batches: &[FxBatch],
         globals: &mut crate::render_scene::D3dGlobals,
     ) -> Result<usize> {
-        let rs = self.get_rs(D3D11_FILL_SOLID, D3D11_CULL_NONE, false)?;
+        let rs = self.get_rs(D3D11_FILL_SOLID, D3D11_CULL_NONE, 0)?;
         ctx11_set_rs(&self.ctx, rs);
         ctx11_set_ds(&self.ctx, self.ds_no_write.as_ptr());
         ctx11_set_layout(&self.ctx, &self.layout_world);
@@ -1068,15 +1154,17 @@ impl D3d11Renderer {
         Ok(draws)
     }
 
-    fn get_rs(&mut self, fill: u32, cull: u32, decal_offset: bool) -> Result<*mut RawCom> {
-        let key = (fill, cull, decal_offset);
+    fn get_rs(&mut self, fill: u32, cull: u32, polyoffset_level: u8) -> Result<*mut RawCom> {
+        let key = (fill, cull, polyoffset_level);
         if let Some(s) = self.rs_cache.get(&key) {
             return Ok(s.as_ptr());
         }
-        let (bias, slope) = if decal_offset {
-            (-2, -1.0f32)
-        } else {
-            (2, 0.5f32)
+        // Positive depth bias pushes decals & wireframe closer to the camera in Reversed-Z.
+        let (bias, slope) = match polyoffset_level {
+            1 => (2, 1.0f32),
+            2 => (5, 2.0f32),
+            3 => (10, 4.0f32),
+            _ => (0, 0.0f32),
         };
         let desc = D3d11RasterizerDesc {
             fill_mode: fill,
@@ -1176,7 +1264,7 @@ impl D3d11Renderer {
         let rtv = dev11_create_rtv(&self.dev, &rt_tex)?;
 
         let ds_desc = D3d11Texture2dDesc {
-            format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+            format: DXGI_FORMAT_D32_FLOAT,
             bind_flags: D3D11_BIND_DEPTH_STENCIL,
             ..rt_desc
         };
@@ -1522,9 +1610,21 @@ fn dev11_create_ds_state(
         .with_context(|| format!("D3D11 CreateDepthStencilState failed ({hr:#x})"))
 }
 
-fn dev11_create_sampler(dev: &ComPtr, clamp_u: bool, clamp_v: bool) -> Result<ComPtr> {
+fn dev11_create_sampler(
+    dev: &ComPtr,
+    clamp_u: bool,
+    clamp_v: bool,
+    picmip: u8,
+    mip_lod_bias: f32,
+    max_anisotropy: u32,
+) -> Result<ComPtr> {
+    let aniso = max_anisotropy.clamp(1, 16);
     let desc = D3d11SamplerDesc {
-        filter: D3D11_FILTER_ANISOTROPIC,
+        filter: if aniso > 1 {
+            D3D11_FILTER_ANISOTROPIC
+        } else {
+            D3D11_FILTER_MIN_MAG_MIP_LINEAR
+        },
         address_u: if clamp_u {
             D3D11_TEXTURE_ADDRESS_CLAMP
         } else {
@@ -1536,11 +1636,11 @@ fn dev11_create_sampler(dev: &ComPtr, clamp_u: bool, clamp_v: bool) -> Result<Co
             D3D11_TEXTURE_ADDRESS_WRAP
         },
         address_w: D3D11_TEXTURE_ADDRESS_WRAP,
-        mip_lod_bias: 0.0,
-        max_anisotropy: 8,
+        mip_lod_bias: mip_lod_bias.clamp(-2.0, 4.0),
+        max_anisotropy: aniso,
         comparison_func: D3D11_COMPARISON_ALWAYS,
         border_color: [0.0; 4],
-        min_lod: 0.0,
+        min_lod: f32::from(picmip.min(6)),
         max_lod: 3.402_823_5e38,
     };
     let mut raw: *mut RawCom = std::ptr::null_mut();
@@ -1690,7 +1790,7 @@ fn ctx11_clear(ctx: &ComPtr, rtv: *mut RawCom, dsv: *mut RawCom, rgba: &[f32; 4]
         let clear_ds: unsafe extern "system" fn(*mut RawCom, *mut RawCom, u32, f32, u8) =
             std::mem::transmute(ctx.slot(53));
         clear_rt(ctx.as_ptr(), rtv, rgba.as_ptr());
-        clear_ds(ctx.as_ptr(), dsv, 0x1, 1.0, 0);
+        clear_ds(ctx.as_ptr(), dsv, 0x1, 0.0, 0);
     }
 }
 

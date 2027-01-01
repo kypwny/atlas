@@ -240,11 +240,17 @@ fn add(data: &mut GameData, zone: &str, recs: Vec<DataRec>) {
 
 /// The data records of one CoDOL zone.
 pub fn zone_data(zone: &Zone) -> Vec<DataRec> {
+    zone_data_named(zone, "")
+}
+
+/// The data records of one CoDOL zone, using `zone_name` to name extracted mapents and NetConstStrings tables.
+pub fn zone_data_named(zone: &Zone, zone_name: &str) -> Vec<DataRec> {
     let Ok(mut replay) = Replay::new(zone) else { return Vec::new() };
+    let stem = zone_name.strip_suffix(".ff").unwrap_or(zone_name);
     for i in 0..zone.assets.len() {
         let _ = replay.replay_asset(zone, i);
-        // Fallback: if Replay::weapon_461 did not emit a record for a 3.19 weapon asset, extract by directory extent.
         let e = zone.assets[i];
+        // Fallback: if Replay::weapon_461 did not emit a record for a 3.19 weapon asset, extract by directory extent.
         if zone.version == fastfile::VERSION_319 && e.asset_type == 28 && e.reference >= 0xffff_fffe && e.extent >= WEAPON_319 {
             let blob = &zone.data[e.start..e.start + e.extent];
             let first = crate::zone::u32_at(blob, 0);
@@ -263,6 +269,104 @@ pub fn zone_data(zone: &Zone) -> Vec<DataRec> {
             let name = read(first);
             let display = read(crate::zone::u32_at(blob, 4));
             replay.rec.data.push(DataRec::Weapon { name, display, record: blob[..WEAPON_319].to_vec() });
+        }
+    }
+    let mut emitted_mapents = false;
+    for &(hdr, at, n) in &replay.rec.map_ents {
+        if n <= 1 || at + n > zone.data.len() {
+            continue;
+        }
+        let slice = &zone.data[at..at + n];
+        let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name_ref = crate::zone::u32_at(&zone.data[hdr..], 0);
+        let resolved = if name_ref == u32::MAX {
+            // Inline name sits immediately before the entity text (between header and `at`).
+            let raw_name = (hdr + 36..at)
+                .rev()
+                .find(|&p| zone.data[p] == 0 && p > hdr + 36)
+                .and_then(|end| {
+                    let start = (hdr + 36..end).rev().find(|&p| zone.data[p] == 0).map_or(hdr + 36, |p| p + 1);
+                    let s = String::from_utf8_lossy(&zone.data[start..end]).into_owned();
+                    (!s.is_empty() && s.is_ascii()).then_some(s)
+                });
+            raw_name
+        } else {
+            replay.pool_string(name_ref)
+        };
+        let label = if stem.is_empty() { "unnamed" } else { stem };
+        let file_name = match resolved.filter(|s| !s.is_empty() && !s.contains('\0')) {
+            Some(raw) => {
+                let base = raw.strip_suffix(".d3dbsp").unwrap_or(&raw);
+                if base.ends_with(".mapents") {
+                    base.to_string()
+                } else {
+                    format!("{base}.mapents")
+                }
+            }
+            None => format!("mapents/{label}.mapents"),
+        };
+        let bytes = trimmed.to_vec();
+        let length = bytes.len();
+        replay.rec.data.push(DataRec::RawFile { name: Some(file_name), compressed: false, length, bytes });
+        emitted_mapents = true;
+    }
+    if !emitted_mapents {
+        for e in &zone.assets {
+            if matches!(e.asset_type, 19 | 42) && e.extent >= 36 && e.start + e.extent <= zone.data.len() {
+                if let Ok(parsed) = crate::zone::addon::read(&zone.data[e.start..e.start + e.extent]) {
+                    if !parsed.text.is_empty() {
+                        let label = if stem.is_empty() { "unnamed" } else { stem };
+                        let file_name = match parsed.name.filter(|s| !s.is_empty()) {
+                            Some(raw) => {
+                                let base = raw.strip_suffix(".d3dbsp").unwrap_or(&raw);
+                                if base.ends_with(".mapents") { base.to_string() } else { format!("{base}.mapents") }
+                            }
+                            None => format!("addon_mapents/{label}.mapents"),
+                        };
+                        let bytes = parsed.text.into_bytes();
+                        let length = bytes.len();
+                        replay.rec.data.push(DataRec::RawFile { name: Some(file_name), compressed: false, length, bytes });
+                    }
+                }
+            }
+        }
+    }
+    // Extract 3.19 NetConstStrings (type 44) pools as a searchable CSV table in Data -> Tables.
+    if zone.version == fastfile::VERSION_319 {
+        if let Ok(ncs) = crate::zone::ncs::read(zone) {
+            if ncs.total_entries() > 0 {
+                let mut cells: Vec<Option<String>> = vec![
+                    Some("category".into()),
+                    Some("index".into()),
+                    Some("configstring".into()),
+                    Some("name".into()),
+                ];
+                let mut rows = 1usize;
+                for (cat_idx, cat) in ncs.categories.iter().enumerate() {
+                    let cat_name = crate::zone::ncs::Ncs::layout(cat_idx).map(|l| l.name).unwrap_or("unknown");
+                    for (pos, entry) in cat.entries.iter().enumerate() {
+                        let Some(entry_name) = entry.name.as_ref() else { continue };
+                        let cs = ncs.configstring_index(cat_idx, pos).map(|v| v.to_string()).unwrap_or_default();
+                        cells.push(Some(cat_name.to_string()));
+                        cells.push(Some(pos.to_string()));
+                        cells.push(Some(cs));
+                        cells.push(Some(entry_name.clone()));
+                        rows += 1;
+                    }
+                }
+                if rows > 1 {
+                    let label = if stem.is_empty() { "zone" } else { stem };
+                    replay.rec.data.push(DataRec::StringTable {
+                        name: Some(format!("ncs/{label}.csv")),
+                        columns: 4,
+                        rows,
+                        cells,
+                    });
+                }
+            }
         }
     }
     std::mem::take(&mut replay.rec.data)
@@ -461,7 +565,7 @@ pub fn collect(root: &Path, progress: Option<&(std::sync::atomic::AtomicUsize, s
                 }
             }
             let key = key.as_ref().context("no archive key")?;
-            Ok((zone_data(&*Zone::open_shared(path, key)?), Vec::new()))
+            Ok((zone_data_named(&*Zone::open_shared(path, key)?, &name), Vec::new()))
         })();
         match read {
             Ok((recs, sws)) => {
@@ -685,6 +789,58 @@ mod tests {
             assert!(!d.weapons.is_empty(), "IW4 1784-byte weapon records");
             let grids = d.weapon_grids();
             assert!(grids.iter().any(|(tag, full, _)| *tag == "iw4" && full.rows > 1));
+        }
+    }
+
+    #[test]
+    fn real_codol_319_extracts_mapents_addon_csvs_and_ncs() {
+        let Ok(game_root) = std::env::var("CODOL_TEST_319") else { return };
+        let Ok(zones_dir) = std::env::var("CODOL_TEST_319_ZONES") else { return };
+        let key = find_key(Path::new(&game_root)).expect("3.19 archive key");
+
+        let factory_ff = Path::new(&zones_dir).join("zm_factory_sh.ff");
+        if factory_ff.is_file() {
+            let z = Zone::open_shared(&factory_ff, &key).expect("open zm_factory_sh.ff");
+            let mut gd = GameData::default();
+            add(&mut gd, "zm_factory_sh.ff", zone_data_named(&z, "zm_factory_sh.ff"));
+            assert!(gd.tables.contains_key("mp/zombiemode_factory.csv"), "zm_factory_sh.ff must emit mp/zombiemode_factory.csv");
+            assert!(gd.tables.contains_key("ncs/zm_factory_sh.csv"), "zm_factory_sh.ff must emit ncs/zm_factory_sh.csv");
+            assert!(
+                gd.rawfiles.keys().any(|k| k.ends_with(".mapents")),
+                "zm_factory_sh.ff must emit a .mapents rawfile; got {:?}",
+                gd.rawfiles.keys().collect::<Vec<_>>()
+            );
+        }
+
+        let island_ff = Path::new(&zones_dir).join("za_island.ff");
+        if island_ff.is_file() {
+            let z = Zone::open_shared(&island_ff, &key).expect("open za_island.ff");
+            let mut gd = GameData::default();
+            add(&mut gd, "za_island.ff", zone_data_named(&z, "za_island.ff"));
+            for name in [
+                "mp/zarena_island_waves_recruit.csv",
+                "mp/zarena_island_waves_veteran.csv",
+                "mp/zarena_island_waves_hero.csv",
+                "mp/zarena_island_waves_unlimited.csv",
+                "ncs/za_island.csv",
+            ] {
+                assert!(gd.tables.contains_key(name), "za_island.ff missing table {name}");
+            }
+            assert!(gd.rawfiles.keys().any(|k| k.ends_with(".mapents")), "za_island.ff must emit .mapents");
+        }
+
+        let col_addon_ff = Path::new(&zones_dir).join("zarena_addon_za_coliseum.ff");
+        if col_addon_ff.is_file() {
+            let z = Zone::open_shared(&col_addon_ff, &key).expect("open zarena_addon_za_coliseum.ff");
+            let mut gd = GameData::default();
+            add(&mut gd, "zarena_addon_za_coliseum.ff", zone_data_named(&z, "zarena_addon_za_coliseum.ff"));
+            let me = gd
+                .rawfiles
+                .values()
+                .find(|r| r.name.ends_with(".mapents"))
+                .expect("zarena_addon_za_coliseum.ff must emit AddonMapEnts .mapents");
+            let txt = String::from_utf8_lossy(&me.bytes);
+            assert!(txt.contains("zombie_spawn"), "AddonMapEnts should contain zombie_spawn entities");
         }
     }
 }

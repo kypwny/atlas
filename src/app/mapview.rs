@@ -36,20 +36,138 @@ pub(super) struct MapLoaded {
     world_surfaces: usize,
     scene_extras: crate::render_scene::WorldSceneExtras,
     map_fx: Option<crate::map_fx::MapFxRuntime>,
+    map_vision: Option<crate::vision::VisionSettings>,
 }
 
 impl MapLoaded {
     fn simple((model, names, textures, lights): (Model, Vec<String>, Vec<SurfaceTextures>, MapLights)) -> Self {
         let world_surfaces = names.len();
-        Self { model, names, textures, states: Vec::new(), env: Vec::new(), image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights, t6_atmosphere: None, world_surfaces, scene_extras: Default::default(), map_fx: None }
+        Self { model, names, textures, states: Vec::new(), env: Vec::new(), image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights, t6_atmosphere: None, world_surfaces, scene_extras: Default::default(), map_fx: None, map_vision: None }
     }
 
     fn from_iw(d: crate::zone::iw_world::IwMapData) -> Self {
-        Self { model: d.model, names: d.names, textures: d.textures, states: Vec::new(), env: Vec::new(), image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights: d.lights, t6_atmosphere: None, world_surfaces: d.world_surfaces, scene_extras: d.scene_extras, map_fx: None }
+        Self { model: d.model, names: d.names, textures: d.textures, states: d.states, env: d.env, image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights: d.lights, t6_atmosphere: None, world_surfaces: d.world_surfaces, scene_extras: d.scene_extras, map_fx: None, map_vision: None }
     }
 
     fn from_codol(d: crate::zone::world::CodolMapData) -> Self {
-        Self { model: d.model, names: d.names, textures: d.textures, states: d.states, env: d.env, image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights: d.lights, t6_atmosphere: None, world_surfaces: d.world_surfaces, scene_extras: d.scene_extras, map_fx: None }
+        Self { model: d.model, names: d.names, textures: d.textures, states: d.states, env: d.env, image_hashes: HashMap::new(), ipak_store: None, iw6_store: None, iw7_store: None, lights: d.lights, t6_atmosphere: None, world_surfaces: d.world_surfaces, scene_extras: d.scene_extras, map_fx: None, map_vision: None }
+    }
+}
+
+/// Interactive camera control mode for the map viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CameraMode {
+    #[default]
+    Orbit,
+    Fly,
+    Walk,
+}
+
+impl CameraMode {
+    pub(super) const ALL: [(Self, &'static str); 3] = [
+        (Self::Orbit, "Camera: Orbit"),
+        (Self::Fly, "Camera: Fly"),
+        (Self::Walk, "Camera: Walk"),
+    ];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Orbit => "Camera: Orbit",
+            Self::Fly => "Camera: Fly",
+            Self::Walk => "Camera: Walk",
+        }
+    }
+}
+
+/// Gametype spawn & objective entity overlay filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum GametypeFilter {
+    #[default]
+    Off,
+    All,
+    Tdm,
+    Ffa,
+    Sd,
+    Dom,
+    Hq,
+    Ctf,
+    Zombies,
+}
+
+impl GametypeFilter {
+    pub(super) const ALL: [(Self, &'static str); 9] = [
+        (Self::Off, "Spawns: Off"),
+        (Self::All, "Spawns: All"),
+        (Self::Tdm, "Spawns: TDM"),
+        (Self::Ffa, "Spawns: FFA"),
+        (Self::Sd, "Spawns: S&D"),
+        (Self::Dom, "Spawns: Dom"),
+        (Self::Hq, "Spawns: HQ"),
+        (Self::Ctf, "Spawns: CTF"),
+        (Self::Zombies, "Spawns: Zombies"),
+    ];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Spawns: Off",
+            Self::All => "Spawns: All",
+            Self::Tdm => "Spawns: TDM",
+            Self::Ffa => "Spawns: FFA",
+            Self::Sd => "Spawns: S&D",
+            Self::Dom => "Spawns: Dom",
+            Self::Hq => "Spawns: HQ",
+            Self::Ctf => "Spawns: CTF",
+            Self::Zombies => "Spawns: Zombies",
+        }
+    }
+
+    pub(super) fn matches_classname(self, classname: &str) -> bool {
+        let c = classname.to_ascii_lowercase();
+        match self {
+            Self::Off => false,
+            Self::All => c.contains("spawn") || c.contains("flag") || c.contains("bomb") || c.contains("dom") || c.contains("hq") || c.contains("hardpoint"),
+            Self::Tdm => c.contains("mp_tdm_spawn"),
+            Self::Ffa => c.contains("mp_dm_spawn"),
+            Self::Sd => c.contains("mp_sd_spawn") || c.contains("bombzone") || c.contains("sd_"),
+            Self::Dom => c.contains("mp_dom_spawn") || c.contains("dom_flag") || c.contains("flag_primary"),
+            Self::Hq => c.contains("mp_hq") || c.contains("koth") || c.contains("hardpoint"),
+            Self::Ctf => c.contains("mp_ctf") || c.contains("ctf_"),
+            Self::Zombies => c.contains("zombie") || c.contains("zm_") || c.contains("info_player_start"),
+        }
+    }
+}
+
+/// Collision & clip overlay mode in the map viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ClipOverlay {
+    #[default]
+    Off,
+    All,
+    PlayerClip,
+    BulletClip,
+    Mantle,
+    Triggers,
+}
+
+impl ClipOverlay {
+    pub(super) const ALL: [(Self, &'static str); 6] = [
+        (Self::Off, "Clip: Off"),
+        (Self::All, "Clip: All"),
+        (Self::PlayerClip, "Clip: Player"),
+        (Self::BulletClip, "Clip: Bullet"),
+        (Self::Mantle, "Clip: Mantle"),
+        (Self::Triggers, "Clip: Triggers"),
+    ];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Clip: Off",
+            Self::All => "Clip: All",
+            Self::PlayerClip => "Clip: Player",
+            Self::BulletClip => "Clip: Bullet",
+            Self::Mantle => "Clip: Mantle",
+            Self::Triggers => "Clip: Triggers",
+        }
     }
 }
 
@@ -178,7 +296,14 @@ pub(super) enum InspectorAction {
     ExportMap,
     Duplicate,
     Delete,
-    AddEntity,
+    AddEntityPreset(String),
+    AddBoxBrush { size: [f64; 3], material: String },
+    HollowBrush { thickness: f64 },
+    ClipBrush { axis: usize, positive: bool },
+    SubtractBrush,
+    SetBrushMaterial(String),
+    SetBrushContents(u32),
+    ScatterHere,
     SetKey(usize, usize, String),
     RemoveKey(usize, usize),
     AddKey(String, String),
@@ -381,9 +506,41 @@ pub(super) struct MapView {
     scene_extras: crate::render_scene::WorldSceneExtras,
     map_fx: Option<crate::map_fx::MapFxRuntime>,
     show_fx: bool,
+    map_vision: Option<crate::vision::VisionSettings>,
+    vision_preset: crate::vision::VisionPreset,
+    quality: crate::render_scene::RenderQuality,
+    source_path: Option<PathBuf>,
+    camera_mode: CameraMode,
+    player: crate::pmove::PlayerState,
+    gametype_filter: GametypeFilter,
+    clip_overlay: ClipOverlay,
 }
 
 impl MapView {
+    pub(super) fn validation_counts(&self) -> Option<(usize, usize)> {
+        self.validation.as_ref().map(|v| (v.errors(), v.warnings()))
+    }
+
+    pub(super) fn validation_rows(&self) -> Vec<(bool, String, String)> {
+        let Some(v) = &self.validation else {
+            return Vec::new();
+        };
+        v.issues
+            .iter()
+            .map(|i| {
+                (
+                    i.severity == crate::zone::backend::IssueSeverity::Error,
+                    i.area.clone(),
+                    i.message.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn plan_summary(&self) -> Option<&str> {
+        self.editor.plan_summary.as_deref()
+    }
+
     /// Options as `ATLAS_VIEW` gives them (`key=value,...`), for screenshots: `lights=1`, `types=sun+omni+spot+hero` (the kinds drawn),
     /// `light=N` (pins the N-th marker: its reach is drawn), `wire=1`, `shading=normals|lit|...`, `yaw=` and `pitch=` in degrees, and
     /// `zoom=` (a factor on the camera distance).
@@ -582,13 +739,34 @@ impl MapView {
         }
     }
 
-    /// Returns the cached Rapier collision world, building it lazily if invalidated.
+    /// Returns the cached Rapier collision world, building it lazily from `ClipMap` brushes (CoDOL)
+    /// or world BSP triangles (all other CoD titles) so 1:1 Walk Mode works everywhere.
     pub(super) fn ensure_collision(&mut self) -> Option<Arc<crate::physics::CollisionWorld>> {
         if let Some(world) = &self.collision_cache {
             return Some(Arc::clone(world));
         }
-        let doc = self.doc.as_ref()?;
-        let world = Arc::new(doc.collision_world());
+        if let Some(doc) = self.doc.as_ref() {
+            let world = Arc::new(doc.collision_world());
+            if !world.is_empty() {
+                self.collision_cache = Some(Arc::clone(&world));
+                return Some(world);
+            }
+        }
+        let model = self.model.as_ref()?;
+        let limit = if self.world_surfaces > 0 { self.world_surfaces } else { model.surfaces.len() };
+        let mut verts: Vec<glam::Vec3> = Vec::new();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        for (i, s) in model.surfaces.iter().take(limit).enumerate() {
+            if !self.visible.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let base = verts.len() as u32;
+            verts.extend(s.vertices.iter().map(|v| glam::Vec3::from(v.pos)));
+            for t in s.indices.chunks_exact(3) {
+                tris.push([base + t[0], base + t[1], base + t[2]]);
+            }
+        }
+        let world = Arc::new(crate::physics::CollisionWorld::from_triangles(&verts, &tris));
         self.collision_cache = Some(Arc::clone(&world));
         Some(world)
     }
@@ -600,9 +778,19 @@ impl MapView {
         self.nav_cache = None;
     }
 
+    /// Returns the active `.vision` text (for Live Link push or export).
+    pub(super) fn active_vision_text(&self) -> String {
+        crate::vision::VisionSettings::for_preset(self.vision_preset, self.map_vision.as_ref()).to_vision_text()
+    }
+
+    /// Returns `(yaw_deg, pitch_deg)` for Live Link camera sync.
+    pub(super) fn camera_yaw_pitch_deg(&self) -> (f32, f32) {
+        (self.camera.yaw.to_degrees(), self.camera.pitch.to_degrees())
+    }
+
     /// Rebuilds the editor layers appended to the world after a structural edit or an undo: the surface count changed, so the
     /// scene is uploaded again on the next frame.
-    fn rebuild_layers(&mut self) {
+    pub(super) fn rebuild_layers(&mut self) {
         self.invalidate_collision();
         let Some(doc) = self.doc.as_ref() else { return };
         let mut fresh = mapscene::layers(doc.source(), &self.chrome);
@@ -621,7 +809,7 @@ impl MapView {
             if triangles == 0 {
                 continue;
             }
-            let on = layer.name.starts_with("entities") && layer.name != "entities: path nodes" || layer.name == "static models";
+            let on = false;
             let part_bounds = compute_part_bounds(&layer.surface, &layer.parts);
             self.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts, part_bounds });
             self.names.push(format!("[{}]", layer.name));
@@ -858,22 +1046,172 @@ impl MapView {
                 });
                 self.rebuild_layers();
             }
-            InspectorAction::AddEntity => {
+            InspectorAction::AddEntityPreset(classname) => {
                 let Some(doc) = self.doc.as_mut() else { return };
                 doc.checkpoint();
                 let at = self.camera.target;
+                let snap = |v: f64| crate::zone::csg::OrthoPlane::snap(v, self.grid);
+                let origin = [snap(at.x as f64), snap(at.y as f64), snap(at.z as f64)];
+                let mut keys = vec![
+                    ("classname".to_string(), classname.clone()),
+                    ("origin".to_string(), fmt3v(origin)),
+                ];
+                if classname == "light" {
+                    keys.push(("radius".to_string(), "256".to_string()));
+                    keys.push(("_color".to_string(), "1 0.95 0.85".to_string()));
+                } else if classname == "script_origin" || classname == "script_model" {
+                    keys.push(("targetname".to_string(), "atlas_entity".to_string()));
+                }
                 let source = doc.source_mut();
-                source.entities.push(crate::zone::mapsrc::Entity {
-                    keys: vec![
-                        ("classname".to_string(), "script_origin".to_string()),
-                        ("targetname".to_string(), "atlas_entity".to_string()),
-                        ("origin".to_string(), fmt3v([at.x as f64, at.y as f64, at.z as f64])),
-                    ],
-                });
+                source.entities.push(crate::zone::mapsrc::Entity { keys });
                 self.selection = Some(Object::Entity(source.entities.len() - 1));
                 self.key_choice = None;
                 self.rebuild_layers();
-                self.message = Some("entity added".to_string());
+                self.message = Some(format!("placed {classname}"));
+            }
+            InspectorAction::AddBoxBrush { size, material } => {
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                let at = self.camera.target;
+                let snap = |v: f64| crate::zone::csg::OrthoPlane::snap(v, self.grid);
+                let c = [snap(at.x as f64), snap(at.y as f64), snap(at.z as f64)];
+                let lo = [c[0] - size[0] * 0.5, c[1] - size[1] * 0.5, c[2] - size[2] * 0.5];
+                let hi = [c[0] + size[0] * 0.5, c[1] + size[1] * 0.5, c[2] + size[2] * 0.5];
+                let mat = if material.trim().is_empty() { "caulk" } else { material.trim() };
+                let brush = crate::zone::csg::axis_aligned_brush(lo, hi, mat);
+                let source = doc.source_mut();
+                source.world.push(brush);
+                let idx = source.world.len() - 1;
+                self.selection = Some(Object::Brush { model: 0, brush: idx });
+                self.rebuild_layers();
+                self.message = Some(format!("created world brush #{idx}"));
+            }
+            InspectorAction::HollowBrush { thickness } => {
+                let Some(Object::Brush { model: 0, brush: idx }) = self.selection else { return };
+                let Some(doc) = self.doc.as_mut() else { return };
+                let Some(orig) = doc.source().world.get(idx).cloned() else { return };
+                let walls = crate::zone::csg::hollow_brush(&orig, thickness);
+                if walls.len() <= 1 {
+                    self.message = Some("brush too thin to hollow at this thickness".to_string());
+                    return;
+                }
+                doc.checkpoint();
+                let source = doc.source_mut();
+                source.world.remove(idx);
+                let count = walls.len();
+                source.world.extend(walls);
+                self.selection = Some(Object::Brush { model: 0, brush: source.world.len() - 1 });
+                self.rebuild_layers();
+                self.message = Some(format!("hollowed brush #{idx} into {count} walls ({thickness:.0}u)"));
+            }
+            InspectorAction::ClipBrush { axis, positive } => {
+                let Some(Object::Brush { model: 0, brush: idx }) = self.selection else { return };
+                let Some(doc) = self.doc.as_mut() else { return };
+                let Some(orig) = doc.source().world.get(idx).cloned() else { return };
+                let Some(aabb) = crate::zone::csg::brush_aabb(&orig) else { return };
+                let mid = (f64::from(aabb.lo[axis]) + f64::from(aabb.hi[axis])) * 0.5;
+                let mut normal = [0.0; 3];
+                normal[axis] = if positive { 1.0 } else { -1.0 };
+                let dist = if positive { mid } else { -mid };
+                let mat = orig.sides.first().map_or("caulk", |s| s.material.as_str());
+                let Some(clipped) = crate::zone::csg::clip_brush(&orig, normal, dist, mat) else {
+                    self.message = Some("clip produced an empty brush".to_string());
+                    return;
+                };
+                doc.checkpoint();
+                doc.source_mut().world[idx] = clipped;
+                self.rebuild_layers();
+                self.message = Some(format!("clipped brush #{idx}"));
+            }
+            InspectorAction::SubtractBrush => {
+                let Some(Object::Brush { model: 0, brush: idx }) = self.selection else { return };
+                let Some(doc) = self.doc.as_mut() else { return };
+                let Some(cutter) = doc.source().world.get(idx).cloned() else { return };
+                let Some(cut_aabb) = crate::zone::csg::brush_aabb(&cutter) else { return };
+                let overlaps = |a: &crate::zone::colltree::Aabb, b: &crate::zone::colltree::Aabb| {
+                    (0..3).all(|k| a.lo[k] < b.hi[k] && b.lo[k] < a.hi[k])
+                };
+                doc.checkpoint();
+                let old_world = std::mem::take(&mut doc.source_mut().world);
+                let mut next_world = Vec::with_capacity(old_world.len());
+                let mut carved = 0usize;
+                for (i, b) in old_world.into_iter().enumerate() {
+                    if i == idx {
+                        next_world.push(b);
+                        continue;
+                    }
+                    if crate::zone::csg::brush_aabb(&b).is_some_and(|ba| overlaps(&ba, &cut_aabb)) {
+                        let frags = crate::zone::csg::subtract_brush(&b, &cutter);
+                        carved += 1;
+                        next_world.extend(frags);
+                    } else {
+                        next_world.push(b);
+                    }
+                }
+                doc.source_mut().world = next_world;
+                self.selection = None;
+                self.rebuild_layers();
+                self.message = Some(format!("subtracted brush #{idx} from {carved} overlapping brush(es)"));
+            }
+            InspectorAction::SetBrushMaterial(mat) => {
+                let Some(Object::Brush { model, brush: idx }) = self.selection else { return };
+                let trimmed = mat.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                let target = if model == 0 {
+                    doc.source_mut().world.get_mut(idx)
+                } else {
+                    doc.source_mut().submodels.iter_mut().find(|(id, _)| *id == model).and_then(|(_, bs)| bs.get_mut(idx))
+                };
+                if let Some(b) = target {
+                    for s in &mut b.sides {
+                        s.material = trimmed.to_string();
+                    }
+                }
+                self.rebuild_layers();
+                self.message = Some(format!("set brush material to {trimmed}"));
+            }
+            InspectorAction::SetBrushContents(contents) => {
+                let Some(Object::Brush { model, brush: idx }) = self.selection else { return };
+                let Some(doc) = self.doc.as_mut() else { return };
+                doc.checkpoint();
+                let target = if model == 0 {
+                    doc.source_mut().world.get_mut(idx)
+                } else {
+                    doc.source_mut().submodels.iter_mut().find(|(id, _)| *id == model).and_then(|(_, bs)| bs.get_mut(idx))
+                };
+                if let Some(b) = target {
+                    b.contents = contents;
+                }
+                self.rebuild_layers();
+                self.message = Some(format!("set brush contents to 0x{contents:x}"));
+            }
+            InspectorAction::ScatterHere => {
+                if self.editor.scatter.model_name.trim().is_empty() {
+                    if let Some(Object::Static(i)) = self.selection
+                        && let Some(doc) = self.doc.as_ref()
+                        && let Some(m) = doc.source().models.get(i)
+                    {
+                        self.editor.scatter.model_name = m.name.clone();
+                    }
+                }
+                if self.editor.scatter.model_name.trim().is_empty() {
+                    self.message = Some("enter a model name (or select a static model) before scattering".to_string());
+                    return;
+                }
+                let world = self.ensure_collision();
+                let center = self.camera.target;
+                let settings = self.editor.scatter.clone();
+                if let (Some(world), Some(doc)) = (world, self.doc.as_mut()) {
+                    let placed = crate::zone::scatter::scatter_on_surface(&world, &settings, center, glam::Vec3::Z);
+                    let n = crate::zone::scatter::commit_scatter_stroke(doc, placed);
+                    self.editor.scatter.seed = self.editor.scatter.seed.wrapping_add(1);
+                    self.rebuild_layers();
+                    self.message = Some(format!("scattered {n} instance(s) of {}", settings.model_name));
+                }
             }
             InspectorAction::Duplicate => {
                 let Some(Object::Static(index)) = self.selection else { return };
@@ -912,6 +1250,17 @@ impl MapView {
                     self.key_choice = None;
                     self.rebuild_layers();
                     self.message = Some("entity deleted".to_string());
+                }
+                Some(Object::Brush { model: 0, brush }) => {
+                    let Some(doc) = self.doc.as_mut() else { return };
+                    doc.checkpoint();
+                    let source = doc.source_mut();
+                    if brush < source.world.len() {
+                        source.world.remove(brush);
+                    }
+                    self.selection = None;
+                    self.rebuild_layers();
+                    self.message = Some("world brush deleted".to_string());
                 }
                 _ => {}
             },
@@ -1030,6 +1379,14 @@ impl Default for MapView {
             scene_extras: Default::default(),
             map_fx: None,
             show_fx: true,
+            map_vision: None,
+            vision_preset: crate::vision::VisionPreset::MapDefault,
+            quality: crate::render_scene::RenderQuality::default(),
+            source_path: None,
+            camera_mode: CameraMode::Orbit,
+            player: crate::pmove::PlayerState::default(),
+            gametype_filter: GametypeFilter::Off,
+            clip_overlay: ClipOverlay::Off,
         }
     }
 }
@@ -1108,6 +1465,16 @@ fn anchor(m: &LightMarker) -> [f32; 3] {
 }
 
 fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded> {
+    load_map_with_lod(path, root, 0)
+}
+
+fn load_map_with_lod(path: &std::path::Path, root: &std::path::Path, static_lod: usize) -> Result<MapLoaded> {
+    let mut loaded = load_map_inner(path, root, static_lod)?;
+    loaded.map_vision = crate::vision::VisionSettings::load_for_map(path, root);
+    Ok(loaded)
+}
+
+fn load_map_inner(path: &std::path::Path, root: &std::path::Path, static_lod: usize) -> Result<MapLoaded> {
     use crate::zone::schema_walk::Game as SchemaGame;
     // Future Warfare (NX1, Xbox 360 development build): `NXff0100` / `NXffu100`.
     if std::fs::File::open(path).and_then(|mut f| { use std::io::Read; let mut m = [0u8; 8]; f.read_exact(&mut m)?; Ok(m) }).is_ok_and(|m| m.starts_with(b"NXff")) {
@@ -1125,7 +1492,7 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
         })
         .is_ok_and(|m| m.starts_with(b"TAff") || &m == b"ABff0100")
     {
-        let (data, report) = crate::zone::t6_world::map_data_of_t6_file(path, true, 0)?;
+        let (data, report) = crate::zone::t6_world::map_data_of_t6_file(path, true, static_lod)?;
         let d = data.with_context(|| format!("the zone has no world ({} of {} assets walked)", report.assets_walked, report.assets_total))?;
         let mut ipak_dirs = Vec::new();
         if let Some(parent) = path.parent() {
@@ -1152,6 +1519,7 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
             world_surfaces: d.world_surfaces,
             scene_extras: d.scene_extras,
             map_fx,
+            map_vision: None,
         });
     }
     let peek = fastfile::peek(path)?;
@@ -1213,7 +1581,7 @@ fn load_map(path: &std::path::Path, root: &std::path::Path) -> Result<MapLoaded>
     }
     let key = zexport::find_key(root)?;
     let zone = Zone::open_shared(path, &key)?;
-    let mut loaded = world::map_data_of_zone(&zone, Some(root))
+    let mut loaded = world::map_data_of_zone_with_lod(&zone, Some(root), static_lod)
         .context("the zone has no world")
         .map(MapLoaded::from_codol)?;
     loaded.map_fx = crate::map_fx::load_for_map(path, root);
@@ -1292,17 +1660,18 @@ pub fn render_world_headless(
             Atmosphere {
                 sun_dir: s.direction,
                 sun_color,
-                sky_color: [0.14, 0.26, 0.48],
-                fog_color: [0.24, 0.30, 0.38],
+                sky_color: [0.24, 0.29, 0.36],
+                fog_color: [0.38, 0.41, 0.45],
                 fog_start: (extent * 0.25).clamp(400.0, 2500.0),
                 fog_dist: (extent * 1.8).max(6000.0),
-                fog_opacity: 0.36,
+                fog_opacity: 0.28,
             }
         }
     });
 
     let mut v = Viewer::headless()?;
     v.set_backend(backend);
+    v.set_vision(loaded.map_vision.clone().unwrap_or_default());
     v.set_world_extras(loaded.scene_extras.clone());
     let has_states = loaded.states.iter().any(Option::is_some);
     let cull = if has_states { Cull::Material } else { Cull::None };
@@ -1348,11 +1717,78 @@ pub fn render_world_headless(
         });
     }
     let mut tex_loaded = 0usize;
-    for key in &wanted {
-        if v.has_texture(key) {
-            tex_loaded += 1;
-            continue;
+    let mut missing: Vec<String> = wanted
+        .iter()
+        .filter(|k| !v.has_texture(k))
+        .cloned()
+        .collect();
+    tex_loaded += wanted.len().saturating_sub(missing.len());
+
+    // Fast parallel decode for IFS-backed maps: 1 monotonic archive reader -> N parallel CPU decode threads.
+    let mut non_ifs: Vec<String> = Vec::new();
+    let mut ifs_keys: Vec<(usize, String)> = Vec::new();
+    for key in missing.drain(..) {
+        let clean = key.strip_prefix(',').unwrap_or(&key);
+        if let Some((arch, _)) = ifs_store.as_ref().and_then(|s| s.resolve_image(clean)) {
+            ifs_keys.push((arch, key));
+        } else {
+            non_ifs.push(key);
         }
+    }
+    if !ifs_keys.is_empty()
+        && let Some(store) = ifs_store.clone()
+    {
+        ifs_keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 12);
+        let (raw_tx, raw_rx) =
+            std::sync::mpsc::sync_channel::<(String, usize, String, Vec<u8>)>(32);
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<(String, Result<TexImage>)>();
+        let reader_store = Arc::clone(&store);
+        let reader_keys: Vec<String> = ifs_keys.into_iter().map(|(_, k)| k).collect();
+        let reader_handle = std::thread::spawn(move || {
+            for key in reader_keys {
+                let clean = key.strip_prefix(',').unwrap_or(&key);
+                if let Ok((arch, member, stored)) = reader_store.read_stored_image(clean)
+                    && raw_tx.send((key, arch, member, stored)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let shared_rx = Arc::new(std::sync::Mutex::new(raw_rx));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let rx = Arc::clone(&shared_rx);
+            let tx = out_tx.clone();
+            let s = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    let item = { rx.lock().unwrap().recv() };
+                    let Ok((key, arch, member, stored)) = item else { break };
+                    let clean = key.strip_prefix(',').unwrap_or(&key);
+                    let res = s.decode_stored_image(clean, arch, &member, &stored);
+                    let _ = tx.send((key, res));
+                }
+            }));
+        }
+        drop(out_tx);
+        for (key, res) in out_rx {
+            if let Ok(img) = res {
+                v.upload_texture(&key, &img);
+                tex_loaded += 1;
+            } else {
+                non_ifs.push(key);
+            }
+        }
+        let _ = reader_handle.join();
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+    for key in &non_ifs {
         let clean = key.strip_prefix(',').unwrap_or(key);
         let img = loaded
             .iw6_store
@@ -1446,6 +1882,7 @@ impl App {
         let ctx = self.ctx.clone();
         self.mapview.active = true;
         self.mapview.title = name.clone();
+        self.mapview.source_path = Some(path.clone());
         self.mapview.last_error = None;
         self.mapview.model = None;
         self.mapview.uploaded = false;
@@ -1462,6 +1899,7 @@ impl App {
         self.mapview.invalidate_collision();
         log::log(format!("reading the map of {name}"));
         let chrome = self.mapview.chrome.clone();
+        let static_lod = usize::from(self.mapview.quality.model_lod);
         let job = self.jobs.start(format!("Loading map {name}"));
         job.set_progress(0, 2);
         job.set_detail("world geometry");
@@ -1482,7 +1920,7 @@ impl App {
                         path = extracted;
                     }
                 }
-                let r = load_map(&path, &root).map_err(|e| format!("{e:#}"));
+                let r = load_map_with_lod(&path, &root, static_lod).map_err(|e| format!("{e:#}"));
                 _job.set_progress(1, 2);
                 let (source, terrain, prebuilt_layers) = if r.is_ok() {
                     _job.set_detail("editor source & collision");
@@ -1527,13 +1965,15 @@ impl App {
         match result {
             Ok(loaded) => {
                 self.mapview.last_error = None;
-                let MapLoaded { mut model, mut names, textures, states, env, image_hashes, ipak_store, iw6_store, iw7_store, lights, t6_atmosphere, world_surfaces, scene_extras, map_fx } = loaded;
+                let MapLoaded { mut model, mut names, textures, states, env, image_hashes, ipak_store, iw6_store, iw7_store, lights, t6_atmosphere, world_surfaces, scene_extras, map_fx, map_vision } = loaded;
                 let static_end = names.len();
                 let has_states = states.iter().any(|s| s.is_some());
                 self.mapview.surface_tex = textures;
                 self.mapview.surface_states = states;
                 self.mapview.surface_env = env;
                 self.mapview.scene_extras = scene_extras;
+                self.mapview.map_vision = map_vision;
+                self.mapview.vision_preset = crate::vision::VisionPreset::MapDefault;
                 if let Some(fx) = &map_fx {
                     log::log(format!("map {}: {} live FX emitters ({} FX textures)", self.mapview.title, fx.placements.len(), fx.wanted_images.len()));
                 }
@@ -1564,6 +2004,16 @@ impl App {
                 // the sun's arrow starts in the middle of the play area and is a third as long as the area is wide
                 let (centre, extent) = bounds.map_or(([0.0; 3], 1000.0), |(lo, hi)| (std::array::from_fn(|a| (lo[a] + hi[a]) * 0.5), (0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f32>().sqrt()));
                 log::log(format!("map {}: {} primary lights, {} hero lights", self.mapview.title, lights.primary.iter().filter(|l| l.kind != LightKind::Other).count(), lights.hero.len()));
+                let worldspawn_sky = document.as_ref().and_then(|d| {
+                    let ws = d.source().entities.iter().find(|e| e.get("classname") == Some("worldspawn"))?;
+                    let raw = ws.get("skycolor").or_else(|| ws.get("_color"))?;
+                    let mut it = raw.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+                    Some([
+                        it.next()?.clamp(0.0, 2.0) * 0.30,
+                        it.next()?.clamp(0.0, 2.0) * 0.32,
+                        it.next()?.clamp(0.0, 2.0) * 0.36,
+                    ])
+                });
                 self.mapview.atmosphere = lights.sun().map(|s| {
                     if let Some(a) = t6_atmosphere {
                         a.to_viewer(s.direction, s.color, extent)
@@ -1574,11 +2024,11 @@ impl App {
                         Atmosphere {
                             sun_dir: s.direction,
                             sun_color,
-                            sky_color: [0.14, 0.26, 0.48],
-                            fog_color: [0.24, 0.30, 0.38],
+                            sky_color: worldspawn_sky.unwrap_or([0.24, 0.29, 0.36]),
+                            fog_color: [0.38, 0.41, 0.45],
                             fog_start: (extent * 0.25).clamp(400.0, 2500.0),
                             fog_dist,
-                            fog_opacity: 0.36,
+                            fog_opacity: 0.28,
                         }
                     }
                 });
@@ -1594,7 +2044,7 @@ impl App {
                         if triangles == 0 {
                             continue;
                         }
-                        let on = layer.name.starts_with("entities") && layer.name != "entities: path nodes" || layer.name == "static models";
+                        let on = false;
                         let part_bounds = compute_part_bounds(&layer.surface, &layer.parts);
                         self.mapview.layers.push(LayerInfo { name: layer.name, surface: model.surfaces.len(), triangles, parts: layer.parts, part_bounds });
                         names.push(format!("[{}]", layer.name));
@@ -1677,92 +2127,190 @@ impl App {
             self.mapview.tex_state.insert(k.clone(), Tex::Loading);
         }
         let hashes = Arc::clone(&self.mapview.image_hashes);
-        let threads = if ifs_store.is_some() {
-            // Single sequential worker keeps IFS archive opens monotonic (1 open per archive instead of helper thrashing).
-            1
-        } else {
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8)
-        };
-        let per = wanted.len().div_ceil(threads).max(1);
         let total_tex = wanted.len();
         let tex_job = Arc::new(self.jobs.start(format!("Decoding map textures ({total_tex})")));
         let tex_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tex_job.set_progress(0, total_tex);
-        for chunk in wanted.chunks(per) {
-            let (chunk, tx, images, ipaks, iw6s, iw7s, ifs_store, hashes, ctx, job, done) = (
-                chunk.to_vec(),
-                tx.clone(),
-                images.clone(),
-                ipaks.clone(),
-                iw6s.clone(),
-                iw7s.clone(),
-                ifs_store.clone(),
-                Arc::clone(&hashes),
-                self.ctx.clone(),
-                Arc::clone(&tex_job),
-                Arc::clone(&tex_done),
-            );
+
+        // Partition IFS-resolved images from non-IFS images:
+        // IFS images use 1 monotonic archive reader feeding N parallel CPU decode threads (AES-192 + zlib + single-pass wavelet).
+        let mut ifs_wanted: Vec<(usize, String, String)> = Vec::new();
+        let mut other_wanted: Vec<String> = Vec::new();
+        for key in wanted {
+            let clean = key.strip_prefix(',').unwrap_or(&key);
+            if let Some((arch, member)) = ifs_store.as_ref().and_then(|s| s.resolve_image(clean)) {
+                ifs_wanted.push((arch, member, key));
+            } else {
+                other_wanted.push(key);
+            }
+        }
+        if !ifs_wanted.is_empty()
+            && let Some(store) = ifs_store.clone()
+        {
+            ifs_wanted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(4, 12);
+            let (raw_tx, raw_rx) =
+                std::sync::mpsc::sync_channel::<(String, Result<(usize, String, Vec<u8>)>)>(32);
+            let reader_store = Arc::clone(&store);
+            let reader_keys: Vec<String> = ifs_wanted.into_iter().map(|(_, _, k)| k).collect();
             std::thread::spawn(move || {
-                let _job = job;
-                for key in chunk {
+                for key in reader_keys {
                     let clean = key.strip_prefix(',').unwrap_or(&key);
-                    let r = (|| -> Result<TexImage> {
-                        if let Some(store) = &iw6s {
-                            if let Ok(img) = store.tex_image(clean) {
-                                return Ok(img);
-                            }
-                        }
-                        if let Some(store) = &iw7s {
-                            if let Ok(img) = store.tex_image(clean) {
-                                return Ok(img);
-                            }
-                        }
-                        if let Some(cat) = &images {
-                            if let Ok(img) = modeltex::load_image(cat, clean) {
-                                return Ok(img);
-                            }
-                        }
-                        if let Some(store) = &ifs_store {
-                            if let Ok(img) = store.tex_image(clean) {
-                                return Ok(img);
-                            }
-                        }
-                        if let Some(&h) = hashes.get(clean) {
-                            if let Some(store) = &ipaks {
-                                if let Ok(img) = store.tex_image(h) {
-                                    return Ok(img);
-                                }
-                            }
-                            if let Some(cat) = &images {
-                                if let Ok(img) = modeltex::load_image(cat, &format!("0x{h:08x}")) {
-                                    return Ok(img);
-                                }
-                            }
-                        }
-                        anyhow::bail!("image {key:?} not found")
-                    })()
-                    .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send((key, r));
-                    let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    _job.set_progress(n, total_tex);
-                    ctx.request_repaint();
+                    let res = reader_store.read_stored_image(clean);
+                    if raw_tx.send((key, res)).is_err() {
+                        break;
+                    }
                 }
             });
+            let shared_rx = Arc::new(std::sync::Mutex::new(raw_rx));
+            for _ in 0..workers {
+                let (rx, tx, store, images, ipaks, hashes, ctx, job, done) = (
+                    Arc::clone(&shared_rx),
+                    tx.clone(),
+                    Arc::clone(&store),
+                    images.clone(),
+                    ipaks.clone(),
+                    Arc::clone(&hashes),
+                    self.ctx.clone(),
+                    Arc::clone(&tex_job),
+                    Arc::clone(&tex_done),
+                );
+                std::thread::spawn(move || {
+                    let _job = job;
+                    loop {
+                        let item = { rx.lock().unwrap().recv() };
+                        let Ok((key, raw_res)) = item else { break };
+                        let clean = key.strip_prefix(',').unwrap_or(&key);
+                        let r = raw_res
+                            .and_then(|(arch, member, stored)| {
+                                store.decode_stored_image(clean, arch, &member, &stored)
+                            })
+                            .or_else(|e| {
+                                if let Some(cat) = &images
+                                    && let Ok(img) = modeltex::load_image(cat, clean)
+                                {
+                                    return Ok(img);
+                                }
+                                if let Some(&h) = hashes.get(clean) {
+                                    if let Some(s) = &ipaks
+                                        && let Ok(img) = s.tex_image(h)
+                                    {
+                                        return Ok(img);
+                                    }
+                                    if let Some(cat) = &images
+                                        && let Ok(img) = modeltex::load_image(cat, &format!("0x{h:08x}"))
+                                    {
+                                        return Ok(img);
+                                    }
+                                }
+                                Err(e)
+                            })
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send((key, r));
+                        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        _job.set_progress(n, total_tex);
+                        if n % 16 == 0 || n == total_tex {
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
+        }
+        if !other_wanted.is_empty() {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(4, 8);
+            let per = other_wanted.len().div_ceil(threads).max(1);
+            for chunk in other_wanted.chunks(per) {
+                let (chunk, tx, images, ipaks, iw6s, iw7s, ifs_store, hashes, ctx, job, done) = (
+                    chunk.to_vec(),
+                    tx.clone(),
+                    images.clone(),
+                    ipaks.clone(),
+                    iw6s.clone(),
+                    iw7s.clone(),
+                    ifs_store.clone(),
+                    Arc::clone(&hashes),
+                    self.ctx.clone(),
+                    Arc::clone(&tex_job),
+                    Arc::clone(&tex_done),
+                );
+                std::thread::spawn(move || {
+                    let _job = job;
+                    for key in chunk {
+                        let clean = key.strip_prefix(',').unwrap_or(&key);
+                        let r = (|| -> Result<TexImage> {
+                            if let Some(store) = &iw6s
+                                && let Ok(img) = store.tex_image(clean)
+                            {
+                                return Ok(img);
+                            }
+                            if let Some(store) = &iw7s
+                                && let Ok(img) = store.tex_image(clean)
+                            {
+                                return Ok(img);
+                            }
+                            if let Some(cat) = &images
+                                && let Ok(img) = modeltex::load_image(cat, clean)
+                            {
+                                return Ok(img);
+                            }
+                            if let Some(store) = &ifs_store
+                                && let Ok(img) = store.tex_image(clean)
+                            {
+                                return Ok(img);
+                            }
+                            if let Some(&h) = hashes.get(clean) {
+                                if let Some(store) = &ipaks
+                                    && let Ok(img) = store.tex_image(h)
+                                {
+                                    return Ok(img);
+                                }
+                                if let Some(cat) = &images
+                                    && let Ok(img) = modeltex::load_image(cat, &format!("0x{h:08x}"))
+                                {
+                                    return Ok(img);
+                                }
+                            }
+                            anyhow::bail!("image {key:?} not found")
+                        })()
+                        .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send((key, r));
+                        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        _job.set_progress(n, total_tex);
+                        if n % 16 == 0 || n == total_tex {
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
         }
     }
 
     pub(super) fn poll_map_textures(&mut self) {
         let Some(rx) = &self.mapview.tex_rx else { return };
-        let mut got = Vec::new();
-        while let Ok(x) = rx.try_recv() {
-            got.push(x);
-        }
-        for (key, r) in got {
+        const MAX_UPLOADS_PER_FRAME: usize = 32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
+        let mut uploaded = 0usize;
+        let mut more = false;
+        while let Ok((key, r)) = rx.try_recv() {
             if let (Ok(img), Some(v)) = (&r, self.mapview.viewer.as_mut()) {
                 v.upload_texture(&key, img);
                 self.mapview.tex_ok += 1;
+                uploaded += 1;
             }
             self.mapview.tex_state.insert(key, Tex::Done);
+            if uploaded >= MAX_UPLOADS_PER_FRAME || std::time::Instant::now() >= deadline {
+                more = true;
+                break;
+            }
+        }
+        if more || self.mapview.tex_state.values().any(|t| matches!(t, Tex::Loading)) {
+            self.ctx.request_repaint();
         }
     }
 
@@ -1781,6 +2329,9 @@ impl App {
         if let Some(action) = super::mapeditor::inspector_ui(&mut self.mapview, ui) {
             self.mapview.apply_action(action);
         }
+        if let Some(action) = super::mapeditor::ortho_panel_ui(&mut self.mapview, ui) {
+            self.mapview.apply_action(action);
+        }
         if !self.mapview.uploaded {
             if let Some(v) = &mut self.mapview.viewer {
                 v.set_backend(self.settings.renderer);
@@ -1789,6 +2340,7 @@ impl App {
                 v.set_model(self.mapview.model.as_deref(), &self.mapview.surface_tex, &self.mapview.surface_states, &self.mapview.surface_env);
                 v.set_lights(self.mapview.markers.clone());
                 v.set_atmosphere(if self.mapview.use_sun { self.mapview.atmosphere } else { None });
+                v.set_quality(self.mapview.quality);
                 v.set_features(self.mapview.use_normal, self.mapview.use_spec);
                 self.mapview.uploaded = true;
             }
@@ -1834,6 +2386,7 @@ impl App {
             self.open_root(base);
         }
         let mut renderer_changed = false;
+        let mut reload_for_lod = false;
         let mv = &mut self.mapview;
         ui.horizontal_wrapped(|ui| {
             ui.strong(&mv.title);
@@ -1860,16 +2413,182 @@ impl App {
                     ui.selectable_value(&mut mv.shading, s, name);
                 }
             });
+            let prev_model_lod = mv.quality.model_lod;
+            let mut quality_changed = false;
+            egui::ComboBox::from_id_salt("map_quality")
+                .selected_text(mv.quality.preset.label())
+                .show_ui(ui, |ui| {
+                    for (qp, label) in crate::render_scene::QualityPreset::SELECTABLE {
+                        if ui.selectable_label(mv.quality.preset == qp, label).clicked() {
+                            mv.quality = qp.settings();
+                            mv.use_normal = mv.quality.normal_maps;
+                            mv.use_spec = mv.quality.specular_maps;
+                            mv.show_fx = mv.quality.live_fx;
+                            quality_changed = true;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Graphics quality preset (Extra matches retail in-game max settings: mip 0, 16x AF, LOD 0 models)");
+            ui.menu_button("Advanced", |ui| {
+                ui.set_min_width(240.0);
+                ui.strong("Graphics & LOD Settings");
+                ui.separator();
+                egui::Grid::new("map_advanced_quality_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Texture Picmip").on_hover_text("r_picmip: minimum mip level (0 = full-res in-game)");
+                        egui::ComboBox::from_id_salt("adv_picmip")
+                            .selected_text(match mv.quality.picmip {
+                                0 => "0 (Extra / Full)",
+                                1 => "1 (Normal / Half)",
+                                2 => "2 (Low / Quarter)",
+                                _ => "3 (Very Low)",
+                            })
+                            .show_ui(ui, |ui| {
+                                for (v, lbl) in [(0u8, "0 (Extra / Full)"), (1, "1 (Normal / Half)"), (2, "2 (Low / Quarter)"), (3, "3 (Very Low)")] {
+                                    if ui.selectable_value(&mut mv.quality.picmip, v, lbl).changed() {
+                                        mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                                        quality_changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Texture LOD Bias").on_hover_text("r_texFilterMipBias: sampler mip bias (-1.0 sharper .. +3.0 softer)");
+                        if ui.add(egui::Slider::new(&mut mv.quality.tex_lod_bias, -1.0..=3.0).step_by(0.25).fixed_decimals(2)).changed() {
+                            mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                            quality_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Anisotropy").on_hover_text("r_texFilterAnisoMax: anisotropic filtering taps");
+                        egui::ComboBox::from_id_salt("adv_aniso")
+                            .selected_text(format!("{}x", mv.quality.anisotropy))
+                            .show_ui(ui, |ui| {
+                                for a in [1u8, 2, 4, 8, 16] {
+                                    if ui.selectable_value(&mut mv.quality.anisotropy, a, format!("{a}x")).changed() {
+                                        mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                                        quality_changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Model LOD Bias").on_hover_text("r_lodBiasRigid: static XModel LOD level (0 = full detail)");
+                        egui::ComboBox::from_id_salt("adv_model_lod")
+                            .selected_text(match mv.quality.model_lod {
+                                0 => "0 (Full / LOD0)",
+                                1 => "1 (LOD1)",
+                                2 => "2 (LOD2)",
+                                _ => "3 (LOD3)",
+                            })
+                            .show_ui(ui, |ui| {
+                                for (l, lbl) in [(0u8, "0 (Full / LOD0)"), (1, "1 (LOD1)"), (2, "2 (LOD2)"), (3, "3 (LOD3)")] {
+                                    if ui.selectable_value(&mut mv.quality.model_lod, l, lbl).changed() {
+                                        mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                                        quality_changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Lightmap Strength").on_hover_text("Baked lightmap & sun shadow intensity");
+                        if ui.add(egui::Slider::new(&mut mv.quality.lightmap_strength, 0.0..=1.5).step_by(0.05).fixed_decimals(2)).changed() {
+                            mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                            quality_changed = true;
+                        }
+                        ui.end_row();
+                    });
+                ui.separator();
+                if ui.checkbox(&mut mv.quality.normal_maps, "Normal Maps").changed() {
+                    mv.use_normal = mv.quality.normal_maps;
+                    mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                    quality_changed = true;
+                }
+                if ui.checkbox(&mut mv.quality.specular_maps, "Specular Maps").changed() {
+                    mv.use_spec = mv.quality.specular_maps;
+                    mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                    quality_changed = true;
+                }
+                if ui.checkbox(&mut mv.quality.foliage_sway, "Foliage Wind Sway").changed() {
+                    mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                    quality_changed = true;
+                }
+                if ui.checkbox(&mut mv.quality.live_fx, "Live Particle FX").changed() {
+                    mv.show_fx = mv.quality.live_fx;
+                    mv.quality.preset = crate::render_scene::QualityPreset::Custom;
+                    quality_changed = true;
+                }
+                ui.separator();
+                if ui.button("Reset to In-Game (Extra)").clicked() {
+                    mv.quality = crate::render_scene::QualityPreset::Extra.settings();
+                    mv.use_normal = mv.quality.normal_maps;
+                    mv.use_spec = mv.quality.specular_maps;
+                    mv.show_fx = mv.quality.live_fx;
+                    quality_changed = true;
+                }
+            });
+            if quality_changed {
+                if let Some(v) = &mut mv.viewer {
+                    v.set_quality(mv.quality);
+                }
+                if mv.quality.model_lod != prev_model_lod {
+                    reload_for_lod = true;
+                }
+            }
+            egui::ComboBox::from_id_salt("map_vision").selected_text(mv.vision_preset.label()).show_ui(ui, |ui| {
+                for (vp, label) in crate::vision::VisionPreset::ALL {
+                    if ui.selectable_value(&mut mv.vision_preset, vp, label).changed() {
+                        if let Some(v) = &mut mv.viewer {
+                            v.set_vision(crate::vision::VisionSettings::for_preset(vp, mv.map_vision.as_ref()));
+                        }
+                    }
+                }
+            }).response.on_hover_text("Color grading and post-FX (.vision)");
+            let prev_cam_mode = mv.camera_mode;
+            egui::ComboBox::from_id_salt("map_cam_mode").selected_text(mv.camera_mode.label()).show_ui(ui, |ui| {
+                for (cm, label) in CameraMode::ALL {
+                    ui.selectable_value(&mut mv.camera_mode, cm, label);
+                }
+            }).response.on_hover_text("Orbit, free-fly, or 1:1 CoD player walk (WASD, Space jump, Shift sprint, C crouch, Ctrl prone)");
+            if mv.camera_mode != prev_cam_mode {
+                match mv.camera_mode {
+                    CameraMode::Orbit => mv.release_cursor_lock(ui.ctx()),
+                    CameraMode::Fly => mv.set_cursor_locked(ui.ctx(), true),
+                    CameraMode::Walk => {
+                        let eye = mv.camera.eye();
+                        mv.player = crate::pmove::PlayerState::from_eye(eye);
+                        let _ = mv.ensure_collision();
+                        mv.set_cursor_locked(ui.ctx(), true);
+                    }
+                }
+            }
+            if mv.doc.is_some() {
+                egui::ComboBox::from_id_salt("map_spawns").selected_text(mv.gametype_filter.label()).show_ui(ui, |ui| {
+                    for (gt, label) in GametypeFilter::ALL {
+                        ui.selectable_value(&mut mv.gametype_filter, gt, label);
+                    }
+                }).response.on_hover_text("Highlight spawn points and objectives for a game mode");
+            }
+            egui::ComboBox::from_id_salt("map_clip").selected_text(mv.clip_overlay.label()).show_ui(ui, |ui| {
+                for (cl, label) in ClipOverlay::ALL {
+                    if ui.selectable_value(&mut mv.clip_overlay, cl, label).changed() && cl != ClipOverlay::Off {
+                        let _ = mv.ensure_collision();
+                    }
+                }
+            }).response.on_hover_text("Show collision and clip geometry overlay");
             egui::ComboBox::from_id_salt("map_cull").selected_text(match mv.cull {
-                Cull::Material => "material culling",
-                Cull::None => "no culling",
-                Cull::Back => "back faces culled",
-                Cull::Front => "front faces culled",
+                Cull::Material => "Cull: Material",
+                Cull::None => "Cull: Off",
+                Cull::Back => "Cull: Back",
+                Cull::Front => "Cull: Front",
             }).show_ui(ui, |ui| {
-                ui.selectable_value(&mut mv.cull, Cull::Material, "material culling");
-                ui.selectable_value(&mut mv.cull, Cull::None, "no culling");
-                ui.selectable_value(&mut mv.cull, Cull::Back, "back faces culled");
-                ui.selectable_value(&mut mv.cull, Cull::Front, "front faces culled");
+                ui.selectable_value(&mut mv.cull, Cull::Material, "Cull: Material");
+                ui.selectable_value(&mut mv.cull, Cull::None, "Cull: Off");
+                ui.selectable_value(&mut mv.cull, Cull::Back, "Cull: Back");
+                ui.selectable_value(&mut mv.cull, Cull::Front, "Cull: Front");
             });
             if mv.static_end > mv.world_surfaces {
                 if ui.checkbox(&mut mv.show_static, "Static models").changed() {
@@ -1939,12 +2658,11 @@ impl App {
                     }
                 }
             }
-            let fly_label = if mv.cursor_locked { "Unlock cursor (Esc)" } else { "Fly (lock cursor)" };
-            if ui.selectable_label(mv.cursor_locked, fly_label).on_hover_text("Toggle first-person WASD + mouse-look camera with cursor lock (or click viewport / press F)").clicked() {
-                let next = !mv.cursor_locked;
-                mv.set_cursor_locked(ui.ctx(), next);
+            if mv.camera_mode == CameraMode::Walk {
+                ui.weak(format!("{} · {:.0} u/s", mv.player.stance.label(), glam::Vec2::new(mv.player.vel.x, mv.player.vel.y).length()));
+            } else {
+                ui.weak(format!("{:.0} u/s", mv.fly_speed));
             }
-            ui.weak(format!("{:.0} u/s", mv.fly_speed));
             if ui.button("Close map").clicked() {
                 mv.release_cursor_lock(ui.ctx());
                 mv.active = false;
@@ -1964,15 +2682,23 @@ impl App {
         if renderer_changed {
             self.save_settings();
         }
+        if reload_for_lod
+            && let Some(path) = self.mapview.source_path.clone()
+        {
+            let title = self.mapview.title.clone();
+            self.open_map(path, title);
+        }
         let mv = &mut self.mapview;
         super::mapeditor::tool_palette_strip(mv, ui);
         let ctx = ui.ctx().clone();
         if mv.cursor_locked && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !ctx.input(|i| i.focused)) {
             mv.release_cursor_lock(&ctx);
+            mv.camera_mode = CameraMode::Orbit;
         }
         let (resp, size) = viewer::viewport_rect(ui);
         let rect = resp.rect;
         if !mv.cursor_locked && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            mv.camera_mode = CameraMode::Fly;
             mv.set_cursor_locked(&ctx, true);
         }
         if !mv.cursor_locked && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Home)) {
@@ -2093,7 +2819,44 @@ impl App {
             let fine = if self.settings.camera_style == viewer::CameraStyle::Default && ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
             viewer::camera_input(ui, &resp, rect.height(), &mut mv.camera, self.settings.camera_style, fine);
         }
-        if mv.cursor_locked || !ctx.egui_wants_keyboard_input() {
+        if mv.camera_mode == CameraMode::Walk {
+            let (fwd_in, right_in, jump, sprint, toggle_crouch, toggle_prone, dt) = ctx.input(|i| {
+                let f = (i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp)) as i32
+                    - (i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown)) as i32;
+                let r = (i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight)) as i32
+                    - (i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft)) as i32;
+                (
+                    f as f32,
+                    r as f32,
+                    i.key_pressed(egui::Key::Space),
+                    i.modifiers.shift,
+                    i.key_pressed(egui::Key::C),
+                    i.key_pressed(egui::Key::Z),
+                    i.stable_dt.clamp(0.001, 0.05),
+                )
+            });
+            let world = mv.ensure_collision();
+            let empty_world = crate::physics::CollisionWorld::new();
+            let col = world.as_deref().unwrap_or(&empty_world);
+            mv.player.step(
+                crate::pmove::MoveInput {
+                    forward: fwd_in,
+                    right: right_in,
+                    jump,
+                    sprint,
+                    toggle_crouch,
+                    toggle_prone,
+                    yaw: mv.camera.yaw,
+                },
+                dt,
+                col,
+            );
+            let eye = mv.player.eye_pos();
+            let (fwd_dir, _, _) = mv.camera.axes();
+            mv.camera.dist = 16.0;
+            mv.camera.target = eye + fwd_dir * mv.camera.dist;
+            ctx.request_repaint();
+        } else if mv.cursor_locked || !ctx.egui_wants_keyboard_input() {
             let (fwd_in, right_in, up_in, shift, alt, dt) = ctx.input(|i| {
                 let f = (i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp)) as i32
                     - (i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown)) as i32;
@@ -2133,6 +2896,10 @@ impl App {
         let tex = match &mut mv.viewer {
             Some(v) if mv.model.is_some() => {
                 v.set_backend(self.settings.renderer);
+                v.set_vision(crate::vision::VisionSettings::for_preset(
+                    mv.vision_preset,
+                    mv.map_vision.as_ref(),
+                ));
                 if mv.show_fx
                     && let Some(fx) = &mut mv.map_fx
                 {
@@ -2150,7 +2917,8 @@ impl App {
         };
         match tex {
             Some(id) => {
-                ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                let vp_painter = ui.painter_at(rect);
+                vp_painter.image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 if !mv.cursor_locked {
                     let project = |p: [f32; 3]| mv.camera.project(p, size).map(|q| Pos2::new(rect.min.x + q[0], rect.min.y + q[1]));
                     let markers = &self.theme.markers;
@@ -2158,16 +2926,56 @@ impl App {
                     let col_accent = crate::app::extras::col3(tcols.accent);
                     let col_warn = crate::app::extras::col3(tcols.warning);
                     let col_ok = crate::app::extras::col3(tcols.success);
-                    let painter = ui.painter();
+                    let painter = &vp_painter;
+                    let cull_rect = rect.expand(64.0);
 
-                    // Rapier collision debug wireframe overlay
-                    if mv.editor.show_collision_debug {
+                    // Rapier collision / clip debug wireframe overlay
+                    if mv.editor.show_collision_debug || mv.clip_overlay != ClipOverlay::Off {
                         if let Some(world) = mv.collision_cache.as_ref() {
-                            let stroke = egui::Stroke::new(1.0, col_accent.gamma_multiply(0.45));
+                            let overlay_col = match mv.clip_overlay {
+                                ClipOverlay::PlayerClip => col_ok,
+                                ClipOverlay::BulletClip => col_warn,
+                                ClipOverlay::Mantle => col_accent,
+                                ClipOverlay::Triggers => crate::app::extras::col3(tcols.error),
+                                ClipOverlay::Off | ClipOverlay::All => col_accent,
+                            };
+                            let stroke = egui::Stroke::new(1.0, overlay_col.gamma_multiply(0.5));
                             for &(a, b) in world.debug_wireframe_lines().iter().take(4800) {
                                 if let (Some(pa), Some(pb)) = (project(a.into()), project(b.into())) {
+                                    if (pa.x < cull_rect.min.x && pb.x < cull_rect.min.x)
+                                        || (pa.x > cull_rect.max.x && pb.x > cull_rect.max.x)
+                                        || (pa.y < cull_rect.min.y && pb.y < cull_rect.min.y)
+                                        || (pa.y > cull_rect.max.y && pb.y > cull_rect.max.y)
+                                    {
+                                        continue;
+                                    }
                                     painter.line_segment([pa, pb], stroke);
                                 }
+                            }
+                        }
+                    }
+
+                    // Gametype spawn & objective overlay markers
+                    if mv.gametype_filter != GametypeFilter::Off
+                        && let Some(doc) = mv.doc.as_ref()
+                    {
+                        for e in &doc.source().entities {
+                            let cls = e.get("classname").unwrap_or("");
+                            if !mv.gametype_filter.matches_classname(cls) {
+                                continue;
+                            }
+                            if let Some(pos) = crate::zone::spatial::parse_origin(e)
+                                && let Some(p2) = project(pos.into())
+                            {
+                                let col = if cls.contains("axis") || cls.contains("red") {
+                                    crate::app::extras::col3(tcols.error)
+                                } else if cls.contains("allies") || cls.contains("blue") {
+                                    col_accent
+                                } else {
+                                    col_ok
+                                };
+                                painter.circle_filled(p2, 5.0, col);
+                                painter.circle_stroke(p2, 7.0, egui::Stroke::new(1.2, col));
                             }
                         }
                     }
@@ -2267,7 +3075,7 @@ impl App {
                     if let Some(v) = &mv.viewer {
                         let stats = format!(
                             "{} · {:.1} ms · {} draws",
-                            v.active_backend().code().to_uppercase(),
+                            v.active_backend().label(),
                             v.last_render_ms(),
                             v.last_draw_calls()
                         );
@@ -2280,36 +3088,35 @@ impl App {
 
                     if let Some(selection) = mv.selection {
                         if let Some((lo, hi)) = mv.doc.as_ref().and_then(|d| mapscene::object_bounds(d.source(), selection, &mv.chrome)) {
-                            object_outline(ui.painter(), lo, hi, &project, crate::app::extras::rgb(markers.selection), 1.5);
+                            object_outline(&vp_painter, lo, hi, &project, crate::app::extras::rgb(markers.selection), 1.5);
                         }
                     }
                     // what a click would select, outlined while the pointer is over it (hidden during a drag)
                     if mv.drag.is_none() {
                         if let Some(hover) = mv.hover_object.filter(|h| Some(*h) != mv.selection) {
                             if let Some((lo, hi)) = mv.doc.as_ref().and_then(|d| mapscene::object_bounds(d.source(), hover, &mv.chrome)) {
-                                object_outline(ui.painter(), lo, hi, &project, crate::app::extras::rgb(markers.hover), 1.0);
+                                object_outline(&vp_painter, lo, hi, &project, crate::app::extras::rgb(markers.hover), 1.0);
                             }
                         }
                     }
                     if let Some((_, start, axes)) = mv.gizmo(rect, size) {
-                        let painter = ui.painter();
                         let colors = [crate::app::extras::rgb(markers.gizmo_x), crate::app::extras::rgb(markers.gizmo_y), crate::app::extras::rgb(markers.gizmo_z)];
                         for (axis, handle) in axes.iter().enumerate() {
                             let Some(handle) = handle else { continue };
-                            painter.line_segment([start, handle.end], egui::Stroke::new(3.0, colors[axis]));
-                            painter.circle_filled(handle.end, 5.0, colors[axis]);
+                            vp_painter.line_segment([start, handle.end], egui::Stroke::new(3.0, colors[axis]));
+                            vp_painter.circle_filled(handle.end, 5.0, colors[axis]);
                         }
                     }
                 }
                 if let (true, Some(text)) = (mv.show_lights, highlight.and_then(|i| mv.marker_info.get(i))) {
-                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::monospace(12.0), Color32::WHITE);
+                    let galley = vp_painter.layout_no_wrap(text.clone(), egui::FontId::monospace(12.0), Color32::WHITE);
                     let at = rect.left_bottom() + egui::vec2(8.0, -8.0 - galley.size().y);
-                    ui.painter().rect_filled(Rect::from_min_size(at - egui::vec2(4.0, 2.0), galley.size() + egui::vec2(8.0, 4.0)), 3.0, Color32::from_black_alpha(190));
-                    ui.painter().galley(at, galley, Color32::WHITE);
+                    vp_painter.rect_filled(Rect::from_min_size(at - egui::vec2(4.0, 2.0), galley.size() + egui::vec2(8.0, 4.0)), 3.0, Color32::from_black_alpha(190));
+                    vp_painter.galley(at, galley, Color32::WHITE);
                 }
                 if mv.cursor_locked {
                     let c = rect.center();
-                    let p = ui.painter();
+                    let p = &vp_painter;
                     let bg = egui::Stroke::new(3.0, Color32::from_black_alpha(160));
                     let fg = egui::Stroke::new(1.5, Color32::from_white_alpha(220));
                     for stroke in [bg, fg] {

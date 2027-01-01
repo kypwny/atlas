@@ -52,6 +52,11 @@ pub fn bind_pose(skel: &Skeleton) -> Vec<Xform> {
 }
 
 /// Model-space transform of every bone at `frame` of `anim`.
+///
+/// Follows Call of Duty's `XAnim` convention: hand/body bones in absolute viewmodel animations
+/// (`asset_type == 1`) use local translations directly, while descendants of `j_gun` (such as
+/// `j_bolt`, `j_slide`, `j_clip`, `j_hammer`, `j_handle`) and relative animations (`asset_type == 0`)
+/// apply translations relative to their bind local position (`bind_p + anim_p`).
 pub fn pose(skel: &Skeleton, anim: &Animation, frame: f32) -> Vec<Xform> {
     let n = skel.names.len();
     let track_by_hash: std::collections::HashMap<u64, usize> = anim
@@ -60,6 +65,15 @@ pub fn pose(skel: &Skeleton, anim: &Animation, frame: f32) -> Vec<Xform> {
         .enumerate()
         .map(|(idx, t)| (crate::rig::bone_hash(&t.name), idx))
         .collect();
+    let mut is_or_under_j_gun = vec![false; n];
+    let mut under_j_gun = vec![false; n];
+    for i in 0..n {
+        let p = skel.parents[i];
+        let parent_gun = p >= 0 && (p as usize) < i && is_or_under_j_gun[p as usize];
+        under_j_gun[i] = parent_gun;
+        is_or_under_j_gun[i] = parent_gun || skel.names[i].eq_ignore_ascii_case("j_gun");
+    }
+    let relative_all = anim.asset_type == 0;
     let mut world: Vec<Xform> = Vec::with_capacity(n);
     for i in 0..n {
         let track = track_by_hash
@@ -69,7 +83,11 @@ pub fn pose(skel: &Skeleton, anim: &Animation, frame: f32) -> Vec<Xform> {
             .or_else(|| anim.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(&skel.names[i])));
         let (bind_q, bind_p) = skel.local[i];
         let rot = track.and_then(|t| t.rotation_at(frame)).map(quat).unwrap_or_else(|| quat(bind_q));
-        let pos = track.and_then(|t| t.translation_at(frame)).map(Vec3::from).unwrap_or_else(|| Vec3::from(bind_p));
+        let pos = match track.and_then(|t| t.translation_at(frame)).map(Vec3::from) {
+            Some(tp) if under_j_gun[i] || relative_all => Vec3::from(bind_p) + tp,
+            Some(tp) => tp,
+            None => Vec3::from(bind_p),
+        };
         let local = Xform { rot, pos };
         // bones come after their parents in the stored order
         let w = match skel.parents[i] {
@@ -79,6 +97,21 @@ pub fn pose(skel: &Skeleton, anim: &Animation, frame: f32) -> Vec<Xform> {
         world.push(w);
     }
     world
+}
+
+/// Samples a CoD `viewmodel_*_ads_up` animation's `tag_ads` overlay track at `ads_blend` (`0.0..=1.0`).
+///
+/// In retail CoD, `ads_up` is a 1-track animation driving `tag_ads` from `(0,0,0)` (hip) to the
+/// weapon's exact sight-aligned view-space offset (ADS), layered on top of `idle`/`fire`.
+pub fn sample_tag_ads(ads_anim: &Animation, ads_blend: f32) -> Option<Xform> {
+    let track = ads_anim
+        .tracks
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case("tag_ads"))?;
+    let frame = ads_blend.clamp(0.0, 1.0) * (ads_anim.num_frames as f32);
+    let rot = track.rotation_at(frame).map(quat).unwrap_or(Quat::IDENTITY);
+    let pos = track.translation_at(frame).map(Vec3::from).unwrap_or(Vec3::ZERO);
+    Some(Xform { rot, pos })
 }
 
 /// Evaluates root motion (`anim.delta`) at `frame`, returning `IDENTITY` when absent.
@@ -371,5 +404,51 @@ mod tests {
 
         let attached = attached_xform(&s, &p, "child", Xform { rot: Quat::IDENTITY, pos: Vec3::new(0.0, 2.0, 0.0) }).unwrap();
         assert!((attached.pos - Vec3::new(11.0, 2.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn j_gun_child_bones_apply_relative_translation_from_bind_pose() {
+        let skel = Skeleton {
+            names: vec!["j_gun".into(), "j_bolt".into()],
+            parents: vec![-1, 0],
+            local: vec![([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]), ([0.0, 0.0, 0.0, 1.0], [-1.2, 0.1, 1.7])],
+            global: vec![([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]), ([0.0, 0.0, 0.0, 1.0], [-1.2, 0.1, 1.7])],
+        };
+        let a = anim(vec![BoneTrack {
+            name: "j_bolt".into(),
+            rot: Rotation::None,
+            trans: Translation::Keys { at: vec![0, 1], v: vec![[0.0, 0.0, 0.0], [-2.0, 0.0, 0.0]] },
+        }]);
+        let p0 = pose(&skel, &a, 0.0);
+        let p1 = pose(&skel, &a, 1.0);
+        // Frame 0: zero delta keeps j_bolt at its bind position (-1.2, 0.1, 1.7).
+        assert!((p0[1].pos - Vec3::new(-1.2, 0.1, 1.7)).length() < 1e-5);
+        // Frame 1: -2.0 delta slides j_bolt back to (-3.2, 0.1, 1.7).
+        assert!((p1[1].pos - Vec3::new(-3.2, 0.1, 1.7)).length() < 1e-5);
+    }
+
+    #[test]
+    fn sample_tag_ads_interpolates_from_hip_to_sight_offset() {
+        let ads = Animation {
+            name: "viewmodel_cheytac_ads_up".into(),
+            num_frames: 10,
+            frame_rate: 30.0,
+            looped: false,
+            asset_type: 1,
+            delta: None,
+            tracks: vec![BoneTrack {
+                name: "tag_ads".into(),
+                rot: Rotation::None,
+                trans: Translation::Keys {
+                    at: vec![0, 10],
+                    v: vec![[0.0, 0.0, 0.0], [-6.0, 4.0, 0.6]],
+                },
+            }],
+            notifies: vec![],
+        };
+        let hip = sample_tag_ads(&ads, 0.0).unwrap();
+        let full = sample_tag_ads(&ads, 1.0).unwrap();
+        assert!(hip.pos.length() < 1e-5);
+        assert!((full.pos - Vec3::new(-6.0, 4.0, 0.6)).length() < 1e-4);
     }
 }

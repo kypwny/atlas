@@ -36,7 +36,6 @@ impl OutlinerFilter {
 }
 
 /// UI state owned by the Map Editor panels (persisted across frames while a map is open).
-#[derive(Default)]
 pub(super) struct EditorState {
     pub(super) outliner_open: bool,
     pub(super) inspector_open: bool,
@@ -63,9 +62,66 @@ pub(super) struct EditorState {
     pub(super) scatter: crate::zone::scatter::ScatterSettings,
     /// Cached CSG / colltree rebuild summary.
     pub(super) csg_summary: Option<String>,
+    /// Synchronized 2D Radiant orthographic viewport state.
+    pub(super) ortho_open: bool,
+    pub(super) ortho_plane: crate::zone::csg::OrthoPlane,
+    pub(super) ortho_center: [f64; 2],
+    pub(super) ortho_zoom: f32,
+    pub(super) ortho_draw_brush: bool,
+    pub(super) ortho_drag_start: Option<[f64; 2]>,
+    /// Brush creation & editing buffers.
+    pub(super) brush_material: String,
+    pub(super) hollow_thickness: f64,
+    /// Selected entity preset index for quick placement.
+    pub(super) entity_preset: usize,
     /// True once auto-open defaults have been applied for the current editable map.
     initialized: bool,
 }
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            outliner_open: false,
+            inspector_open: false,
+            filter: OutlinerFilter::All,
+            search: String::new(),
+            max_rows: 200,
+            transform_dragging: false,
+            plan_summary: None,
+            volume_filters: Default::default(),
+            trigger_preview: Default::default(),
+            audio_preview: Default::default(),
+            nav_start: None,
+            nav_goal: None,
+            nav_summary: None,
+            show_collision_debug: false,
+            scatter: Default::default(),
+            csg_summary: None,
+            ortho_open: false,
+            ortho_plane: crate::zone::csg::OrthoPlane::XY,
+            ortho_center: [0.0, 0.0],
+            ortho_zoom: 0.2,
+            ortho_draw_brush: false,
+            ortho_drag_start: None,
+            brush_material: "caulk".to_string(),
+            hollow_thickness: 16.0,
+            entity_preset: 0,
+            initialized: false,
+        }
+    }
+}
+
+const ENTITY_PRESETS: [&str; 9] = [
+    "script_origin",
+    "script_model",
+    "info_player_start",
+    "mp_tdm_spawn_allies_start",
+    "mp_tdm_spawn_axis_start",
+    "trigger_multiple",
+    "trigger_hurt",
+    "light",
+    "reflection_probe",
+];
 
 impl EditorState {
     pub(super) fn reset_for_map(&mut self, editable: bool) {
@@ -268,9 +324,9 @@ pub(super) fn outliner_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspect
                 ui.separator();
 
                 // Filtered list
-                let (rows, total) = {
-                    let source = mv.doc.as_ref().unwrap().source();
-                    build_outliner_rows(source, mv.editor.filter, &mv.editor.search, mv.editor.max_rows.max(50))
+                let (rows, total) = match mv.doc.as_ref() {
+                    Some(doc) => build_outliner_rows(doc.source(), mv.editor.filter, &mv.editor.search, mv.editor.max_rows.max(50)),
+                    None => (Vec::new(), 0),
                 };
 
                 let layers_reserve = 180.0_f32.min(ui.available_height() * 0.35);
@@ -382,6 +438,8 @@ pub(super) fn tool_palette_strip(mv: &mut MapView, ui: &mut egui::Ui) {
                     .on_hover_text("Toggle Scene Outliner & Layers panel");
                 ui.toggle_value(&mut mv.editor.inspector_open, "Inspector")
                     .on_hover_text("Toggle Object Inspector panel");
+                ui.toggle_value(&mut mv.editor.ortho_open, "2D View")
+                    .on_hover_text("Toggle synchronized 2D orthographic blueprint (XY / XZ / YZ) with brush drawing");
                 ui.separator();
 
                 // Transform modes
@@ -574,7 +632,7 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                 }
 
                 // Tier 1 & 2: Volume filters, target wiring, AI pathnode A* test, trigger stepper, spatial audio preview
-                egui::CollapsingHeader::new("Simulation & Spatial Tools")
+                egui::CollapsingHeader::new("Tools & Overlays")
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.label(egui::RichText::new("Visibility filters").small().strong());
@@ -636,7 +694,7 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                                 });
                                 if is_trigger {
                                     ui.separator();
-                                    ui.label(egui::RichText::new("Kinematic Trigger Stepper").small().strong());
+                                    ui.label(egui::RichText::new("Trigger Preview").small().strong());
                                     ui.horizontal(|ui| {
                                         if ui.small_button("Test Trigger").clicked() {
                                             mv.editor.trigger_preview = crate::zone::spatial::TriggerPreview::start(source, ent_idx);
@@ -668,8 +726,8 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
 
                             // AI Pathnode graph & A* test
                             ui.separator();
-                            ui.label(egui::RichText::new("Pathnode Graph & A*").small().strong());
-                            if ui.small_button("Analyze & test path").clicked() {
+                            ui.label(egui::RichText::new("AI Paths").small().strong());
+                            if ui.small_button("Check AI Paths").clicked() {
                                 let g = crate::zone::spatial::NavGraph::from_entities(&source.entities, 256.0);
                                 let islands = g.connected_components();
                                 let mut summary = format!("{} node(s), {} island(s)", g.nodes.len(), islands.len());
@@ -687,10 +745,25 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                                 ui.label(egui::RichText::new(summary).monospace().small());
                             }
 
-                            // CSG / Collision Tree check
+                            // CSG / Collision Tree check & Scatter Painter
                             ui.separator();
-                            ui.label(egui::RichText::new("CSG & ClipTree").small().strong());
-                            if ui.small_button("Check ClipTree rebuild").clicked() {
+                            ui.label(egui::RichText::new("Model Scatter Brush").small().strong());
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut mv.editor.scatter.model_name).hint_text("xmodel name").desired_width(140.0));
+                                if ui.small_button("Scatter").on_hover_text("Scatter models around camera target onto map collision (1 undo step)").clicked() {
+                                    action = Some(InspectorAction::ScatterHere);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut mv.editor.scatter.radius).range(16.0..=2048.0).prefix("r ").suffix(" u"));
+                                ui.add(egui::DragValue::new(&mut mv.editor.scatter.min_spacing).range(4.0..=512.0).prefix("gap ").suffix(" u"));
+                                ui.add(egui::DragValue::new(&mut mv.editor.scatter.count).range(1..=64).prefix("n "));
+                            });
+                            ui.checkbox(&mut mv.editor.scatter.align_to_normal, "Align to surface normal");
+
+                            ui.separator();
+                            ui.label(egui::RichText::new("Collision Tree").small().strong());
+                            if ui.small_button("Check Collision Tree").clicked() {
                                 let (tree, missed) = crate::zone::csg::rebuild_and_check_colltree(&source.world, 4);
                                 mv.editor.csg_summary = Some(format!(
                                     "{} brush(es) -> {} tree node(s), {} missed",
@@ -724,15 +797,31 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                                 ));
                             }
                             ui.add_space(4.0);
-                            ui.weak("Select an object in the Outliner or click it in the 3D view.");
+                            ui.weak("Select an object in the Outliner, 2D View, or 3D viewport.");
                             ui.add_space(8.0);
-                            if ui
-                                .button(extras::icon_label_text(Icon::Add, "Add entity here", &icons))
-                                .on_hover_text("Create a script_origin at the camera target")
-                                .clicked()
-                            {
-                                action = Some(InspectorAction::AddEntity);
-                            }
+                            ui.label(egui::RichText::new("Place Entity").small().strong());
+                            ui.horizontal(|ui| {
+                                let cur = ENTITY_PRESETS.get(mv.editor.entity_preset).copied().unwrap_or("script_origin");
+                                egui::ComboBox::from_id_salt("map_ent_preset").selected_text(cur).show_ui(ui, |ui| {
+                                    for (i, &name) in ENTITY_PRESETS.iter().enumerate() {
+                                        ui.selectable_value(&mut mv.editor.entity_preset, i, name);
+                                    }
+                                });
+                                if ui.button(extras::icon_label_text(Icon::Add, "Place", &icons)).clicked() {
+                                    action = Some(InspectorAction::AddEntityPreset(cur.to_string()));
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new("Create Brush").small().strong());
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut mv.editor.brush_material).hint_text("material").desired_width(120.0));
+                                if ui.button("Add 128u Box").on_hover_text("Create a 128×128×128 grid-snapped brush at camera target").clicked() {
+                                    action = Some(InspectorAction::AddBoxBrush {
+                                        size: [128.0, 128.0, 128.0],
+                                        material: mv.editor.brush_material.clone(),
+                                    });
+                                }
+                            });
                             if let Some(message) = &mv.message {
                                 ui.add_space(8.0);
                                 ui.separator();
@@ -945,7 +1034,7 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                                     action = Some(InspectorAction::Delete);
                                 }
                             }
-                            Object::Brush { .. } => {
+                            Object::Brush { model, .. } => {
                                 egui::Grid::new("map_brush_grid")
                                     .num_columns(2)
                                     .spacing([8.0, 4.0])
@@ -957,8 +1046,58 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
                                             ui.end_row();
                                         }
                                     });
-                                ui.add_space(4.0);
-                                ui.weak("Brush shape editing arrives in Phase 4; move static models and entities here.");
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.label(egui::RichText::new("Surface & Contents").small().strong());
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut mv.editor.brush_material).hint_text("material").desired_width(130.0));
+                                    if ui.small_button("Apply material").clicked() {
+                                        action = Some(InspectorAction::SetBrushMaterial(mv.editor.brush_material.clone()));
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, flag) in [
+                                        ("Solid", 0x1u32),
+                                        ("Player Clip", 0x10000),
+                                        ("Bullet Clip", 0x2000),
+                                        ("Mantle", 0x2000000),
+                                        ("Trigger", 0x40000000),
+                                    ] {
+                                        if ui.small_button(label).clicked() {
+                                            action = Some(InspectorAction::SetBrushContents(flag));
+                                        }
+                                    }
+                                });
+                                if model == 0 {
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("CSG Operations").small().strong());
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut mv.editor.hollow_thickness).range(2.0..=128.0).suffix(" u"));
+                                        if ui.small_button("Hollow").on_hover_text("Replace brush with 6 hollow walls").clicked() {
+                                            action = Some(InspectorAction::HollowBrush { thickness: mv.editor.hollow_thickness });
+                                        }
+                                        if ui.small_button("Subtract").on_hover_text("Carve this brush out of overlapping world brushes").clicked() {
+                                            action = Some(InspectorAction::SubtractBrush);
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.weak("Clip half:");
+                                        for (label, axis, pos) in [
+                                            ("+X", 0, true), ("-X", 0, false),
+                                            ("+Y", 1, true), ("-Y", 1, false),
+                                            ("+Z", 2, true), ("-Z", 2, false),
+                                        ] {
+                                            if ui.small_button(label).clicked() {
+                                                action = Some(InspectorAction::ClipBrush { axis, positive: pos });
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    if ui.button(extras::icon_label_text(Icon::Delete, "Delete brush", &icons)).clicked() {
+                                        action = Some(InspectorAction::Delete);
+                                    }
+                                }
                             }
                         }
 
@@ -1008,6 +1147,223 @@ pub(super) fn inspector_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<Inspec
 
     let _ = mapscene::object_bounds; // keep import clear for future bounds readout
     action
+}
+
+/// Synchronized Radiant-style 2D orthographic blueprint (`XY` / `XZ` / `YZ`) with pan/zoom,
+/// click-to-select, and drag-to-draw snapped world brushes.
+pub(super) fn ortho_panel_ui(mv: &mut MapView, ui: &mut egui::Ui) -> Option<InspectorAction> {
+    if mv.doc.is_none() || !mv.editor.ortho_open {
+        return None;
+    }
+    let colors = mv.colors.clone();
+    let mut created_brush: Option<crate::zone::mapsrc::Brush> = None;
+
+    egui::Panel::bottom("map_ortho_panel")
+        .resizable(true)
+        .default_size(240.0)
+        .min_size(160.0)
+        .show(ui, |ui| {
+            super::fixed_panel_ui(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("2D ORTHO")
+                            .small()
+                            .strong()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    for (plane, label) in [
+                        (crate::zone::csg::OrthoPlane::XY, "XY (Top)"),
+                        (crate::zone::csg::OrthoPlane::XZ, "XZ (Front)"),
+                        (crate::zone::csg::OrthoPlane::YZ, "YZ (Side)"),
+                    ] {
+                        ui.selectable_value(&mut mv.editor.ortho_plane, plane, label);
+                    }
+                    ui.separator();
+                    ui.toggle_value(&mut mv.editor.ortho_draw_brush, "Draw Brush")
+                        .on_hover_text("Drag on the 2D grid to create a snapped 128u-tall world brush");
+                    if ui.small_button("Center on camera").clicked() {
+                        let t = mv.camera_pos();
+                        mv.editor.ortho_center = mv.editor.ortho_plane.project([t.x as f64, t.y as f64, t.z as f64]);
+                    }
+                    ui.weak(format!("zoom {:.2}x · right-drag pan · wheel zoom", mv.editor.ortho_zoom));
+                });
+                ui.add_space(4.0);
+
+                let avail = ui.available_size();
+                let (rect, resp) = ui.allocate_exact_size(avail.max(egui::vec2(120.0, 100.0)), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 4.0, extras::rgb(mv.chrome.viewport_bg));
+
+                let plane = mv.editor.ortho_plane;
+                let zoom = mv.editor.ortho_zoom.clamp(0.02, 4.0) as f64;
+                let center = mv.editor.ortho_center;
+                let to_screen = |uv: [f64; 2]| -> egui::Pos2 {
+                    let sx = rect.center().x + ((uv[0] - center[0]) * zoom) as f32;
+                    let sy = rect.center().y - ((uv[1] - center[1]) * zoom) as f32;
+                    egui::Pos2::new(sx, sy)
+                };
+                let to_world = |p: egui::Pos2| -> [f64; 2] {
+                    let u = center[0] + f64::from(p.x - rect.center().x) / zoom;
+                    let v = center[1] - f64::from(p.y - rect.center().y) / zoom;
+                    [u, v]
+                };
+
+                // Pan & zoom
+                if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
+                    let d = resp.drag_delta();
+                    mv.editor.ortho_center[0] -= f64::from(d.x) / zoom;
+                    mv.editor.ortho_center[1] += f64::from(d.y) / zoom;
+                }
+                if resp.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll != 0.0 {
+                        mv.editor.ortho_zoom = (mv.editor.ortho_zoom * (scroll * 0.002).exp()).clamp(0.02, 4.0);
+                    }
+                }
+
+                // Grid lines
+                let step = (mv.grid.max(16.0) * (64.0 / (mv.grid.max(16.0) * zoom)).max(1.0).ceil()).max(16.0);
+                let wmin = to_world(egui::Pos2::new(rect.left(), rect.bottom()));
+                let wmax = to_world(egui::Pos2::new(rect.right(), rect.top()));
+                let grid_col = extras::col(colors.weak_text).gamma_multiply(0.22);
+                let axis_col = extras::col(colors.accent).gamma_multiply(0.5);
+                let mut gx = (wmin[0] / step).floor() * step;
+                let mut guard = 0;
+                while gx <= wmax[0] && guard < 128 {
+                    let p0 = to_screen([gx, wmin[1]]);
+                    let p1 = to_screen([gx, wmax[1]]);
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.0, if gx.abs() < 1e-3 { axis_col } else { grid_col }));
+                    gx += step;
+                    guard += 1;
+                }
+                let mut gy = (wmin[1] / step).floor() * step;
+                guard = 0;
+                while gy <= wmax[1] && guard < 128 {
+                    let p0 = to_screen([wmin[0], gy]);
+                    let p1 = to_screen([wmax[0], gy]);
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.0, if gy.abs() < 1e-3 { axis_col } else { grid_col }));
+                    gy += step;
+                    guard += 1;
+                }
+
+                // Draw world brushes, static models, and entities
+                let brush_col = extras::col(colors.weak_text).gamma_multiply(0.65);
+                let sel_col = extras::col(colors.accent);
+                let ent_col = extras::col(colors.success);
+                let stat_col = extras::col(colors.warning);
+                if let Some(doc) = mv.doc.as_ref() {
+                    let src = doc.source();
+                    for (bi, b) in src.world.iter().enumerate() {
+                        if let Some(aabb) = crate::zone::csg::brush_aabb(b) {
+                            let p0 = to_screen(plane.project([f64::from(aabb.lo[0]), f64::from(aabb.lo[1]), f64::from(aabb.lo[2])]));
+                            let p1 = to_screen(plane.project([f64::from(aabb.hi[0]), f64::from(aabb.hi[1]), f64::from(aabb.hi[2])]));
+                            let r = egui::Rect::from_two_pos(p0, p1);
+                            let selected = mv.selection == Some(Object::Brush { model: 0, brush: bi });
+                            painter.rect_stroke(r, 0.0, egui::Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { sel_col } else { brush_col }), egui::StrokeKind::Middle);
+                        }
+                    }
+                    for (si, m) in src.models.iter().enumerate() {
+                        let p = to_screen(plane.project(m.origin));
+                        let selected = mv.selection == Some(Object::Static(si));
+                        painter.circle_filled(p, if selected { 4.5 } else { 2.5 }, if selected { sel_col } else { stat_col });
+                    }
+                    for (ei, e) in src.entities.iter().enumerate() {
+                        if let Some(o) = crate::zone::spatial::parse_origin(e) {
+                            let p = to_screen(plane.project([f64::from(o.x), f64::from(o.y), f64::from(o.z)]));
+                            let selected = mv.selection == Some(Object::Entity(ei));
+                            painter.circle_filled(p, if selected { 4.5 } else { 2.5 }, if selected { sel_col } else { ent_col });
+                        }
+                    }
+                }
+
+                // Interactive brush drag-draw or click-to-select
+                if mv.editor.ortho_draw_brush {
+                    if resp.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(pos) = resp.interact_pointer_pos()
+                    {
+                        let w = to_world(pos);
+                        mv.editor.ortho_drag_start = Some([
+                            crate::zone::csg::OrthoPlane::snap(w[0], mv.grid),
+                            crate::zone::csg::OrthoPlane::snap(w[1], mv.grid),
+                        ]);
+                    }
+                    if let (Some(start), Some(cur_pos)) = (mv.editor.ortho_drag_start, resp.interact_pointer_pos()) {
+                        let w = to_world(cur_pos);
+                        let end = [
+                            crate::zone::csg::OrthoPlane::snap(w[0], mv.grid),
+                            crate::zone::csg::OrthoPlane::snap(w[1], mv.grid),
+                        ];
+                        let r = egui::Rect::from_two_pos(to_screen(start), to_screen(end));
+                        painter.rect_stroke(r, 0.0, egui::Stroke::new(2.0, sel_col), egui::StrokeKind::Middle);
+                        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                            mv.editor.ortho_drag_start = None;
+                            let du = (end[0] - start[0]).abs();
+                            let dv = (end[1] - start[1]).abs();
+                            if du >= 4.0 && dv >= 4.0 {
+                                let depth = match plane {
+                                    crate::zone::csg::OrthoPlane::XY => f64::from(mv.camera_pos().z),
+                                    crate::zone::csg::OrthoPlane::XZ => f64::from(mv.camera_pos().y),
+                                    crate::zone::csg::OrthoPlane::YZ => f64::from(mv.camera_pos().x),
+                                };
+                                let a = plane.unproject([start[0].min(end[0]), start[1].min(end[1])], depth - 64.0);
+                                let b = plane.unproject([start[0].max(end[0]), start[1].max(end[1])], depth + 64.0);
+                                let lo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+                                let hi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+                                let mat = if mv.editor.brush_material.trim().is_empty() { "caulk" } else { mv.editor.brush_material.trim() };
+                                created_brush = Some(crate::zone::csg::axis_aligned_brush(lo, hi, mat));
+                            }
+                        }
+                    }
+                } else if resp.clicked()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                    && let Some(doc) = mv.doc.as_ref()
+                {
+                    let src = doc.source();
+                    let mut best: Option<(f32, Object)> = None;
+                    for (si, m) in src.models.iter().enumerate() {
+                        let d = to_screen(plane.project(m.origin)).distance(pos);
+                        if d < 10.0 && best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, Object::Static(si)));
+                        }
+                    }
+                    for (ei, e) in src.entities.iter().enumerate() {
+                        if let Some(o) = crate::zone::spatial::parse_origin(e) {
+                            let d = to_screen(plane.project([f64::from(o.x), f64::from(o.y), f64::from(o.z)])).distance(pos);
+                            if d < 10.0 && best.is_none_or(|(bd, _)| d < bd) {
+                                best = Some((d, Object::Entity(ei)));
+                            }
+                        }
+                    }
+                    if best.is_none() {
+                        for (bi, b) in src.world.iter().enumerate() {
+                            if let Some(aabb) = crate::zone::csg::brush_aabb(b) {
+                                let p0 = to_screen(plane.project([f64::from(aabb.lo[0]), f64::from(aabb.lo[1]), f64::from(aabb.lo[2])]));
+                                let p1 = to_screen(plane.project([f64::from(aabb.hi[0]), f64::from(aabb.hi[1]), f64::from(aabb.hi[2])]));
+                                if egui::Rect::from_two_pos(p0, p1).contains(pos) {
+                                    best = Some((0.0, Object::Brush { model: 0, brush: bi }));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, obj)) = best {
+                        mv.selection = Some(obj);
+                    }
+                }
+            });
+        });
+
+    if let Some(brush) = created_brush
+        && let Some(doc) = mv.doc.as_mut()
+    {
+        doc.checkpoint();
+        doc.source_mut().world.push(brush);
+        let idx = doc.source().world.len() - 1;
+        mv.selection = Some(Object::Brush { model: 0, brush: idx });
+        mv.rebuild_layers();
+        mv.message = Some(format!("drew world brush #{idx} in 2D view"));
+    }
+    None
 }
 
 #[cfg(test)]

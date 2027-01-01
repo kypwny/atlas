@@ -246,6 +246,15 @@ pub fn map_data_of_iw6_zone(zone: &iw6::Zone) -> Option<IwMapData> {
 
     let mut by_material: HashMap<String, usize> = HashMap::new();
     let (mut names, mut textures, mut surfaces): (Vec<String>, Vec<SurfaceTextures>, Vec<Surface>) = Default::default();
+    let mut states: Vec<Option<crate::modelindex::MaterialState>> = Vec::new();
+    let mut env: Vec<Option<[f32; 4]>> = Vec::new();
+
+    let env_of = |em: &ExportMaterial| -> Option<[f32; 4]> {
+        em.constants
+            .iter()
+            .find(|(k, _)| k == "envMapParms")
+            .map(|(_, v)| *v)
+    };
 
     let mut append_world_surf = |s: &PendingSurf, transform: Option<([f32; 3], [[f32; 3]; 3])>| {
         let n = 3 * s.tri_count;
@@ -260,9 +269,15 @@ pub fn map_data_of_iw6_zone(zone: &iw6::Zone) -> Option<IwMapData> {
             .mat_id
             .and_then(|id| mats_by_id.get(&id).cloned())
             .unwrap_or_else(|| ("unknown".into(), SurfaceTextures::default()));
+        if crate::modelindex::MaterialState::is_camera_hidden_material(&name, None) {
+            return;
+        }
+        let em = s.mat_id.and_then(|id| export_mats.get(&id));
         let slot = *by_material.entry(name.clone()).or_insert_with(|| {
             names.push(name.clone());
             textures.push(tex.clone());
+            states.push(em.and_then(|m| m.state));
+            env.push(em.and_then(env_of));
             surfaces.push(Surface {
                 vertices: Vec::new(),
                 indices: Vec::new(),
@@ -341,15 +356,19 @@ pub fn map_data_of_iw6_zone(zone: &iw6::Zone) -> Option<IwMapData> {
             std::array::from_fn(|k| p[0] * a[0][k] + p[1] * a[1][k] + p[2] * a[2][k])
         };
         for part in &lod0.parts {
-            let (mname, tex) = m
-                .materials
-                .get(part.material)
-                .map(|em| (em.name.clone(), em.textures.clone()))
+            let em = m.materials.get(part.material);
+            let (mname, tex) = em
+                .map(|x| (x.name.clone(), x.textures.clone()))
                 .unwrap_or_else(|| ("unknown".into(), SurfaceTextures::default()));
             let clean = mname.trim_start_matches(',').to_string();
+            if crate::modelindex::MaterialState::is_camera_hidden_material(&clean, None) {
+                continue;
+            }
             let slot = *by_static_mat.entry(clean.clone()).or_insert_with(|| {
                 names.push(clean);
                 textures.push(tex);
+                states.push(em.and_then(|x| x.state));
+                env.push(em.and_then(env_of));
                 surfaces.push(Surface {
                     vertices: Vec::new(),
                     indices: Vec::new(),
@@ -387,6 +406,8 @@ pub fn map_data_of_iw6_zone(zone: &iw6::Zone) -> Option<IwMapData> {
         },
         names,
         textures,
+        states,
+        env,
         lights,
         world_surfaces,
         scene_extras: crate::render_scene::WorldSceneExtras {

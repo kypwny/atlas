@@ -8,7 +8,7 @@
 //! written atomically via a temporary sibling file.
 
 use crate::ifs_cache::{Fingerprint, fingerprint};
-use crate::zone::iw_assets::{SoundAliasDef, WeaponBundle, WeaponSlotAnim};
+use crate::zone::iw_assets::{CodolWeaponRecipes, SoundAliasDef, WeaponBundle, WeaponDetailCamo, WeaponPartAttachment, WeaponSlotAnim};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC_INDEX: &[u8; 8] = b"CZINDEX1";
 const MAGIC_MODELS: &[u8; 8] = b"CZMDLEX1";
-const MAGIC_WEAPONS: &[u8; 8] = b"CZWPNSC4";
+const MAGIC_WEAPONS: &[u8; 8] = b"CZWPNSC8";
 const MAGIC_T6IMG: &[u8; 8] = b"CZT6IMG1";
+const MAGIC_PRESENCE: &[u8; 8] = b"CZPRES01";
 const MAGIC_LZ4: &[u8; 8] = b"ATLZ4\x01\0\0";
 
 /// Default upper bound for Atlas on-disk metadata caches (`64 MiB`).
@@ -83,7 +84,8 @@ fn active_cache_dir() -> Option<PathBuf> {
 
 fn is_cache_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
-    (name.starts_with("zone-") || name.starts_with("ifs-") || name.starts_with("install-")) && name.ends_with(".bin")
+    (name.starts_with("zone-") || name.starts_with("ifs-") || name.starts_with("install-") || name.starts_with("model-index-"))
+        && name.ends_with(".bin")
 }
 
 /// Measures the number and total size of Atlas metadata cache files on disk.
@@ -558,6 +560,20 @@ impl ModelExportCache {
         }
         atomic_write(path, &out)
     }
+
+    /// Assembles all cached per-zone TSV chunks into a single model index string in deterministic key order.
+    #[must_use]
+    pub fn to_index_text(&self) -> String {
+        let mut keys: Vec<&String> = self.zones.keys().collect();
+        keys.sort();
+        let mut out = String::from("#codol-zone-export 1\n");
+        for k in keys {
+            if let Some((_, chunk)) = self.zones.get(k) {
+                out.push_str(chunk);
+            }
+        }
+        out
+    }
 }
 
 // ---- 3. Per-zone weapon + sound-alias + localize scan cache (`collect_weapons_with`) ----------------
@@ -573,6 +589,8 @@ pub struct WeaponZoneEntry {
     pub weapon_stats: Vec<CompactWeaponAttrs>,
     pub sound_aliases: Vec<SoundAliasDef>,
     pub localize: Vec<(String, String)>,
+    /// CoDOL 3.19 cross-zone modular weapon recipes (`mp/coweapmodels/*`, `mp/coweapitems/*`, `mp/coweapitemswea.csv`).
+    pub recipes: CodolWeaponRecipes,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -585,10 +603,29 @@ fn put_weapon(out: &mut Vec<u8>, w: &WeaponBundle) {
     put_str(out, &w.display_name);
     put_str(out, &w.zone);
     put_str(out, &w.game);
+    put_opt_str(out, w.base_weapon.as_deref());
     put_strings(out, &w.viewmodels);
     put_strings(out, &w.worldmodels);
     put_opt_str(out, w.hand_model.as_deref());
     put_pairs(out, &w.extra_models);
+    put_u32(out, w.attachments.len() as u32);
+    for att in &w.attachments {
+        put_str(out, &att.item);
+        put_str(out, &att.group);
+        put_str(out, &att.viewmodel);
+        put_str(out, &att.worldmodel);
+        put_str(out, &att.tag);
+        put_bool(out, att.is_default);
+    }
+    put_u32(out, w.detail_camos.len() as u32);
+    for dc in &w.detail_camos {
+        put_str(out, &dc.camo_id);
+        put_str(out, &dc.label);
+        put_str(out, &dc.detail_image);
+        put_f32(out, dc.detail_scale[0]);
+        put_f32(out, dc.detail_scale[1]);
+        put_bool(out, dc.is_default);
+    }
     put_u32(out, w.anims.len() as u32);
     for a in &w.anims {
         put_str(out, &a.slot);
@@ -608,10 +645,40 @@ fn read_weapon(r: &mut Reader<'_>) -> Option<WeaponBundle> {
     let display_name = r.string()?;
     let zone = r.string()?;
     let game = r.string()?;
+    let base_weapon = r.opt_string()?;
     let viewmodels = r.strings()?;
     let worldmodels = r.strings()?;
     let hand_model = r.opt_string()?;
     let extra_models = r.pairs()?;
+    let natt = r.u32()? as usize;
+    if natt > r.0.len() / 12 {
+        return None;
+    }
+    let mut attachments = Vec::with_capacity(natt);
+    for _ in 0..natt {
+        attachments.push(WeaponPartAttachment {
+            item: r.string()?,
+            group: r.string()?,
+            viewmodel: r.string()?,
+            worldmodel: r.string()?,
+            tag: r.string()?,
+            is_default: r.bool()?,
+        });
+    }
+    let ndc = r.u32()? as usize;
+    if ndc > r.0.len() / 12 {
+        return None;
+    }
+    let mut detail_camos = Vec::with_capacity(ndc);
+    for _ in 0..ndc {
+        detail_camos.push(WeaponDetailCamo {
+            camo_id: r.string()?,
+            label: r.string()?,
+            detail_image: r.string()?,
+            detail_scale: [r.f32()?, r.f32()?],
+            is_default: r.bool()?,
+        });
+    }
     let na = r.u32()? as usize;
     if na > r.0.len() / 8 {
         return None;
@@ -633,10 +700,13 @@ fn read_weapon(r: &mut Reader<'_>) -> Option<WeaponBundle> {
         display_name,
         zone,
         game,
+        base_weapon,
         viewmodels,
         worldmodels,
         hand_model,
         extra_models,
+        attachments,
+        detail_camos,
         anims,
         hide_tags,
         notetrack_sounds,
@@ -645,6 +715,76 @@ fn read_weapon(r: &mut Reader<'_>) -> Option<WeaponBundle> {
         materials,
         record: Vec::new(),
     })
+}
+
+fn put_recipes(out: &mut Vec<u8>, rec: &CodolWeaponRecipes) {
+    put_u32(out, rec.defaults.len() as u32);
+    for (w, parent, defs) in &rec.defaults {
+        put_str(out, w);
+        put_str(out, parent);
+        put_pairs(out, defs);
+    }
+    put_u32(out, rec.camo_items.len() as u32);
+    for (w, item, cid) in &rec.camo_items {
+        put_str(out, w);
+        put_str(out, item);
+        put_str(out, cid);
+    }
+    put_u32(out, rec.models.len() as u32);
+    for (w, cid, wm, vm, scale) in &rec.models {
+        put_str(out, w);
+        put_str(out, cid);
+        put_str(out, wm);
+        put_str(out, vm);
+        put_f32(out, scale[0]);
+        put_f32(out, scale[1]);
+    }
+    put_u32(out, rec.items.len() as u32);
+    for (g, item, w, cid, wm, vm, tag) in &rec.items {
+        put_str(out, g);
+        put_str(out, item);
+        put_str(out, w);
+        put_str(out, cid);
+        put_str(out, wm);
+        put_str(out, vm);
+        put_str(out, tag);
+    }
+}
+
+fn read_recipes(r: &mut Reader<'_>) -> Option<CodolWeaponRecipes> {
+    let nd = r.u32()? as usize;
+    if nd > r.0.len() / 8 {
+        return None;
+    }
+    let mut defaults = Vec::with_capacity(nd);
+    for _ in 0..nd {
+        defaults.push((r.string()?, r.string()?, r.pairs()?));
+    }
+    let nc = r.u32()? as usize;
+    if nc > r.0.len() / 6 {
+        return None;
+    }
+    let mut camo_items = Vec::with_capacity(nc);
+    for _ in 0..nc {
+        camo_items.push((r.string()?, r.string()?, r.string()?));
+    }
+    let nm = r.u32()? as usize;
+    if nm > r.0.len() / 12 {
+        return None;
+    }
+    let mut models = Vec::with_capacity(nm);
+    for _ in 0..nm {
+        models.push((r.string()?, r.string()?, r.string()?, r.string()?, [r.f32()?, r.f32()?]));
+    }
+    let ni = r.u32()? as usize;
+    if ni > r.0.len() / 14 {
+        return None;
+    }
+    let mut items = Vec::with_capacity(ni);
+    for _ in 0..ni {
+        items.push((r.string()?, r.string()?, r.string()?, r.string()?, r.string()?, r.string()?, r.string()?));
+    }
+    Some(CodolWeaponRecipes { defaults, camo_items, models, items })
 }
 
 fn put_alias(out: &mut Vec<u8>, a: &SoundAliasDef) {
@@ -743,6 +883,7 @@ impl WeaponScanCache {
                 sound_aliases.push(read_alias(&mut r)?);
             }
             let localize = r.pairs()?;
+            let recipes = read_recipes(&mut r)?;
             zones.insert(
                 key,
                 WeaponZoneEntry {
@@ -751,6 +892,7 @@ impl WeaponScanCache {
                     weapon_stats,
                     sound_aliases,
                     localize,
+                    recipes,
                 },
             );
         }
@@ -779,6 +921,7 @@ impl WeaponScanCache {
                 put_alias(&mut out, a);
             }
             put_pairs(&mut out, &e.localize);
+            put_recipes(&mut out, &e.recipes);
         }
         atomic_write(path, &out)
     }
@@ -900,10 +1043,26 @@ mod tests {
                     display_name: "WEAPON_AK47".into(),
                     zone: "mp_rust.ff".into(),
                     game: "codol".into(),
+                    base_weapon: None,
                     viewmodels: vec!["viewmodel_ak47".into()],
                     worldmodels: vec!["weapon_ak47".into()],
                     hand_model: Some("viewhands_usmc".into()),
                     extra_models: vec![("knife".into(), "viewmodel_knife".into())],
+                    attachments: vec![WeaponPartAttachment {
+                        item: "barrel_default".into(),
+                        group: "bar".into(),
+                        viewmodel: "viewmodel_ak47_barrel".into(),
+                        worldmodel: "weapon_ak47_barrel".into(),
+                        tag: "tag_barrel".into(),
+                        is_default: true,
+                    }],
+                    detail_camos: vec![WeaponDetailCamo {
+                        camo_id: "170".into(),
+                        label: "Camo #170 (weapon_detail_170)".into(),
+                        detail_image: "weapon_detail_170".into(),
+                        detail_scale: [2.0, 1.0],
+                        is_default: true,
+                    }],
                     anims: vec![WeaponSlotAnim { slot: "idle".into(), anim_name: "viewmodel_ak47_idle".into() }],
                     hide_tags: vec!["tag_silencer".into()],
                     notetrack_sounds: vec![("clip_out".into(), "weap_ak47_clipout".into())],
@@ -928,6 +1087,7 @@ mod tests {
                     zone: "mp_rust.ff".into(),
                 }],
                 localize: vec![("WEAPON_AK47".into(), "AK-47".into())],
+                recipes: CodolWeaponRecipes::default(),
             },
         );
         wc.save(&wpath).unwrap();
@@ -954,8 +1114,99 @@ mod tests {
     fn cache_file_filter_matches_only_atlas_metadata_caches() {
         let dir = std::path::Path::new("cache");
         assert!(is_cache_file(&dir.join("zone-weapons-0123abcd.bin")));
+        assert!(is_cache_file(&dir.join("zone-presence-0123abcd.bin")));
+        assert!(is_cache_file(&dir.join("model-index-0123abcd.bin")));
         assert!(is_cache_file(&dir.join("ifs-deadbeef.bin")));
         assert!(!is_cache_file(&dir.join("atlas.ini")));
         assert!(!is_cache_file(&dir.join("model.cast")));
+    }
+
+    #[test]
+    fn zone_presence_cache_round_trips_and_rejects_damage() {
+        let dir = std::env::temp_dir().join(format!("atlas_zpres_test_{}", std::process::id()));
+        let path = dir.join("zone-presence-test.bin");
+        let mut pc = ZonePresenceCache::default();
+        pc.zones.insert(
+            "zone/english/common_mp.ff".into(),
+            ZonePresenceEntry {
+                fingerprint: Fingerprint { size: 4096, secs: 1234, nanos: 5 },
+                models: Some(420),
+                anims: Some(1800),
+            },
+        );
+        pc.zones.insert(
+            "zone/english/ui_mp.ff".into(),
+            ZonePresenceEntry {
+                fingerprint: Fingerprint { size: 512, secs: 1235, nanos: 0 },
+                models: Some(0),
+                anims: None,
+            },
+        );
+        pc.save(&path).unwrap();
+        assert_eq!(ZonePresenceCache::load(&path), pc);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(ZonePresenceCache::parse(&raw[..raw.len() - 1]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---- 5. Per-zone model/anim presence & yield cache (`collect_anims_with` / `collect_zone_models_with`) ----
+
+/// Lightweight per-zone count cache (stores zero retail asset data) so warm scans skip empty zones
+/// and prioritize high-yield zones (such as `common_mp.ff`) first for instant streaming.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZonePresenceEntry {
+    pub fingerprint: Fingerprint,
+    pub models: Option<u32>,
+    pub anims: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZonePresenceCache {
+    pub zones: HashMap<String, ZonePresenceEntry>,
+}
+
+impl ZonePresenceCache {
+    pub fn load(path: &Path) -> Self {
+        Self::parse(&read_cache(path)).unwrap_or_default()
+    }
+
+    fn parse(data: &[u8]) -> Option<Self> {
+        let mut r = Reader(data);
+        if r.take(8)? != MAGIC_PRESENCE {
+            return None;
+        }
+        let count = r.u32()? as usize;
+        let mut zones = HashMap::new();
+        for _ in 0..count {
+            let k = r.string()?;
+            let fingerprint = r.fingerprint()?;
+            let models = if r.bool()? { Some(r.u32()?) } else { None };
+            let anims = if r.bool()? { Some(r.u32()?) } else { None };
+            zones.insert(k, ZonePresenceEntry { fingerprint, models, anims });
+        }
+        r.0.is_empty().then_some(Self { zones })
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_PRESENCE);
+        let mut keys: Vec<&String> = self.zones.keys().collect();
+        keys.sort();
+        put_u32(&mut out, keys.len() as u32);
+        for k in keys {
+            let e = &self.zones[k];
+            put_str(&mut out, k);
+            put_fingerprint(&mut out, e.fingerprint);
+            put_bool(&mut out, e.models.is_some());
+            if let Some(m) = e.models {
+                put_u32(&mut out, m);
+            }
+            put_bool(&mut out, e.anims.is_some());
+            if let Some(a) = e.anims {
+                put_u32(&mut out, a);
+            }
+        }
+        atomic_write(path, &out)
     }
 }

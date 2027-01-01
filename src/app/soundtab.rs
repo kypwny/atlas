@@ -256,45 +256,59 @@ impl App {
     pub(super) fn poll_sounds(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.sounds.rx {
             ctx.request_repaint_after(Duration::from_millis(200));
-            if let Ok(r) = rx.try_recv() {
-                self.sounds.rx = None;
-                match r {
-                    Ok(list) => {
-                        let m = format!("{} sounds", list.len());
-                        log::log(format!("sounds: {m}"));
-                        self.sounds.message = Some(m);
-                        self.sounds.sounds = list.into_iter().map(Arc::new).collect();
-                        self.sounds.sounds.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-                        self.sounds.generation += 1;
-                        // development aid: `ATLAS_SOUND_SWITCH=<zone>` opens a second zone once the first has loaded (for reproducing zone switches)
-                        if let Some(next) = crate::config::env_var("SOUND_SWITCH").ok().filter(|_| self.sounds.pending.is_none() && self.sounds.switched == 0) {
-                            self.sounds.switched = 1;
-                            if let Some(i) = self.sounds.zones.iter().position(|z| z.0.to_ascii_lowercase().ends_with(&next.to_ascii_lowercase())) {
-                                self.sounds.switch_to = Some(i);
-                                return;
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.sounds.rx = None;
+                    match r {
+                        Ok(list) => {
+                            let m = format!("{} sounds", list.len());
+                            log::log(format!("sounds: {m}"));
+                            self.sounds.message = Some(m);
+                            self.sounds.sounds = list.into_iter().map(Arc::new).collect();
+                            self.sounds.sounds.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                            self.sounds.generation += 1;
+                            // development aid: `ATLAS_SOUND_SWITCH=<zone>` opens a second zone once the first has loaded (for reproducing zone switches)
+                            if let Some(next) = crate::config::env_var("SOUND_SWITCH").ok().filter(|_| self.sounds.pending.is_none() && self.sounds.switched == 0) {
+                                self.sounds.switched = 1;
+                                if let Some(i) = self.sounds.zones.iter().position(|z| z.0.to_ascii_lowercase().ends_with(&next.to_ascii_lowercase())) {
+                                    self.sounds.switch_to = Some(i);
+                                    return;
+                                }
+                            }
+                            if self.capture.is_some() {
+                                if let Some(i) = (0..self.sounds.sounds.len()).find(|&i| self.sounds.sounds[i].frames().is_some_and(|f| f > 2000)) {
+                                    self.select_sound(i, false);
+                                }
                             }
                         }
-                        if self.capture.is_some() {
-                            if let Some(i) = (0..self.sounds.sounds.len()).find(|&i| self.sounds.sounds[i].frames().is_some_and(|f| f > 2000)) {
-                                self.select_sound(i, false);
-                            }
+                        Err(e) => {
+                            log::log(format!("sounds: {e}"));
+                            self.sounds.message = Some(e);
                         }
-                    }
-                    Err(e) => {
-                        log::log(format!("sounds: {e}"));
-                        self.sounds.message = Some(e);
                     }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sounds.rx = None;
+                    self.sounds.message = Some("Sound loader worker ended unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.sounds.export_rx {
-            if let Ok((marks, msg)) = rx.try_recv() {
-                self.sounds.export_rx = None;
-                for (n, d) in marks {
-                    self.sounds.done.insert(n, d);
+            match rx.try_recv() {
+                Ok((marks, msg)) => {
+                    self.sounds.export_rx = None;
+                    for (n, d) in marks {
+                        self.sounds.done.insert(n, d);
+                    }
+                    log::log(format!("sounds: {msg}"));
+                    self.sounds.message = Some(msg);
                 }
-                log::log(format!("sounds: {msg}"));
-                self.sounds.message = Some(msg);
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sounds.export_rx = None;
+                    self.sounds.message = Some("Sound export worker ended unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -612,7 +626,7 @@ impl App {
     /// The strip at the bottom: transport and one of the visuals of the selected sound.
     fn sound_player(&mut self, ui: &mut egui::Ui) {
         let Some(i) = self.sounds.selected else {
-            ui.weak("Select a sound to play it: ↑ ↓ to move, Space to play or stop, E to export, Ctrl+C to copy the name.");
+            ui.weak("Select a sound to play it: Up/Down to move, Space to play or stop, E to export, Ctrl+C to copy the name.");
             return;
         };
         let Some(s) = self.sounds.sounds.get(i).cloned() else { return };
@@ -727,7 +741,7 @@ impl App {
         let t01 = self.sounds.audio.position().filter(|_| self.sounds.audio.playing()).and_then(|pos| s.seconds().filter(|l| *l > 0.0).map(|len| (pos.as_secs_f32() / len).clamp(0.0, 1.0)));
         let Some((vi, view, tex)) = self.sounds.view.clone() else {
             paint_studio_backdrop(&painter, &rect, &plot_rect, &axis_rect, &meter_rect, Color32::from_rgb(base[0], base[1], base[2]), 0.0);
-            painter.text(plot_rect.center(), egui::Align2::CENTER_CENTER, "not decoded here", egui::FontId::proportional(13.0), Color32::from_gray(120));
+            painter.text(plot_rect.center(), egui::Align2::CENTER_CENTER, "not decoded here", egui::FontId::proportional(13.0), super::extras::col(self.theme.colors.weak_text));
             return;
         };
         if vi != i {
@@ -994,8 +1008,8 @@ impl App {
                         if p.x <= hx {
                             played_pts.push(p);
                         } else {
-                            if unplayed_pts.is_empty() && !played_pts.is_empty() {
-                                unplayed_pts.push(*played_pts.last().unwrap());
+                            if unplayed_pts.is_empty() && let Some(&last) = played_pts.last() {
+                                unplayed_pts.push(last);
                             }
                             unplayed_pts.push(p);
                         }
@@ -1333,7 +1347,7 @@ impl App {
                 held_peak_at = Some(held[bi].0);
             }
 
-            if let Some((bi, _)) = held.iter().enumerate().max_by(|a, b| a.1.0.partial_cmp(&b.1.0).unwrap()) {
+            if let Some((bi, _)) = held.iter().enumerate().max_by(|a, b| a.1.0.total_cmp(&b.1.0)) {
                 let peak_db = held[bi].0;
                 if peak_db > soundview::FLOOR_DB + 6.0 {
                     let (hx, hy) = (x_of(bi, n), y_of(peak_db));

@@ -25,6 +25,12 @@ pub struct BuilderAsset {
     pub fresh: bool,
     /// An asset whose structure the caller rebuilt: which old allocations became which new ones, and where new pointers go.
     pub rebuilt: Option<Rebuilt>,
+    /// Standalone builds: `(word_offset_in_bytes, target_asset_index)` patched to the target asset's block-3 pointer slot.
+    pub refs: Vec<(usize, usize)>,
+    /// Standalone builds: `(word_offset_in_bytes, target_offset_in_self_bytes)` patched to a block-3 address inside this asset.
+    pub inner: Vec<(usize, usize)>,
+    /// Standalone builds: `(word_offset_in_bytes, target_asset_index, target_offset_in_target_bytes)` patched to a block-3 address inside another asset.
+    pub outer: Vec<(usize, usize, usize)>,
 }
 
 /// How a rebuilt asset relates to the original one. Allocation numbers count the asset's own block-3 allocations in stream order.
@@ -49,6 +55,10 @@ pub struct ZoneBuilder {
     prefix: Vec<u8>,
     original_block_sizes: [u32; 8],
     pub assets: Vec<BuilderAsset>,
+    /// Interned script strings for standalone (`new_empty`) builds.
+    script_strings: Vec<String>,
+    script_string_map: HashMap<String, u16>,
+    standalone: bool,
 }
 
 /// A finished image.
@@ -71,6 +81,7 @@ struct Block3 {
 struct Walked {
     peaks: [usize; 8],
     block3: Block3,
+    allocs3_info: Vec<(usize, bool)>,
     aliases: Vec<super::replay::AliasWord>,
     dangling: usize,
     directory_reference: u32,
@@ -87,10 +98,33 @@ fn walk(zone: &Zone) -> Result<Walked> {
         block3.per_asset.entry(asset).or_default().push(block3.starts.len());
         block3.starts.push((address, length));
     }
-    Ok(Walked { peaks: r.block_positions(), block3, aliases: r.alias_words(), dangling: r.dangling_references().len(), directory_reference: r.directory_reference })
+    Ok(Walked {
+        peaks: r.block_positions(),
+        block3,
+        allocs3_info: r.block3_allocation_info().to_vec(),
+        aliases: r.alias_words(),
+        dangling: r.dangling_references().len(),
+        directory_reference: r.directory_reference,
+    })
 }
 
 impl ZoneBuilder {
+    /// Creates an empty standalone zone builder for `version` (e.g. [`super::fastfile::VERSION_319`]),
+    /// without cloning any stock `base_zone`.
+    #[must_use]
+    pub fn new_empty(version: u32) -> ZoneBuilder {
+        ZoneBuilder {
+            version,
+            header: vec![0u8; 0x28],
+            prefix: Vec::new(),
+            original_block_sizes: [0u32; 8],
+            assets: Vec::new(),
+            script_strings: Vec::new(),
+            script_string_map: HashMap::new(),
+            standalone: true,
+        }
+    }
+
     pub fn from_zone(z: &Zone) -> ZoneBuilder {
         ZoneBuilder {
             version: z.version,
@@ -101,9 +135,77 @@ impl ZoneBuilder {
                 .assets
                 .iter()
                 .enumerate()
-                .map(|(i, e)| BuilderAsset { asset_type: e.asset_type, reference: e.reference, bytes: z.data[e.start..e.start + e.extent].to_vec(), origin: Some(i), fresh: false, rebuilt: None })
+                .map(|(i, e)| BuilderAsset {
+                    asset_type: e.asset_type,
+                    reference: e.reference,
+                    bytes: z.data[e.start..e.start + e.extent].to_vec(),
+                    origin: Some(i),
+                    fresh: false,
+                    rebuilt: None,
+                    refs: Vec::new(),
+                    inner: Vec::new(),
+                    outer: Vec::new(),
+                })
                 .collect(),
+            script_strings: Vec::new(),
+            script_string_map: HashMap::new(),
+            standalone: false,
         }
+    }
+
+    /// Returns the target fastfile version of this builder.
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Interns a script string (bone/tag/surface/notetrack name) into the deduplicated
+    /// script-string pool of a standalone zone, returning its `u16` index.
+    pub fn intern_string(&mut self, s: &str) -> Result<u16> {
+        if let Some(&idx) = self.script_string_map.get(s) {
+            return Ok(idx);
+        }
+        let idx = u16::try_from(self.script_strings.len())
+            .map_err(|_| anyhow::anyhow!("script string table exceeded 65535 entries"))?;
+        self.script_strings.push(s.to_string());
+        self.script_string_map.insert(s.to_string(), idx);
+        Ok(idx)
+    }
+
+    /// Returns all interned script strings in pool order.
+    #[must_use]
+    pub fn script_strings(&self) -> &[String] {
+        &self.script_strings
+    }
+
+    /// Appends a standalone asset without cross-asset symbolic links, returning its index.
+    pub fn push_asset(&mut self, asset_type: u32, reference: u32, bytes: Vec<u8>) -> usize {
+        self.push_linked(asset_type, reference, bytes, Vec::new(), Vec::new(), Vec::new())
+    }
+
+    /// Appends a standalone asset with symbolic cross-asset / intra-asset pointer fixups, returning its index.
+    pub fn push_linked(
+        &mut self,
+        asset_type: u32,
+        reference: u32,
+        bytes: Vec<u8>,
+        refs: Vec<(usize, usize)>,
+        inner: Vec<(usize, usize)>,
+        outer: Vec<(usize, usize, usize)>,
+    ) -> usize {
+        let idx = self.assets.len();
+        self.assets.push(BuilderAsset {
+            asset_type,
+            reference,
+            bytes,
+            origin: None,
+            fresh: true,
+            rebuilt: None,
+            refs,
+            inner,
+            outer,
+        });
+        idx
     }
 
     pub fn replace(&mut self, index: usize, bytes: Vec<u8>) {
@@ -134,7 +236,42 @@ impl ZoneBuilder {
     }
 
     pub fn insert(&mut self, at: usize, asset_type: u32, reference: u32, bytes: Vec<u8>) {
-        self.assets.insert(at, BuilderAsset { asset_type, reference, bytes, origin: None, fresh: true, rebuilt: None });
+        self.assets.insert(
+            at,
+            BuilderAsset {
+                asset_type,
+                reference,
+                bytes,
+                origin: None,
+                fresh: true,
+                rebuilt: None,
+                refs: Vec::new(),
+                inner: Vec::new(),
+                outer: Vec::new(),
+            },
+        );
+    }
+
+    /// Builds the script-string + asset-directory prefix for standalone zones.
+    fn standalone_prefix(&self) -> Vec<u8> {
+        let sc = self.script_strings.len() as u32;
+        let ac = self.assets.len() as u32;
+        let strings_ptr = if sc > 0 { u32::MAX } else { 0 };
+        let assets_ptr = if ac > 0 { u32::MAX } else { 0 };
+        let text_bytes: usize = self.script_strings.iter().map(|s| s.len() + 1).sum();
+        let mut prefix = Vec::with_capacity(16 + (sc as usize) * 4 + text_bytes);
+        prefix.extend_from_slice(&sc.to_le_bytes());
+        prefix.extend_from_slice(&strings_ptr.to_le_bytes());
+        prefix.extend_from_slice(&ac.to_le_bytes());
+        prefix.extend_from_slice(&assets_ptr.to_le_bytes());
+        for _ in 0..sc {
+            prefix.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        for s in &self.script_strings {
+            prefix.extend_from_slice(s.as_bytes());
+            prefix.push(0);
+        }
+        prefix
     }
 
     /// Lays the parts out: header, script strings, directory, asset bytes.
@@ -143,8 +280,13 @@ impl ZoneBuilder {
         for (i, s) in sizes.iter().enumerate() {
             out[8 + 4 * i..12 + 4 * i].copy_from_slice(&s.to_le_bytes());
         }
-        let mut prefix = self.prefix.clone();
-        prefix[8..12].copy_from_slice(&(self.assets.len() as u32).to_le_bytes());
+        let prefix = if self.standalone {
+            self.standalone_prefix()
+        } else {
+            let mut p = self.prefix.clone();
+            p[8..12].copy_from_slice(&(self.assets.len() as u32).to_le_bytes());
+            p
+        };
         out.extend_from_slice(&prefix);
         let mut offset = out.len() + 16 * self.assets.len() - 0x28;
         for a in &self.assets {
@@ -160,6 +302,119 @@ impl ZoneBuilder {
         let size = (out.len() - 0x28) as u32;
         out[0..4].copy_from_slice(&size.to_le_bytes());
         out
+    }
+
+    /// Builds a standalone zone image synthesized from [`ZoneBuilder::new_empty`] without a stock base zone.
+    ///
+    /// Performs a two-pass `Replay` walk:
+    /// 1. Lays out the header, interned script strings, directory, and asset payloads with roomy blocks,
+    ///    walks every asset with tracing enabled to discover exact block-3 pointer slots and data spans,
+    ///    and patches all symbolic `refs`, `inner`, and `outer` links.
+    /// 2. Writes exact block sizes into the header and re-walks the finished image to verify exact extents
+    ///    and zero footprint drift.
+    pub fn build_standalone(&self) -> Result<Built> {
+        let roomy = [0x0f00_0000u32; 8];
+        let mut image = self.assemble(roomy);
+        let first = Zone::from_image(self.version, image.clone())?;
+        let walked = walk(&first)?;
+
+        // First 4-byte non-reading block-3 allocation per asset is its INSERT pointer slot.
+        let mut slot_of: HashMap<usize, u32> = HashMap::new();
+        for (asset_idx, indices) in &walked.block3.per_asset {
+            for &k in indices {
+                let (addr, len) = walked.block3.starts[k];
+                let (_, read) = walked.allocs3_info[k];
+                if len == 4 && !read {
+                    slot_of.entry(*asset_idx).or_insert(addr);
+                    break;
+                }
+            }
+        }
+
+        // Data spans in block 3 sorted by stream offset for inner/outer fixups.
+        let mut spans: Vec<(usize, usize, u32)> = walked
+            .block3
+            .starts
+            .iter()
+            .zip(&walked.allocs3_info)
+            .filter(|&(s, i)| i.1 && s.1 > 0)
+            .map(|(&(addr, len), &(stream_at, _))| (stream_at, len, addr))
+            .collect();
+        spans.sort_by_key(|s| s.0);
+
+        let resolve_span = |stream_off: usize| -> Result<u32> {
+            let k = spans.partition_point(|s| s.0 <= stream_off);
+            match k.checked_sub(1).and_then(|idx| spans.get(idx)) {
+                Some(&(start, len, addr)) if stream_off - start <= len => {
+                    Ok(addr + (stream_off - start) as u32)
+                }
+                _ => bail!("standalone fixup target at stream offset {stream_off:#x} has no block-3 span"),
+            }
+        };
+
+        let mut relocated = 0usize;
+        for (i, a) in self.assets.iter().enumerate() {
+            let entry = first.assets[i];
+            for &(word_off, target_idx) in &a.refs {
+                if word_off + 4 > a.bytes.len() {
+                    bail!("asset {i}: ref word offset {word_off:#x} out of bounds");
+                }
+                let target_addr = match slot_of.get(&target_idx) {
+                    Some(&addr) => addr,
+                    None => bail!(
+                        "asset {i}: references asset {target_idx}, which reserved no block-3 pointer slot (use INSERT)"
+                    ),
+                };
+                let dst = entry.start + word_off;
+                image[dst..dst + 4].copy_from_slice(&target_addr.to_le_bytes());
+                relocated += 1;
+            }
+            for &(word_off, inner_off) in &a.inner {
+                if word_off + 4 > a.bytes.len() {
+                    bail!("asset {i}: inner word offset {word_off:#x} out of bounds");
+                }
+                let target_addr = resolve_span(entry.start + inner_off)?;
+                let dst = entry.start + word_off;
+                image[dst..dst + 4].copy_from_slice(&target_addr.to_le_bytes());
+                relocated += 1;
+            }
+            for &(word_off, target_idx, target_off) in &a.outer {
+                if word_off + 4 > a.bytes.len() {
+                    bail!("asset {i}: outer word offset {word_off:#x} out of bounds");
+                }
+                let Some(target_entry) = first.assets.get(target_idx) else {
+                    bail!("asset {i}: outer target asset {target_idx} out of range");
+                };
+                let target_addr = resolve_span(target_entry.start + target_off)?;
+                let dst = entry.start + word_off;
+                image[dst..dst + 4].copy_from_slice(&target_addr.to_le_bytes());
+                relocated += 1;
+            }
+        }
+
+        // Pass 2: record exact block sizes and verify the finished image.
+        let mut sizes = [0u32; 8];
+        for (b, s) in sizes.iter_mut().enumerate() {
+            *s = walked.peaks[b] as u32 + if b == 0 { 16 } else { 0 };
+            image[8 + 4 * b..12 + 4 * b].copy_from_slice(&s.to_le_bytes());
+        }
+        let done = Zone::from_image(self.version, image)?;
+        let check = walk(&done)?;
+        for b in 0..8 {
+            if check.peaks[b] != walked.peaks[b] {
+                bail!(
+                    "block {b} footprint changed from {} to {} after standalone relocation",
+                    walked.peaks[b],
+                    check.peaks[b]
+                );
+            }
+        }
+        Ok(Built {
+            image: done.data,
+            block_sizes: sizes,
+            dangling: check.dangling,
+            relocated,
+        })
     }
 
     /// Builds the image. `original` is the zone this builder was made from (its walk gives the old addresses).

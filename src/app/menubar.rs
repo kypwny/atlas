@@ -30,17 +30,7 @@ impl App {
             .as_ref()
             .map_or(0, |ws| ws.project.targets.len());
         let project_root = self.project.workspace.as_ref().map(|ws| ws.root.clone());
-        let mut themes: Vec<(String, String)> = crate::theme::BUILTIN_THEMES
-            .iter()
-            .map(|(n, l)| ((*n).to_string(), (*l).to_string()))
-            .collect();
-        if let Some(dir) = crate::theme::themes_dir() {
-            for (name, _) in crate::theme::Theme::discover(&dir) {
-                if !themes.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-                    themes.push((name.clone(), name));
-                }
-            }
-        }
+        let themes = self.discovered_themes.clone();
 
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -200,20 +190,24 @@ impl App {
                     }
                 });
                 ui.separator();
-                if ui.checkbox(&mut self.project_open, "Project Workspace").clicked() {
+                if ui
+                    .add(egui::Button::new("Toggle Bottom Drawer").shortcut_text("Ctrl+`"))
+                    .clicked()
+                {
+                    self.drawer.toggle();
                     ui.close();
                 }
                 if ui.checkbox(&mut self.games_open, "Games").clicked() {
                     ui.close();
                 }
-                if ui.checkbox(&mut self.log_open, "Log").clicked() {
-                    ui.close();
-                }
             });
 
             ui.menu_button("Project", |ui| {
-                if ui.button("Open Workspace Window…").clicked() {
-                    self.project_open = true;
+                if ui
+                    .add(egui::Button::new("Build & Zone Workspace").shortcut_text("Ctrl+5"))
+                    .clicked()
+                {
+                    self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                     ui.close();
                 }
                 ui.separator();
@@ -247,6 +241,74 @@ impl App {
                 }
             });
 
+            let link_connected = self.livelink.is_connected();
+            ui.menu_button("Live Link", |ui| {
+                match &self.livelink.state {
+                    crate::livelink::LinkState::Disconnected => {
+                        ui.weak(format!("Disconnected (127.0.0.1:{})", self.livelink.port));
+                        if ui.button("Connect to Game").clicked() {
+                            match self.livelink.connect() {
+                                Ok(()) => {
+                                    let msg = self.livelink.last_note.clone().unwrap_or_else(|| "Connected".into());
+                                    self.toast(ToastKind::Ok, msg);
+                                }
+                                Err(e) => self.toast(ToastKind::Warn, format!("{e:#}")),
+                            }
+                            ui.close();
+                        }
+                    }
+                    crate::livelink::LinkState::Connected { game, map } => {
+                        ui.strong(format!("{game} · {map}"));
+                        if ui.button("Disconnect").clicked() {
+                            self.livelink.disconnect();
+                            ui.close();
+                        }
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(link_connected && self.mapview.active, egui::Button::new("Sync Camera to Game"))
+                    .clicked()
+                {
+                    let pos = self.mapview.camera_pos();
+                    let (yaw_deg, pitch_deg) = self.mapview.camera_yaw_pitch_deg();
+                    let cmd = crate::livelink::LinkCommand::CameraSync {
+                        pos: [pos.x, pos.y, pos.z],
+                        yaw_deg,
+                        pitch_deg,
+                        fov_deg: 65.0,
+                    };
+                    if let Err(e) = self.livelink.send(&cmd) {
+                        self.toast(ToastKind::Error, format!("{e:#}"));
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(link_connected && self.mapview.active, egui::Button::new("Push Active Vision"))
+                    .clicked()
+                {
+                    let cmd = crate::livelink::LinkCommand::VisionPush {
+                        text: self.mapview.active_vision_text(),
+                    };
+                    if let Err(e) = self.livelink.send(&cmd) {
+                        self.toast(ToastKind::Error, format!("{e:#}"));
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(link_connected, egui::Button::new("Reload Map (map_restart)"))
+                    .clicked()
+                {
+                    let cmd = crate::livelink::LinkCommand::Reload {
+                        command: "map_restart".into(),
+                    };
+                    if let Err(e) = self.livelink.send(&cmd) {
+                        self.toast(ToastKind::Error, format!("{e:#}"));
+                    }
+                    ui.close();
+                }
+            });
+
             ui.menu_button("Tools", |ui| {
                 if ui.button("DDS to IWI…").clicked() {
                     self.convert.open = true;
@@ -254,6 +316,17 @@ impl App {
                 }
                 if ui.button("Pack IWD…").clicked() {
                     self.iwd.open = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .button("Clear Scratch Cache")
+                    .on_hover_text("Remove extracted temporary .ff scratch files from Atlas cache")
+                    .clicked()
+                {
+                    let freed = crate::ifs::prune_zone_scratch(0);
+                    let mb = freed as f64 / (1024.0 * 1024.0);
+                    self.toast(ToastKind::Ok, format!("Cleared {mb:.1} MiB of scratch files"));
                     ui.close();
                 }
             });
@@ -270,12 +343,12 @@ impl App {
         });
 
         if new_project {
-            self.project_open = true;
+            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
             self.project.open_new_form(self.root.clone());
         }
         if let Some(dir) = open_project_dir {
             self.open_project(&dir);
-            self.project_open = true;
+            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
         }
         if let Some(out) = export_archive_to
             && let Some(ws) = &self.project.workspace
@@ -300,7 +373,7 @@ impl App {
             match crate::project::Workspace::import_archive(&arc, &dest, false) {
                 Ok(ws) => {
                     self.open_project(&ws.root);
-                    self.project_open = true;
+                    self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
                 }
                 Err(e) => self.toast(ToastKind::Error, format!("Import failed: {e:#}")),
             }
@@ -312,11 +385,11 @@ impl App {
             self.open_root(dir);
         }
         if check_project {
-            self.project_open = true;
+            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
             self.validate_active_project();
         }
         if build_all {
-            self.project_open = true;
+            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
             self.build_all_project_targets();
         }
         if let Some(p) = reveal_project {

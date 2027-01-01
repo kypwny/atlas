@@ -16,15 +16,17 @@ use super::t6_models::{half_to_f32, unpack_unit_vec};
 use super::t6_world::{T6BrushPlacement, T6EntityPlacement, parse_map_entities, quat_to_axis};
 use super::world::{LightKind, MapLight, MapLights};
 use crate::model::{Model, Surface, Vertex, unpack_unit};
-use crate::modelindex::SurfaceTextures;
+use crate::modelindex::{MaterialState, SurfaceTextures};
 use std::collections::HashMap;
 
-/// Full decoded IW3/IW4/IW5/NX1 map payload: world BSP + brush submodels first (`0..world_surfaces`),
+/// Full decoded IW3/IW4/IW5/NX1/IW6/IW7 map payload: world BSP + brush submodels first (`0..world_surfaces`),
 /// followed by placed static models, `DynEntityDef`s, and `MapEnts` named `XModel` entities.
 pub struct IwMapData {
     pub model: Model,
     pub names: Vec<String>,
     pub textures: Vec<SurfaceTextures>,
+    pub states: Vec<Option<MaterialState>>,
+    pub env: Vec<Option<[f32; 4]>>,
     pub lights: MapLights,
     pub world_surfaces: usize,
     pub scene_extras: crate::render_scene::WorldSceneExtras,
@@ -88,6 +90,12 @@ struct PendingMat {
     name: String,
     /// (semantic, image asset id) per texture row.
     defs: Vec<(u8, u32)>,
+    /// True when the material binds a `semantic == 11` (`TS_WATER_MAP` / `water_t`) slot.
+    has_water_tex: bool,
+    /// True when the material only populates depth/shadowmap techniques (`0..4`) with zero camera techniques.
+    camera_hidden: bool,
+    state: Option<MaterialState>,
+    env_parms: Option<[f32; 4]>,
 }
 
 struct PendingSurf {
@@ -170,10 +178,16 @@ fn decode_u32(be: bool, b: &[u8]) -> u32 {
 
 fn vertex_at(raw: &[u8], be: bool) -> Vertex {
     let f = |o: usize| decode_f32(be, &raw[o..o + 4]);
+    // PC (little-endian D3D9) stores D3DCOLOR (`0xAARRGGBB` -> BGRA); Xbox 360 (big-endian) stores ARGB/RGBA.
+    let color = if be {
+        [raw[16], raw[17], raw[18], raw[19]]
+    } else {
+        [raw[18], raw[17], raw[16], raw[19]]
+    };
     Vertex {
         pos: [f(0), f(4), f(8)],
         binormal_sign: f(12),
-        color: [raw[16], raw[17], raw[18], raw[19]],
+        color,
         uv: [f(20), f(24)],
         normal: unpack_unit(decode_u32(be, &raw[36..40])),
         tangent: unpack_unit(decode_u32(be, &raw[40..44])),
@@ -185,19 +199,162 @@ fn image_name_of(v: &dyn Wv, hdr: u32) -> Option<String> {
     v.cstr(v.ptr(hdr + off)?)
 }
 
+fn infer_stub_material_state(name: &str, techset: Option<&str>) -> Option<MaterialState> {
+    let nl = name.trim_start_matches(',').to_ascii_lowercase();
+    let ts = techset.unwrap_or("").trim_start_matches(',').to_ascii_lowercase();
+    let two_sided = nl.contains("foliage")
+        || nl.contains("leaf")
+        || nl.contains("leaves")
+        || nl.contains("palm")
+        || nl.contains("tree")
+        || nl.contains("bush")
+        || nl.contains("grass")
+        || nl.contains("weed")
+        || nl.contains("fern")
+        || nl.contains("vine")
+        || nl.contains("fence")
+        || nl.contains("chainlink")
+        || nl.contains("wire")
+        || nl.contains("netting")
+        || nl.contains("grate");
+    if ts.contains("_t0") || (!ts.contains("_r0") && !ts.contains("_b0") && nl.contains("foliage")) {
+        return Some(MaterialState {
+            alpha_test: 3, // GE128 cutout
+            cull: if two_sided { 1 } else { 2 },
+            ..MaterialState::default()
+        });
+    }
+    if ts.contains("_b0") {
+        return Some(MaterialState {
+            src: 5,
+            dst: 6,
+            op: 1,
+            cull: if two_sided { 1 } else { 2 },
+            depth_write: false,
+            ..MaterialState::default()
+        });
+    }
+    None
+}
+
 fn collect_material(v: &dyn Wv, hdr: u32) -> Option<PendingMat> {
     let info = v.member("Material", "info")?;
     let name = v.cstr(v.ptr(hdr + info)?)?;
-    let (tc, tt) = (
-        v.member("Material", "textureCount")?,
-        v.member("Material", "textureTable")?,
-    );
-    let count = v.u8(hdr + tc)? as u32;
-    let table = v.ptr(hdr + tt)?;
+    let techset = v
+        .member("Material", "techniqueSet")
+        .and_then(|o| v.ptr(hdr + o))
+        .filter(|&p| p != 0)
+        .and_then(|ts_ptr| v.ptr(ts_ptr))
+        .and_then(|np| v.cstr(np));
+
+    // Decode retail `GfxStateBits` (`alpha_test`, blend, cull, depth, decal polygon offset) and detect shadow-only materials.
+    let mut state: Option<MaterialState> = None;
+    let mut camera_hidden = MaterialState::is_camera_hidden_material(&name, None);
+    let sb_count = v
+        .member("Material", "stateBitsCount")
+        .and_then(|o| v.u8(hdr + o))
+        .unwrap_or(0) as usize;
+    let sb_table = v
+        .member("Material", "stateBitsTable")
+        .and_then(|o| v.ptr(hdr + o))
+        .unwrap_or(0);
+    if sb_count > 0 && sb_table != 0 {
+        let sb_stride = v.struct_size("GfxStateBits").unwrap_or(8);
+        let sort_key = v
+            .member("MaterialInfo", "sortKey")
+            .and_then(|sk| v.u8(hdr + info + sk))
+            .unwrap_or(0);
+        if let Some(entries_off) = v.member("Material", "stateBitsEntry") {
+            let entries_len = v
+                .member("Material", "textureCount")
+                .and_then(|tc| tc.checked_sub(entries_off))
+                .unwrap_or(48)
+                .clamp(8, 64) as usize;
+            let lit_start = if entries_len <= 36 { 7usize } else { 9usize };
+            let entries_base = hdr + entries_off;
+            let any_camera_slot = (4..entries_len).any(|slot| {
+                v.u8(entries_base + slot as u32)
+                    .is_some_and(|idx| idx != 255 && (idx as usize) < sb_count)
+            });
+            if !any_camera_slot {
+                camera_hidden = true;
+            } else {
+                let picked = (lit_start..entries_len)
+                    .chain(4..lit_start)
+                    .find_map(|slot| {
+                        let idx = v.u8(entries_base + slot as u32)? as usize;
+                        (idx != 255 && idx < sb_count).then_some((slot, idx))
+                    });
+                if let Some((slot, idx)) = picked {
+                    let at = sb_table + idx as u32 * sb_stride;
+                    if let (Some(b0), Some(b1)) = (v.u32(at), v.u32(at + 4)) {
+                        let norm_tech = if slot >= lit_start { 9 } else { 4 };
+                        state = Some(MaterialState::from_packed_words(sort_key, b0, b1, norm_tech));
+                    }
+                }
+            }
+        }
+    }
+    if state.is_none() && !camera_hidden {
+        state = infer_stub_material_state(&name, techset.as_deref());
+    }
+
+    // Decode `envMapParms` from `constantTable` (`MaterialConstantDef`).
+    let mut env_parms: Option<[f32; 4]> = None;
+    let c_count = v
+        .member("Material", "constantCount")
+        .and_then(|o| v.u8(hdr + o))
+        .unwrap_or(0) as u32;
+    let c_table = v
+        .member("Material", "constantTable")
+        .and_then(|o| v.ptr(hdr + o))
+        .unwrap_or(0);
+    if c_count > 0 && c_count <= 64 && c_table != 0 {
+        let c_stride = v.struct_size("MaterialConstantDef").unwrap_or(32);
+        let name_off = v.member("MaterialConstantDef", "name").unwrap_or(4);
+        let lit_off = v.member("MaterialConstantDef", "literal").unwrap_or(16);
+        for i in 0..c_count {
+            let at = c_table + i * c_stride;
+            if let Some(raw) = v.bytes(at + name_off, 12) {
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                if &raw[..end] == b"envMapParms"
+                    && let (Some(f0), Some(f1), Some(f2), Some(f3)) = (
+                        v.f32(at + lit_off),
+                        v.f32(at + lit_off + 4),
+                        v.f32(at + lit_off + 8),
+                        v.f32(at + lit_off + 12),
+                    )
+                {
+                    env_parms = Some([f0, f1, f2, f3]);
+                    break;
+                }
+            }
+        }
+    }
+
+    let (Some(tc), Some(tt)) = (
+        v.member("Material", "textureCount"),
+        v.member("Material", "textureTable"),
+    ) else {
+        return Some(PendingMat {
+            name,
+            defs: Vec::new(),
+            has_water_tex: false,
+            camera_hidden,
+            state,
+            env_parms,
+        });
+    };
+    let count = v.u8(hdr + tc).unwrap_or(0) as u32;
+    let table = v.ptr(hdr + tt).unwrap_or(0);
     if table == 0 || count > 64 {
         return Some(PendingMat {
             name,
             defs: Vec::new(),
+            has_water_tex: false,
+            camera_hidden,
+            state,
+            env_parms,
         });
     }
     let stride = v.struct_size("MaterialTextureDef")?;
@@ -211,18 +368,27 @@ fn collect_material(v: &dyn Wv, hdr: u32) -> Option<PendingMat> {
         .or_else(|| v.member("MaterialTextureDef", "u"))
         .unwrap_or(8);
     let mut defs = Vec::new();
+    let mut has_water_tex = false;
     for i in 0..count {
         let row = table + i * stride;
         let semantic = v.u8(row + sem)?;
-        // semantic 11 is water (a `water_t`, not an image).
+        // semantic 11 is water (`TS_WATER_MAP` -> `water_t`, not a `GfxImage`).
         if semantic == 11 {
+            has_water_tex = true;
             continue;
         }
         if let Some(id) = v.asset_id_at_slot(row + u_off) {
             defs.push((semantic, id));
         }
     }
-    Some(PendingMat { name, defs })
+    Some(PendingMat {
+        name,
+        defs,
+        has_water_tex,
+        camera_hidden,
+        state,
+        env_parms,
+    })
 }
 
 fn collect_xmodel(v: &dyn Wv, hdr: u32, be: bool) -> Option<IwStaticModel> {
@@ -690,8 +856,16 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
     if !c.world_seen || c.vertex_data.is_empty() || c.indices.is_empty() {
         return None;
     }
+    struct ResolvedIwMat {
+        name: String,
+        tex: SurfaceTextures,
+        has_water_tex: bool,
+        camera_hidden: bool,
+        state: Option<MaterialState>,
+        env_parms: Option<[f32; 4]>,
+    }
     // resolve the materials now that every image name is known (asset order is not relied on).
-    let mut mats: HashMap<u32, (String, SurfaceTextures)> = HashMap::new();
+    let mut mats: HashMap<u32, ResolvedIwMat> = HashMap::new();
     for (id, p) in &c.materials {
         let img = |sem: u8| {
             p.defs
@@ -702,20 +876,27 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
         let color = img(2).or_else(|| p.defs.iter().find_map(|d| c.images.get(&d.1).cloned()));
         mats.insert(
             *id,
-            (
-                p.name.clone(),
-                SurfaceTextures {
+            ResolvedIwMat {
+                name: p.name.clone(),
+                tex: SurfaceTextures {
                     color,
                     normal: img(5),
                     spec: img(8),
                     ..Default::default()
                 },
-            ),
+                has_water_tex: p.has_water_tex,
+                camera_hidden: p.camera_hidden,
+                state: p.state,
+                env_parms: p.env_parms,
+            },
         );
     }
     let mut by_material: HashMap<String, usize> = HashMap::new();
     let (mut names, mut textures, mut surfaces): (Vec<String>, Vec<SurfaceTextures>, Vec<Surface>) =
         Default::default();
+    let mut states: Vec<Option<MaterialState>> = Vec::new();
+    let mut env: Vec<Option<[f32; 4]>> = Vec::new();
+    let mut surf_extras: Vec<crate::render_scene::WorldSurfaceExtra> = Vec::new();
 
     let mut append_world_surf = |s: &PendingSurf, transform: Option<([f32; 3], [[f32; 3]; 3])>| {
         let n = 3 * s.tri_count;
@@ -732,13 +913,34 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
         }) {
             return;
         }
-        let (name, tex) = s
-            .mat_id
-            .and_then(|id| mats.get(&id).cloned())
-            .unwrap_or_else(|| ("unknown".into(), SurfaceTextures::default()));
-        let slot = *by_material.entry(name.clone()).or_insert_with(|| {
-            names.push(name.clone());
-            textures.push(tex.clone());
+        let rmat = s.mat_id.and_then(|id| mats.get(&id));
+        if rmat.is_some_and(|m| m.camera_hidden) {
+            return;
+        }
+        let raw_name = rmat.map_or("unknown", |m| m.name.as_str());
+        if MaterialState::is_camera_hidden_material(raw_name, None) {
+            return;
+        }
+        let clean_name = raw_name.trim_start_matches(',').to_string();
+        let is_water = rmat.is_some_and(|m| m.has_water_tex)
+            || MaterialState::is_water_material_name(&clean_name, true);
+        let slot = *by_material.entry(clean_name.clone()).or_insert_with(|| {
+            names.push(clean_name.clone());
+            let mut st = rmat.map(|m| m.tex.clone()).unwrap_or_default();
+            if is_water
+                && st
+                    .color
+                    .as_deref()
+                    .is_some_and(|col| col.contains("$white") || col.contains("_waves"))
+            {
+                st.color = None;
+            }
+            textures.push(st);
+            states.push(rmat.and_then(|m| m.state));
+            env.push(
+                rmat.and_then(|m| m.env_parms)
+                    .or_else(|| is_water.then_some([0.12, 0.78, 2.5, 1.0])),
+            );
             surfaces.push(Surface {
                 vertices: Vec::new(),
                 indices: Vec::new(),
@@ -747,14 +949,23 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
                 blend: Vec::new(),
                 header: [0; 84],
             });
+            surf_extras.push(crate::render_scene::WorldSurfaceExtra {
+                is_water,
+                ..crate::render_scene::WorldSurfaceExtra::default()
+            });
             surfaces.len() - 1
         });
         let out = &mut surfaces[slot];
+        let ext = &mut surf_extras[slot];
         let mut remap: HashMap<u16, u32> = HashMap::new();
         for &i in ix {
             let new = *remap.entry(i).or_insert_with(|| {
                 let o = (s.first + i as usize) * VERTEX_BYTES;
-                let mut vx = vertex_at(&c.vertex_data[o..o + VERTEX_BYTES], c.be);
+                let raw = &c.vertex_data[o..o + VERTEX_BYTES];
+                ext.lmap_uvs
+                    .push([decode_f32(c.be, &raw[28..32]), decode_f32(c.be, &raw[32..36])]);
+                ext.layer_weights.push(0);
+                let mut vx = vertex_at(raw, c.be);
                 if let Some((origin, a)) = transform {
                     let p = vx.pos;
                     let n = vx.normal;
@@ -824,14 +1035,20 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
             std::array::from_fn(|k| p[0] * a[0][k] + p[1] * a[1][k] + p[2] * a[2][k])
         };
         for s in &m.surfaces {
-            let (name, tex) = s
-                .mat_id
-                .and_then(|id| mats.get(&id).cloned())
-                .unwrap_or_else(|| ("unknown".into(), SurfaceTextures::default()));
-            let clean_name = name.trim_start_matches(',').to_string();
+            let rmat = s.mat_id.and_then(|id| mats.get(&id));
+            if rmat.is_some_and(|rm| rm.camera_hidden) {
+                continue;
+            }
+            let raw_name = rmat.map_or("unknown", |rm| rm.name.as_str());
+            if MaterialState::is_camera_hidden_material(raw_name, None) {
+                continue;
+            }
+            let clean_name = raw_name.trim_start_matches(',').to_string();
             let slot = *by_static_mat.entry(clean_name.clone()).or_insert_with(|| {
                 names.push(clean_name);
-                textures.push(tex);
+                textures.push(rmat.map(|rm| rm.tex.clone()).unwrap_or_default());
+                states.push(rmat.and_then(|rm| rm.state));
+                env.push(rmat.and_then(|rm| rm.env_parms));
                 surfaces.push(Surface {
                     vertices: Vec::new(),
                     indices: Vec::new(),
@@ -840,6 +1057,7 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
                     blend: Vec::new(),
                     header: [0; 84],
                 });
+                surf_extras.push(crate::render_scene::WorldSurfaceExtra::default());
                 surfaces.len() - 1
             });
             let out = &mut surfaces[slot];
@@ -859,16 +1077,7 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
     if surfaces.is_empty() {
         return None;
     }
-    let surf_extras: Vec<crate::render_scene::WorldSurfaceExtra> = names
-        .iter()
-        .map(|n| {
-            let nl = n.to_ascii_lowercase();
-            crate::render_scene::WorldSurfaceExtra {
-                is_water: nl.contains("water") || nl.contains("ocean") || nl.contains("river"),
-                ..crate::render_scene::WorldSurfaceExtra::default()
-            }
-        })
-        .collect();
+    surf_extras.resize_with(surfaces.len(), crate::render_scene::WorldSurfaceExtra::default);
     let analytical_lights: Vec<MapLight> = c.lights.all().cloned().collect();
     Some(IwMapData {
         model: Model {
@@ -877,6 +1086,8 @@ fn finish_data(c: Collector) -> Option<IwMapData> {
         },
         names,
         textures,
+        states,
+        env,
         lights: c.lights,
         world_surfaces,
         scene_extras: crate::render_scene::WorldSceneExtras {

@@ -59,6 +59,74 @@ pub fn weap_anim_slot_name(idx: usize) -> String {
     WEAP_ANIM_SLOTS.get(idx).map(|s| (*s).to_string()).unwrap_or_else(|| format!("WEAP_ANIM_{idx}"))
 }
 
+/// Verified Call of Duty Online 3.19 (v461) 62-slot weapon animation table (`weapAnimFiles_t`).
+/// Unlike IW4/MW2 (which has 40 slots with melee at 7..8 and reload at 9..12), CoDOL 3.19 inserts
+/// `HOLD_FIRE_LOOP` / `HOLD_FIRE_CANCEL` before `LASTSHOT` and expands reload/dive/inspect slots.
+pub const CODOL_WEAP_ANIM_SLOTS: &[&str] = &[
+    "WEAP_ANIM_ROOT",               // 0
+    "WEAP_ANIM_IDLE",               // 1
+    "WEAP_ANIM_EMPTY_IDLE",         // 2
+    "WEAP_ANIM_FIRE",               // 3
+    "WEAP_ANIM_HOLD_FIRE",          // 4
+    "WEAP_ANIM_HOLD_FIRE_LOOP",     // 5
+    "WEAP_ANIM_HOLD_FIRE_CANCEL",   // 6
+    "WEAP_ANIM_LASTSHOT",           // 7
+    "WEAP_ANIM_RECHAMBER",          // 8
+    "WEAP_ANIM_MELEE",              // 9
+    "WEAP_ANIM_MELEE_CHARGE",       // 10
+    "WEAP_ANIM_RELOAD",             // 11
+    "WEAP_ANIM_RELOAD_RIGHT",       // 12
+    "WEAP_ANIM_RELOAD_EMPTY",       // 13
+    "WEAP_ANIM_RELOAD_EMPTY_RIGHT", // 14
+    "WEAP_ANIM_RELOAD_START",       // 15
+    "WEAP_ANIM_RELOAD_END",         // 16
+    "WEAP_ANIM_RAISE",              // 17
+    "WEAP_ANIM_FIRST_RAISE",        // 18
+    "WEAP_ANIM_BREACH_RAISE",       // 19
+    "WEAP_ANIM_DROP",               // 20
+    "WEAP_ANIM_ALT_RAISE",          // 21
+    "WEAP_ANIM_ALT_RAISE_EMPTY",    // 22
+    "WEAP_ANIM_ALT_DROP",           // 23
+    "WEAP_ANIM_QUICK_RAISE",        // 24
+    "WEAP_ANIM_QUICK_DROP",         // 25
+    "WEAP_ANIM_EMPTY_RAISE",        // 26
+    "WEAP_ANIM_EMPTY_DROP",         // 27
+    "WEAP_ANIM_SPRINT_IN",          // 28
+    "WEAP_ANIM_SPRINT_LOOP",        // 29
+    "WEAP_ANIM_SPRINT_OUT",         // 30
+    "WEAP_ANIM_EMPTY_SPRINT_IN",    // 31
+    "WEAP_ANIM_EMPTY_SPRINT_LOOP",  // 32
+    "WEAP_ANIM_EMPTY_SPRINT_OUT",   // 33
+    "WEAP_ANIM_STUNNED_START",      // 34
+    "WEAP_ANIM_STUNNED_LOOP",       // 35
+    "WEAP_ANIM_STUNNED_END",        // 36
+    "WEAP_ANIM_DETONATE",           // 37
+    "WEAP_ANIM_NIGHTVISION_WEAR",   // 38
+    "WEAP_ANIM_NIGHTVISION_REMOVE", // 39
+    "WEAP_ANIM_ADS_FIRE",           // 40
+    "WEAP_ANIM_ADS_LASTSHOT",       // 41
+    "WEAP_ANIM_ADS_RECHAMBER",      // 42
+    "WEAP_ANIM_DIVE_IN",            // 43
+    "WEAP_ANIM_DIVE_LOOP",          // 44
+    "WEAP_ANIM_DIVE_OUT",           // 45
+    "WEAP_ANIM_EMPTY_DIVE_IN",      // 46
+    "WEAP_ANIM_EMPTY_DIVE_LOOP",    // 47
+    "WEAP_ANIM_EMPTY_DIVE_OUT",     // 48
+    "WEAP_ANIM_49",                 // 49
+    "WEAP_ANIM_50",                 // 50
+    "WEAP_ANIM_51",                 // 51
+    "WEAP_ANIM_INSPECT",            // 52
+    "WEAP_ANIM_SPECIAL_FIRE_1",     // 53
+    "WEAP_ANIM_SPECIAL_FIRE_2",     // 54
+    "WEAP_ANIM_55",                 // 55
+    "WEAP_ANIM_ADS_UP",             // 56
+    "WEAP_ANIM_ADS_DOWN",           // 57
+];
+
+pub fn codol_weap_anim_slot_name(idx: usize) -> String {
+    CODOL_WEAP_ANIM_SLOTS.get(idx).map(|s| (*s).to_string()).unwrap_or_else(|| format!("WEAP_ANIM_{idx}"))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ExtractedLod {
     pub dist: f32,
@@ -149,16 +217,73 @@ pub struct WeaponSlotAnim {
     pub anim_name: String,
 }
 
+/// A modular weapon attachment/part resolved from CoDOL 3.19 recipe tables
+/// (`mp/coweapitems/<group>.csv` + `mp/coweapitemswea.csv`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WeaponPartAttachment {
+    pub item: String,
+    pub group: String,
+    pub viewmodel: String,
+    pub worldmodel: String,
+    pub tag: String,
+    pub is_default: bool,
+}
+
+/// A CoDOL 3.19 detail-map camo / skin entry from `mp/coweapmodels/<weapon>.csv`
+/// (e.g. `ak47rainbow_mp` -> camoId `170`, `weapon_detail_170`, `detailScale = [2.0, 1.0]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WeaponDetailCamo {
+    pub camo_id: String,
+    pub label: String,
+    pub detail_image: String,
+    pub detail_scale: [f32; 2],
+    pub is_default: bool,
+}
+
+/// Compact cross-zone CoDOL 3.19 modular weapon recipe tables extracted from `common_marketplace_lite*.ff`
+/// and `common_mp.ff` (`mp/coweapitemswea.csv`, `mp/coweapmodels/*.csv`, `mp/coweapitems/*.csv`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodolWeaponRecipes {
+    /// `(weapon, parent_weapon, default_items: [(group, item)])` from `mp/coweapitemswea.csv`.
+    pub defaults: Vec<(String, String, Vec<(String, String)>)>,
+    /// `(weapon, item, camo_id)` from `mp/coweapitems/cam.csv`.
+    pub camo_items: Vec<(String, String, String)>,
+    /// `(weapon, camo_id, world_or_mtl, view_or_detail, detail_scale)` from `mp/coweapmodels/*.csv`.
+    pub models: Vec<(String, String, String, String, [f32; 2])>,
+    /// `(group, item, weapon, camo_id, world, view, tag)` from `mp/coweapitems/<group>.csv`.
+    pub items: Vec<(String, String, String, String, String, String, String)>,
+}
+
+impl CodolWeaponRecipes {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.defaults.is_empty() && self.camo_items.is_empty() && self.models.is_empty() && self.items.is_empty()
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.defaults.extend(other.defaults);
+        self.camo_items.extend(other.camo_items);
+        self.models.extend(other.models);
+        self.items.extend(other.items);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WeaponBundle {
     pub name: String,
     pub display_name: String,
     pub zone: String,
     pub game: String,
+    /// Optional parent/base weapon declared in CoDOL `mp/coweapitemswea.csv` (e.g. `aa12anniversarya_mp` -> `aa12_mp`).
+    pub base_weapon: Option<String>,
     pub viewmodels: Vec<String>,
     pub worldmodels: Vec<String>,
     pub hand_model: Option<String>,
     pub extra_models: Vec<(String, String)>,
+    /// Modular sub-models (barrels, stocks, magazines, optics, grips) attached to parent bone tags.
+    pub attachments: Vec<WeaponPartAttachment>,
+    /// CoDOL 3.19 detail-map camo/skin entries (`weapon_detail_*` + `detailScale`).
+    pub detail_camos: Vec<WeaponDetailCamo>,
     pub anims: Vec<WeaponSlotAnim>,
     pub hide_tags: Vec<String>,
     pub notetrack_sounds: Vec<(String, String)>,
@@ -223,30 +348,25 @@ fn read_material(v: &View<'_, '_>, hdr: u32, images: &HashMap<u32, String>) -> O
             .and_then(|o| v.u8(hdr + o))
             .unwrap_or(0);
         if let Some(entries_off) = v.member("Material", "stateBitsEntry") {
+            let entries_len = v
+                .member("Material", "textureCount")
+                .and_then(|tc| tc.checked_sub(entries_off))
+                .unwrap_or(48)
+                .clamp(8, 64) as usize;
+            let lit_start = if entries_len <= 36 { 7usize } else { 9usize };
             let entries_base = hdr + entries_off;
-            let picked = [9usize, 4, 5, 6, 2, 3].into_iter().chain(0..32).find_map(|slot| {
-                let idx = v.u8(entries_base + slot as u32)? as usize;
-                (idx != 255 && idx < sb_count).then_some((slot, idx))
-            });
+            let picked = (lit_start..entries_len)
+                .chain(4..lit_start)
+                .chain(0..4)
+                .find_map(|slot| {
+                    let idx = v.u8(entries_base + slot as u32)? as usize;
+                    (idx != 255 && idx < sb_count).then_some((slot, idx))
+                });
             if let Some((slot, idx)) = picked {
                 let at = sb_table + idx as u32 * sb_stride;
                 if let (Some(b0), Some(b1)) = (v.u32(at), v.u32(at + 4)) {
-                    mat.state = Some(MaterialState {
-                        sort_key,
-                        src: (b0 & 15) as u8,
-                        dst: ((b0 >> 4) & 15) as u8,
-                        op: ((b0 >> 8) & 7) as u8,
-                        alpha_test: match (b0 >> 11) & 7 {
-                            2 => 1,
-                            4 => 2,
-                            6 => 3,
-                            _ => 0,
-                        },
-                        cull: ((b0 >> 14) & 3) as u8,
-                        depth_write: (b1 & 1) != 0,
-                        polygon_offset: (b1 & 0x10) != 0,
-                        technique: slot as u8,
-                    });
+                    let norm_tech = if slot >= lit_start { 9 } else if slot >= 4 { 4 } else { slot as u8 };
+                    mat.state = Some(MaterialState::from_packed_words(sort_key, b0, b1, norm_tech));
                 }
             }
         }
@@ -890,7 +1010,7 @@ fn read_weapon(
     // Hide tags (u16 script strings)
     if let Some(ht_off) = v.member(comp_struct, "hideTags") {
         let arr = if inline_weap { def_hdr + ht_off } else { v.ptr(hdr + ht_off).unwrap_or(0) };
-        let ht_count = if game == Game::T4 { 8 } else { 32 };
+        let ht_count = if matches!(game, Game::Iw3 | Game::T4) { 8 } else { 32 };
         if arr != 0 {
             for i in 0..ht_count {
                 let Some(idx) = v.u16(arr + 2 * i) else { break };
@@ -1078,6 +1198,10 @@ pub enum ReadMode {
     Full,
     /// Skips heavy mesh/animation/material-state decoding and bypasses `ZONE_CACHE` for fast batch metadata scans.
     MetadataOnly,
+    /// Decodes only `XAnimParts` (skips images, materials, models, sounds, and weapons) and bypasses `ZONE_CACHE`.
+    AnimsOnly,
+    /// Decodes only `XModel`s and their materials/images (skips animations, sounds, and weapons) and bypasses `ZONE_CACHE`.
+    ModelsOnly,
 }
 
 /// Reads models, animations, sound aliases, and weapons from an IW3, IW4, or IW5 fastfile.
@@ -1085,8 +1209,8 @@ pub fn read_zone(game: Game, path: &Path) -> Result<ZoneAssets> {
     read_zone_mode(game, path, ReadMode::Full)
 }
 
-/// Reads a zone with explicit [`ReadMode`]. `MetadataOnly` bypasses `ZONE_CACHE` and skips heavy
-/// vertex/track/state decoding while preserving identical weapons, sound aliases, and name maps.
+/// Reads a zone with explicit [`ReadMode`]. Non-`Full` modes bypass `ZONE_CACHE` and skip unrelated
+/// asset types so worker pools avoid allocator churn and redundant decoding.
 pub fn read_zone_mode(game: Game, path: &Path, mode: ReadMode) -> Result<ZoneAssets> {
     let mut scratch = Vec::new();
     read_zone_mode_buf(game, path, mode, &mut scratch)
@@ -1100,7 +1224,7 @@ pub fn read_zone_mode_buf(game: Game, path: &Path, mode: ReadMode, raw_buf: &mut
             let image = ZoneImage::open_shared(game, path)?;
             Ok(read_zone_image_mode(game, &image, &zone_name, mode))
         }
-        ReadMode::MetadataOnly => {
+        ReadMode::MetadataOnly | ReadMode::AnimsOnly | ReadMode::ModelsOnly => {
             let image = ZoneImage::open_uncached_buf(game, path, raw_buf)?;
             Ok(read_zone_image_mode(game, &image, &zone_name, mode))
         }
@@ -1120,19 +1244,26 @@ pub fn read_zone_image_mode(game: Game, zone: &ZoneImage, zone_name: &str, mode:
     let mut effect_names: HashMap<u32, String> = HashMap::new();
     let mut loaded_sounds: HashMap<u32, String> = HashMap::new();
     let mut cached_strings: Option<Vec<String>> = None;
-    let meta_only = mode == ReadMode::MetadataOnly;
+
+    let want_images = matches!(mode, ReadMode::Full | ReadMode::ModelsOnly);
+    let want_full_materials = matches!(mode, ReadMode::Full | ReadMode::ModelsOnly);
+    let want_mat_names = mode == ReadMode::MetadataOnly;
+    let want_models = matches!(mode, ReadMode::Full | ReadMode::ModelsOnly);
+    let want_model_names = mode == ReadMode::MetadataOnly;
+    let want_anims = matches!(mode, ReadMode::Full | ReadMode::AnimsOnly);
+    let want_weapons_sounds = matches!(mode, ReadMode::Full | ReadMode::MetadataOnly);
 
     let mut hook = |v: &View<'_, '_>, ty: &str, hdr: u32, id: u32| {
         match ty {
-            "GfxImage" if !meta_only => {
+            "GfxImage" if want_images => {
                 if let Some(off) = v.member("GfxImage", "name")
                     && let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p))
                 {
                     images.insert(id, n);
                 }
             }
-            "Material" => {
-                if meta_only {
+            "Material" if want_full_materials || want_mat_names => {
+                if want_mat_names {
                     if let Some(info_off) = v.member("Material", "info")
                         && let Some(n) = v.ptr(hdr + info_off).and_then(|p| v.cstr(p))
                     {
@@ -1146,20 +1277,20 @@ pub fn read_zone_image_mode(game: Game, zone: &ZoneImage, zone_name: &str, mode:
                     materials.insert(id, m);
                 }
             }
-            "FxEffectDef" => {
+            "FxEffectDef" if want_weapons_sounds => {
                 if let Some(n) = v.ptr(hdr).and_then(|p| v.cstr(p)) {
                     effect_names.insert(id, n);
                 }
             }
-            "LoadedSound" => {
+            "LoadedSound" if want_weapons_sounds => {
                 if let Some(off) = v.member("LoadedSound", "name")
                     && let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p))
                 {
                     loaded_sounds.insert(id, n);
                 }
             }
-            "XModel" => {
-                if meta_only {
+            "XModel" if want_models || want_model_names => {
+                if want_model_names {
                     if let Some(off) = v.member("XModel", "name")
                         && let Some(n) = v.ptr(hdr + off).and_then(|p| v.cstr(p))
                     {
@@ -1170,7 +1301,7 @@ pub fn read_zone_image_mode(game: Game, zone: &ZoneImage, zone_name: &str, mode:
                     out.models.push(m);
                 }
             }
-            "XAnimParts" if !meta_only => {
+            "XAnimParts" if want_anims => {
                 let strings = cached_strings.get_or_insert_with(|| v.script_strings());
                 if let Some(raw) = read_xanim(game, v, hdr, strings) {
                     let bone_count = raw.bone_names.len();
@@ -1179,22 +1310,22 @@ pub fn read_zone_image_mode(game: Game, zone: &ZoneImage, zone_name: &str, mode:
                     out.anims.push(ExtractedAnim { name, zone: zone_name.to_string(), bone_count, anim });
                 }
             }
-            "snd_alias_list_t" => {
+            "snd_alias_list_t" if want_weapons_sounds => {
                 read_sound_aliases(game, v, hdr, zone_name, &loaded_sounds, &mut out.sound_aliases);
             }
-            "WeaponDef" if matches!(game, Game::Iw3 | Game::T4) => {
+            "WeaponDef" if want_weapons_sounds && matches!(game, Game::Iw3 | Game::T4) => {
                 let strings = cached_strings.get_or_insert_with(|| v.script_strings());
                 if let Some(w) = read_weapon(game, v, hdr, zone_name, strings, &model_names, &material_names, &effect_names) {
                     out.weapons.push(w);
                 }
             }
-            "WeaponVariantDef" if game == Game::T5 => {
+            "WeaponVariantDef" if want_weapons_sounds && game == Game::T5 => {
                 let strings = cached_strings.get_or_insert_with(|| v.script_strings());
                 if let Some(w) = read_weapon(game, v, hdr, zone_name, strings, &model_names, &material_names, &effect_names) {
                     out.weapons.push(w);
                 }
             }
-            "WeaponCompleteDef" if matches!(game, Game::Iw4 | Game::Iw5) => {
+            "WeaponCompleteDef" if want_weapons_sounds && matches!(game, Game::Iw4 | Game::Iw5) => {
                 let strings = cached_strings.get_or_insert_with(|| v.script_strings());
                 if let Some(w) = read_weapon(game, v, hdr, zone_name, strings, &model_names, &material_names, &effect_names) {
                     out.weapons.push(w);
@@ -1259,30 +1390,25 @@ fn read_nx1_material(v: &super::schema_walk::View<'_, '_>, hdr: u32, images: &Ha
             .and_then(|o| v.u8(hdr + o))
             .unwrap_or(0);
         if let Some(entries_off) = v.member("Material", "stateBitsEntry") {
+            let entries_len = v
+                .member("Material", "textureCount")
+                .and_then(|tc| tc.checked_sub(entries_off))
+                .unwrap_or(48)
+                .clamp(8, 64) as usize;
+            let lit_start = if entries_len <= 36 { 7usize } else { 9usize };
             let entries_base = hdr + entries_off;
-            let picked = [9usize, 4, 5, 6, 2, 3].into_iter().chain(0..32).find_map(|slot| {
-                let idx = v.u8(entries_base + slot as u32)? as usize;
-                (idx != 255 && idx < sb_count).then_some((slot, idx))
-            });
+            let picked = (lit_start..entries_len)
+                .chain(4..lit_start)
+                .chain(0..4)
+                .find_map(|slot| {
+                    let idx = v.u8(entries_base + slot as u32)? as usize;
+                    (idx != 255 && idx < sb_count).then_some((slot, idx))
+                });
             if let Some((slot, idx)) = picked {
                 let at = sb_table + idx as u32 * sb_stride;
                 if let (Some(b0), Some(b1)) = (v.u32(at), v.u32(at + 4)) {
-                    mat.state = Some(MaterialState {
-                        sort_key,
-                        src: (b0 & 15) as u8,
-                        dst: ((b0 >> 4) & 15) as u8,
-                        op: ((b0 >> 8) & 7) as u8,
-                        alpha_test: match (b0 >> 11) & 7 {
-                            2 => 1,
-                            4 => 2,
-                            6 => 3,
-                            _ => 0,
-                        },
-                        cull: ((b0 >> 14) & 3) as u8,
-                        depth_write: (b1 & 1) != 0,
-                        polygon_offset: (b1 & 0x10) != 0,
-                        technique: slot as u8,
-                    });
+                    let norm_tech = if slot >= lit_start { 9 } else if slot >= 4 { 4 } else { slot as u8 };
+                    mat.state = Some(MaterialState::from_packed_words(sort_key, b0, b1, norm_tech));
                 }
             }
         }
@@ -2232,5 +2358,17 @@ mod tests {
         if let Some(w) = meta.weapons.first() {
             assert_eq!(w.record.len(), crate::weapon_def::WeaponLayout::SIZE_IW4);
         }
+
+        let anims_only = read_zone_image_mode(Game::Iw4, &img, "mp_rust.ff", ReadMode::AnimsOnly);
+        assert!(anims_only.models.is_empty());
+        assert!(anims_only.weapons.is_empty());
+        assert!(anims_only.sound_aliases.is_empty());
+        assert_eq!(anims_only.anims.len(), full.anims.len());
+
+        let models_only = read_zone_image_mode(Game::Iw4, &img, "mp_rust.ff", ReadMode::ModelsOnly);
+        assert!(models_only.anims.is_empty());
+        assert!(models_only.weapons.is_empty());
+        assert!(models_only.sound_aliases.is_empty());
+        assert_eq!(models_only.models.len(), full.models.len());
     }
 }

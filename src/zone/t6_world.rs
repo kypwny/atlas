@@ -238,7 +238,18 @@ pub(crate) fn parse_map_entities(entity_string: &str) -> (Vec<T6BrushPlacement>,
         let cl = classname.to_ascii_lowercase();
         let tn = targetname.to_ascii_lowercase();
         if let Some(n) = model.strip_prefix('*').and_then(|s| s.parse::<usize>().ok()) {
-            if n > 0 && !cl.starts_with("trigger_") && !cl.starts_with("occlusion_") && !cl.starts_with("heli_") && !tn.contains("_clip") {
+            let is_hidden_prop = tn.contains("nuked_bomb")
+                || tn.contains("exploder")
+                || tn.contains("destroyed")
+                || tn.contains("damaged");
+            if n > 0
+                && gameobject.trim().is_empty()
+                && !is_hidden_prop
+                && !cl.starts_with("trigger_")
+                && !cl.starts_with("occlusion_")
+                && !cl.starts_with("heli_")
+                && !tn.contains("_clip")
+            {
                 brushes.push(T6BrushPlacement { model_idx: n, origin, axis: angles_to_axis_f32(angles) });
             }
             continue;
@@ -804,11 +815,9 @@ impl T6World {
         };
 
         let tint_for = |name: &str, mat: Option<&T6Material>, is_world: bool| -> ([f32; 3], bool) {
-            let lower = name.to_ascii_lowercase();
             // World water shaders (e.g. wpc/bri_water_river, wpc/water_ocean_mp_carrier) pack wave-height/foam
             // channels or $white masks into their colour slot instead of a literal RGB albedo.
-            let is_water_mask = is_world
-                && (lower.contains("water") || lower.contains("ocean") || lower.contains("river"))
+            let is_water_mask = crate::modelindex::MaterialState::is_water_material_name(name, is_world)
                 && mat.is_none_or(|m| {
                     m.color.as_deref().is_none_or(|c| {
                         let cl = c.to_ascii_lowercase();
@@ -1059,18 +1068,19 @@ pub fn decode_inline_zone_tex_images(
         if hdr.map_type() != crate::iwi::MapType::Tex2D {
             continue;
         }
-        let mut mips = Vec::new();
-        for lvl in 0..hdr.mip_count() {
-            if let Ok(decoded) = crate::iwi::decode_level(&item.iwi_bytes, &hdr, lvl)
-                && let Some(rgba) = decoded.faces.into_iter().next()
-            {
-                mips.push(crate::modeltex::MipLevel {
+        let Ok(levels) = crate::iwi::decode_all_levels(&item.iwi_bytes, &hdr) else {
+            continue;
+        };
+        let mips: Vec<crate::modeltex::MipLevel> = levels
+            .into_iter()
+            .filter_map(|decoded| {
+                decoded.faces.into_iter().next().map(|rgba| crate::modeltex::MipLevel {
                     width: decoded.width,
                     height: decoded.height,
                     rgba,
-                });
-            }
-        }
+                })
+            })
+            .collect();
         if !mips.is_empty() {
             out.push((
                 item.name,

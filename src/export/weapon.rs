@@ -188,6 +188,7 @@ pub fn collect_weapons_with(
         HashMap::<String, crate::weapon_def::WeaponStats>::new(),
         Vec::<SoundAliasDef>::new(),
         Vec::<(String, Vec<(String, String)>)>::new(),
+        iw_assets::CodolWeaponRecipes::default(),
     ));
     let fresh_entries = std::sync::Mutex::new(Vec::<(String, WeaponZoneEntry)>::new());
     let total_bytes: u64 = files.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
@@ -215,7 +216,7 @@ pub fn collect_weapons_with(
                 let path = &files[i];
                 let (zkey, fp) = (&stamps[i].0, stamps[i].1);
 
-                let (ws, wstats, als, locs, ok) = if let Some(fp) = fp
+                let (ws, wstats, als, locs, recs, ok) = if let Some(fp) = fp
                     && let Some(hit) = prev_cache.zones.get(zkey)
                     && hit.fingerprint == fp
                 {
@@ -224,7 +225,7 @@ pub fn collect_weapons_with(
                         .iter()
                         .map(|(tag, pairs)| crate::weapon_def::WeaponStats::from_compact_attrs(*tag, pairs))
                         .collect();
-                    (hit.weapons.clone(), stats, hit.sound_aliases.clone(), hit.localize.clone(), true)
+                    (hit.weapons.clone(), stats, hit.sound_aliases.clone(), hit.localize.clone(), hit.recipes.clone(), true)
                 } else {
                     let computed = match kind {
                         GameKind::CoDol => {
@@ -232,46 +233,46 @@ pub fn collect_weapons_with(
                             if let Some(key) = codol_key.as_ref()
                                 && let Ok(z) = Zone::open_shared(path, key)
                             {
-                                let (ws, als, locs) = zexport::zone_weapons_aliases_localize(&z, &zname);
-                                (ws, als, locs, true)
+                                let (ws, als, locs, recs) = zexport::zone_weapons_aliases_localize_recipes(&z, &zname);
+                                (ws, als, locs, recs, true)
                             } else {
-                                (Vec::new(), Vec::new(), Vec::new(), false)
+                                (Vec::new(), Vec::new(), Vec::new(), iw_assets::CodolWeaponRecipes::default(), false)
                             }
                         }
                         GameKind::Iw3 | GameKind::T4 | GameKind::Iw4 | GameKind::T5 | GameKind::Iw5 => {
                             let g = kind.schema_game().unwrap();
                             if let Ok(assets) = iw_assets::read_zone_mode_buf(g, path, iw_assets::ReadMode::MetadataOnly, &mut raw_buf) {
-                                (assets.weapons, assets.sound_aliases, Vec::new(), true)
+                                (assets.weapons, assets.sound_aliases, Vec::new(), iw_assets::CodolWeaponRecipes::default(), true)
                             } else {
-                                (Vec::new(), Vec::new(), Vec::new(), false)
+                                (Vec::new(), Vec::new(), Vec::new(), iw_assets::CodolWeaponRecipes::default(), false)
                             }
                         }
                         GameKind::T6 => {
                             if let Ok((ws, aliases)) = t6_models::read_weapons_and_sounds(path) {
-                                (ws, aliases, Vec::new(), true)
+                                (ws, aliases, Vec::new(), iw_assets::CodolWeaponRecipes::default(), true)
                             } else {
-                                (Vec::new(), Vec::new(), Vec::new(), false)
+                                (Vec::new(), Vec::new(), Vec::new(), iw_assets::CodolWeaponRecipes::default(), false)
                             }
                         }
                         GameKind::Nx1 => {
                             if let Ok(assets) = iw_assets::read_nx1_zone(path) {
-                                (assets.weapons, assets.sound_aliases, Vec::new(), true)
+                                (assets.weapons, assets.sound_aliases, Vec::new(), iw_assets::CodolWeaponRecipes::default(), true)
                             } else {
-                                (Vec::new(), Vec::new(), Vec::new(), false)
+                                (Vec::new(), Vec::new(), Vec::new(), iw_assets::CodolWeaponRecipes::default(), false)
                             }
                         }
                         GameKind::Iw6 => {
                             if let Ok(assets) = crate::zone::iw6_assets::read_iw6_zone(path) {
-                                (assets.weapons, assets.sound_aliases, Vec::new(), true)
+                                (assets.weapons, assets.sound_aliases, Vec::new(), iw_assets::CodolWeaponRecipes::default(), true)
                             } else {
-                                (Vec::new(), Vec::new(), Vec::new(), false)
+                                (Vec::new(), Vec::new(), Vec::new(), iw_assets::CodolWeaponRecipes::default(), false)
                             }
                         }
                         GameKind::Iw7 => {
                             if let Ok(assets) = crate::zone::iw7_assets::read_iw7_zone(path) {
-                                (assets.weapons, assets.sound_aliases, Vec::new(), true)
+                                (assets.weapons, assets.sound_aliases, Vec::new(), iw_assets::CodolWeaponRecipes::default(), true)
                             } else {
-                                (Vec::new(), Vec::new(), Vec::new(), false)
+                                (Vec::new(), Vec::new(), Vec::new(), iw_assets::CodolWeaponRecipes::default(), false)
                             }
                         }
                     };
@@ -280,7 +281,7 @@ pub fn collect_weapons_with(
                         .iter()
                         .map(|w| crate::weapon_def::WeaponStats::decode(&w.record))
                         .collect();
-                    if computed.3 && let Some(fp) = fp {
+                    if computed.4 && let Some(fp) = fp {
                         let compact_stats = decoded_stats
                             .iter()
                             .map(crate::weapon_def::WeaponStats::to_compact_attrs)
@@ -293,10 +294,11 @@ pub fn collect_weapons_with(
                                 weapon_stats: compact_stats,
                                 sound_aliases: computed.1.clone(),
                                 localize: computed.2.clone(),
+                                recipes: computed.3.clone(),
                             },
                         ));
                     }
-                    (computed.0, decoded_stats, computed.1, computed.2, computed.3)
+                    (computed.0, decoded_stats, computed.1, computed.2, computed.3, computed.4)
                 };
 
                 if ok {
@@ -305,6 +307,9 @@ pub fn collect_weapons_with(
                     let mut new_a = Vec::new();
                     {
                         let mut g = merged.lock().unwrap();
+                        if !recs.is_empty() {
+                            g.6.extend(recs);
+                        }
                         for (idx, w) in ws.into_iter().enumerate() {
                             let key = w.name.to_ascii_lowercase();
                             if g.0.insert(key.clone()) {
@@ -351,7 +356,10 @@ pub fn collect_weapons_with(
         }
     }
 
-    let (_, _, mut weapons, stats_by_weapon, sound_aliases, mut zone_locs) = merged.into_inner().unwrap();
+    let (_, _, mut weapons, stats_by_weapon, sound_aliases, mut zone_locs, all_recipes) = merged.into_inner().unwrap();
+    if kind == GameKind::CoDol && !all_recipes.is_empty() {
+        zexport::apply_codol_weapon_recipes(&mut weapons, &all_recipes);
+    }
     weapons.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     zone_locs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut localize = BTreeMap::new();
@@ -370,201 +378,372 @@ pub fn collect_weapons_with(
     })
 }
 
-/// Collects every decoded animation across all zones of `root` (CoDOL, IW3, IW4, IW5, T6).
+/// Orders zone files so `common*` and previously high-yield zones scan first for fast streaming,
+/// while skipping zones whose cached fingerprint already proved they contain zero assets of this kind.
+fn plan_zone_work(
+    root: &Path,
+    files: &[PathBuf],
+    cache: &crate::zone_cache::ZonePresenceCache,
+    for_models: bool,
+) -> (Vec<(PathBuf, String, Option<crate::ifs_cache::Fingerprint>)>, usize) {
+    use crate::ifs_cache::fingerprint;
+    use crate::zone_cache::zone_key;
+
+    let mut skipped = 0usize;
+    let mut work: Vec<(u32, bool, PathBuf, String, Option<crate::ifs_cache::Fingerprint>)> = Vec::with_capacity(files.len());
+    for path in files {
+        let zkey = zone_key(root, path);
+        let fp = fingerprint(path);
+        let cached_count = fp.and_then(|f| {
+            let e = cache.zones.get(&zkey)?;
+            (e.fingerprint == f).then(|| if for_models { e.models } else { e.anims }).flatten()
+        });
+        if cached_count == Some(0) {
+            skipped += 1;
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_common = stem == "common_mp" || stem == "common" || stem.starts_with("common_");
+        let priority = cached_count.unwrap_or(1);
+        work.push((priority, is_common, path.clone(), zkey, fp));
+    }
+    work.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)).then_with(|| a.3.cmp(&b.3)));
+    let planned = work.into_iter().map(|(_, _, p, k, fp)| (p, k, fp)).collect();
+    (planned, skipped)
+}
+
+/// Collects every decoded animation across all zones of `root` (CoDOL, IW3, IW4, IW5, T6, NX1, IW6, IW7).
 pub fn collect_anims(root: &Path, progress: Option<&(AtomicUsize, AtomicUsize)>) -> Result<Vec<ExtractedAnim>> {
+    collect_anims_with(root, progress, &|_| {})
+}
+
+/// Parallel, streaming animation collector with targeted [`iw_assets::ReadMode::AnimsOnly`] decoding,
+/// reusable per-worker buffers, and per-zone presence caching (`zone-presence-<hash>.bin`).
+pub fn collect_anims_with<F>(
+    root: &Path,
+    progress: Option<&(AtomicUsize, AtomicUsize)>,
+    on_batch: &F,
+) -> Result<Vec<ExtractedAnim>>
+where
+    F: Fn(&[ExtractedAnim]) + Sync,
+{
+    use crate::zone_cache::{ZonePresenceCache, ZonePresenceEntry, cache_file};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
     let kind = detect_game_kind(root).with_context(|| format!("no supported zones found at {}", root.display()))?;
     let files = zone_paths(root);
+    let cpath = cache_file("zone-presence", root);
+    let mut cache = cpath.as_deref().map(ZonePresenceCache::load).unwrap_or_default();
+    let (work, skipped) = plan_zone_work(root, &files, &cache, false);
+
     if let Some(p) = progress {
-        p.0.store(0, Ordering::Relaxed);
+        p.0.store(skipped, Ordering::Relaxed);
         p.1.store(files.len(), Ordering::Relaxed);
     }
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    match kind {
-        GameKind::CoDol => {
-            let key = zexport::find_key(root)?;
-            for path in &files {
-                let zname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if let Ok(z) = Zone::open_shared(path, &key) {
-                    for raw in zexport::zone_anims(&z) {
-                        if seen.insert(raw.name.to_ascii_lowercase()) {
-                            let bone_count = raw.bone_names.len();
-                            let name = raw.name.clone();
-                            let anim = raw.decode().map_err(|e| format!("{e:#}"));
-                            out.push(ExtractedAnim { name, zone: zname.clone(), bone_count, anim });
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::Iw3 | GameKind::T4 | GameKind::Iw4 | GameKind::T5 | GameKind::Iw5 => {
-            let g = kind.schema_game().unwrap();
-            for path in &files {
-                if let Ok(assets) = iw_assets::read_zone(g, path) {
-                    for a in assets.anims {
-                        if seen.insert(a.name.to_ascii_lowercase()) {
-                            out.push(a);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::T6 => {
-            for path in &files {
-                let zname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if let Ok((anims, _)) = t6_anims::read_anims_file(path) {
-                    for a in anims {
-                        if !a.name.starts_with(',') && seen.insert(a.name.to_ascii_lowercase()) {
-                            out.push(ExtractedAnim { name: a.name, zone: zname.clone(), bone_count: a.bone_count, anim: a.anim });
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::Nx1 => {
-            for path in &files {
-                if let Ok(assets) = iw_assets::read_nx1_zone(path) {
-                    for a in assets.anims {
-                        if seen.insert(a.name.to_ascii_lowercase()) {
-                            out.push(a);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::Iw6 => {
-            for path in &files {
-                if let Ok(assets) = crate::zone::iw6_assets::read_iw6_zone(path) {
-                    for a in assets.anims {
-                        if seen.insert(a.name.to_ascii_lowercase()) {
-                            out.push(a);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::Iw7 => {
-            for path in &files {
-                if let Ok(assets) = crate::zone::iw7_assets::read_iw7_zone(path) {
-                    for a in assets.anims {
-                        if seen.insert(a.name.to_ascii_lowercase()) {
-                            out.push(a);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
+    if work.is_empty() {
+        return Ok(Vec::new());
     }
+
+    let codol_key = if kind == GameKind::CoDol { Some(zexport::find_key(root)?) } else { None };
+    let next_idx = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+        .min(work.len());
+    let merged: Mutex<(HashSet<String>, Vec<ExtractedAnim>)> = Mutex::new((HashSet::new(), Vec::new()));
+    let presence_updates: Mutex<Vec<(String, crate::ifs_cache::Fingerprint, u32)>> = Mutex::new(Vec::new());
+    let failed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let work = &work;
+            let next_idx = &next_idx;
+            let codol_key = &codol_key;
+            let merged = &merged;
+            let presence_updates = &presence_updates;
+            let failed = &failed;
+            s.spawn(move || {
+                let mut raw_buf: Vec<u8> = Vec::new();
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, zkey, fp)) = work.get(i) else { break };
+                    let zname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let zone_res: Result<Vec<ExtractedAnim>> = match kind {
+                        GameKind::CoDol => match codol_key.as_ref().map(|k| Zone::open_shared(path, k)) {
+                            Some(Ok(z)) => Ok(zexport::zone_anims(&z)
+                                .into_iter()
+                                .map(|raw| {
+                                    let bone_count = raw.bone_names.len();
+                                    let name = raw.name.clone();
+                                    let anim = raw.decode().map_err(|e| format!("{e:#}"));
+                                    ExtractedAnim { name, zone: zname.clone(), bone_count, anim }
+                                })
+                                .collect()),
+                            Some(Err(e)) => Err(e),
+                            None => Ok(Vec::new()),
+                        },
+                        GameKind::Iw3 | GameKind::T4 | GameKind::Iw4 | GameKind::T5 | GameKind::Iw5 => {
+                            let g = kind.schema_game().unwrap();
+                            iw_assets::read_zone_mode_buf(g, path, iw_assets::ReadMode::AnimsOnly, &mut raw_buf)
+                                .map(|a| a.anims)
+                        }
+                        GameKind::T6 => t6_anims::read_anims_file(path).map(|(anims, _)| {
+                            anims
+                                .into_iter()
+                                .filter(|a| !a.name.starts_with(','))
+                                .map(|a| ExtractedAnim {
+                                    name: a.name,
+                                    zone: zname.clone(),
+                                    bone_count: a.bone_count,
+                                    anim: a.anim,
+                                })
+                                .collect()
+                        }),
+                        GameKind::Nx1 => iw_assets::read_nx1_zone(path).map(|a| a.anims),
+                        GameKind::Iw6 => crate::zone::iw6_assets::read_iw6_zone(path).map(|a| a.anims),
+                        GameKind::Iw7 => crate::zone::iw7_assets::read_iw7_zone(path).map(|a| a.anims),
+                    };
+
+                    match zone_res {
+                        Ok(anims) => {
+                            if let Some(fp) = fp {
+                                presence_updates.lock().unwrap_or_else(|p| p.into_inner()).push((
+                                    zkey.clone(),
+                                    *fp,
+                                    anims.len() as u32,
+                                ));
+                            }
+                            let mut fresh = Vec::new();
+                            {
+                                let mut g = merged.lock().unwrap_or_else(|p| p.into_inner());
+                                for a in anims {
+                                    if g.0.insert(a.name.to_ascii_lowercase()) {
+                                        fresh.push(a.clone());
+                                        g.1.push(a);
+                                    }
+                                }
+                            }
+                            if !fresh.is_empty() {
+                                on_batch(&fresh);
+                            }
+                        }
+                        Err(e) => {
+                            let mut f = failed.lock().unwrap_or_else(|p| p.into_inner());
+                            if f.len() < 5 {
+                                f.push(format!("{zname}: {e:#}"));
+                            } else {
+                                f.push(String::new());
+                            }
+                        }
+                    }
+                    if let Some(p) = progress {
+                        p.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    let fails = failed.into_inner().unwrap_or_else(|p| p.into_inner());
+    if !fails.is_empty() {
+        let samples: Vec<&str> = fails.iter().filter(|s| !s.is_empty()).map(String::as_str).collect();
+        crate::log::log(&format!(
+            "collect_anims: skipped {} unreadable zone(s) (sample: {})",
+            fails.len(),
+            samples.join("; ")
+        ));
+    }
+
+    let updates = presence_updates.into_inner().unwrap_or_else(|p| p.into_inner());
+    if !updates.is_empty() && let Some(cp) = cpath.as_deref() {
+        for (k, fp, count) in updates {
+            let entry = cache.zones.entry(k).or_insert(ZonePresenceEntry {
+                fingerprint: fp,
+                models: None,
+                anims: None,
+            });
+            if entry.fingerprint != fp {
+                entry.fingerprint = fp;
+                entry.models = None;
+            }
+            entry.anims = Some(count);
+        }
+        let _ = cache.save(cp);
+    }
+
+    let mut out = merged.into_inner().unwrap_or_else(|p| p.into_inner()).1;
     out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     Ok(out)
 }
 
-/// Collects zone-embedded models for IW3, IW4, IW5, T6, and NX1 (used by unified Models tab & `--exportmodel` fallback).
+/// Collects zone-embedded models for IW3, IW4, IW5, T6, NX1, IW6, and IW7 (used by unified Models tab & `--exportmodel` fallback).
 pub fn collect_zone_models(root: &Path, progress: Option<&(AtomicUsize, AtomicUsize)>) -> Result<Vec<ExtractedModel>> {
+    let out = std::sync::Mutex::new(Vec::new());
+    collect_zone_models_with(root, progress, &|batch| {
+        out.lock().unwrap_or_else(|p| p.into_inner()).extend(batch);
+    })?;
+    let mut list = out.into_inner().unwrap_or_else(|p| p.into_inner());
+    list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    Ok(list)
+}
+
+/// Parallel, zero-duplicate streaming zone-model collector with targeted [`iw_assets::ReadMode::ModelsOnly`]
+/// decoding, bounded per-worker buffers, and per-zone presence caching (`zone-presence-<hash>.bin`).
+pub fn collect_zone_models_with<F>(
+    root: &Path,
+    progress: Option<&(AtomicUsize, AtomicUsize)>,
+    on_batch: &F,
+) -> Result<usize>
+where
+    F: Fn(Vec<ExtractedModel>) + Sync,
+{
+    use crate::zone_cache::{ZonePresenceCache, ZonePresenceEntry, cache_file};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
     let kind = detect_game_kind(root).with_context(|| format!("no supported zones found at {}", root.display()))?;
+    if kind == GameKind::CoDol {
+        return Ok(0);
+    }
     let files = zone_paths(root);
+    let cpath = cache_file("zone-presence", root);
+    let mut cache = cpath.as_deref().map(ZonePresenceCache::load).unwrap_or_default();
+    let (work, skipped) = plan_zone_work(root, &files, &cache, true);
+
     if let Some(p) = progress {
-        p.0.store(0, Ordering::Relaxed);
+        p.0.store(skipped, Ordering::Relaxed);
         p.1.store(files.len(), Ordering::Relaxed);
     }
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    match kind {
-        GameKind::Iw3 | GameKind::T4 | GameKind::Iw4 | GameKind::T5 | GameKind::Iw5 => {
-            let g = kind.schema_game().unwrap();
-            for path in &files {
-                if let Ok(assets) = iw_assets::read_zone(g, path) {
-                    for m in assets.models {
-                        if !m.lods.is_empty() && m.lods.iter().any(|l| !l.parts.is_empty()) && seen.insert(m.name.to_ascii_lowercase()) {
-                            out.push(m);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::T6 => {
-            for path in &files {
-                let zname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if let Ok((models, _)) = t6_models::read_models_file(path) {
-                    for m in &models.models {
-                        let em = t6_models::to_extracted_model(m, &zname);
-                        if !em.lods.is_empty() && em.lods.iter().any(|l| !l.parts.is_empty()) && seen.insert(em.name.to_ascii_lowercase()) {
-                            out.push(em);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::Nx1 => {
-            for path in &files {
-                if let Ok(assets) = iw_assets::read_nx1_zone(path) {
-                    for m in assets.models {
-                        if !m.lods.is_empty() && m.lods.iter().any(|l| !l.parts.is_empty()) && seen.insert(m.name.to_ascii_lowercase()) {
-                            out.push(m);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::Iw6 => {
-            for path in &files {
-                if let Ok(assets) = crate::zone::iw6_assets::read_iw6_zone(path) {
-                    for m in assets.models {
-                        if !m.lods.is_empty() && m.lods.iter().any(|l| !l.parts.is_empty()) && seen.insert(m.name.to_ascii_lowercase()) {
-                            out.push(m);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::Iw7 => {
-            for path in &files {
-                if let Ok(assets) = crate::zone::iw7_assets::read_iw7_zone(path) {
-                    for m in assets.models {
-                        if !m.lods.is_empty() && m.lods.iter().any(|l| !l.parts.is_empty()) && seen.insert(m.name.to_ascii_lowercase()) {
-                            out.push(m);
-                        }
-                    }
-                }
-                if let Some(p) = progress {
-                    p.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        GameKind::CoDol => {}
+    if work.is_empty() {
+        return Ok(0);
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-    Ok(out)
+
+    let next_idx = AtomicUsize::new(0);
+    let total_bytes: u64 = work.iter().map(|(p, _, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+    let avg_bytes = total_bytes / work.len().max(1) as u64;
+    let max_workers = if avg_bytes > 20 * 1024 * 1024 { 2 } else { 4 };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, max_workers))
+        .unwrap_or(2)
+        .min(work.len());
+    let seen: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+    let presence_updates: Mutex<Vec<(String, crate::ifs_cache::Fingerprint, u32)>> = Mutex::new(Vec::new());
+    let failed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let total_models = AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let work = &work;
+            let next_idx = &next_idx;
+            let seen = &seen;
+            let presence_updates = &presence_updates;
+            let failed = &failed;
+            let total_models = &total_models;
+            s.spawn(move || {
+                let mut raw_buf: Vec<u8> = Vec::new();
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, zkey, fp)) = work.get(i) else { break };
+                    let zname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let zone_res: Result<Vec<ExtractedModel>> = match kind {
+                        GameKind::Iw3 | GameKind::T4 | GameKind::Iw4 | GameKind::T5 | GameKind::Iw5 => {
+                            let g = kind.schema_game().unwrap();
+                            iw_assets::read_zone_mode_buf(g, path, iw_assets::ReadMode::ModelsOnly, &mut raw_buf)
+                                .map(|a| a.models)
+                        }
+                        GameKind::T6 => t6_models::read_models_file(path).map(|(models, _)| {
+                            models
+                                .models
+                                .iter()
+                                .map(|m| t6_models::to_extracted_model(m, &zname))
+                                .collect()
+                        }),
+                        GameKind::Nx1 => iw_assets::read_nx1_zone(path).map(|a| a.models),
+                        GameKind::Iw6 => crate::zone::iw6_assets::read_iw6_zone(path).map(|a| a.models),
+                        GameKind::Iw7 => crate::zone::iw7_assets::read_iw7_zone(path).map(|a| a.models),
+                        GameKind::CoDol => Ok(Vec::new()),
+                    };
+                    if raw_buf.capacity() > 64 * 1024 * 1024 {
+                        raw_buf = Vec::new();
+                    }
+
+                    match zone_res {
+                        Ok(models) => {
+                            let valid: Vec<ExtractedModel> = models
+                                .into_iter()
+                                .filter(|m| !m.lods.is_empty() && m.lods.iter().any(|l| !l.parts.is_empty()))
+                                .collect();
+                            if let Some(fp) = fp {
+                                presence_updates.lock().unwrap_or_else(|p| p.into_inner()).push((
+                                    zkey.clone(),
+                                    *fp,
+                                    valid.len() as u32,
+                                ));
+                            }
+                            let mut fresh = Vec::new();
+                            {
+                                let mut g = seen.lock().unwrap_or_else(|p| p.into_inner());
+                                for m in valid {
+                                    if g.insert(m.name.to_ascii_lowercase()) {
+                                        fresh.push(m);
+                                    }
+                                }
+                            }
+                            if !fresh.is_empty() {
+                                total_models.fetch_add(fresh.len(), Ordering::Relaxed);
+                                on_batch(fresh);
+                            }
+                        }
+                        Err(e) => {
+                            let mut f = failed.lock().unwrap_or_else(|p| p.into_inner());
+                            if f.len() < 5 {
+                                f.push(format!("{zname}: {e:#}"));
+                            } else {
+                                f.push(String::new());
+                            }
+                        }
+                    }
+                    if let Some(p) = progress {
+                        p.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    let fails = failed.into_inner().unwrap_or_else(|p| p.into_inner());
+    if !fails.is_empty() {
+        let samples: Vec<&str> = fails.iter().filter(|s| !s.is_empty()).map(String::as_str).collect();
+        crate::log::log(&format!(
+            "collect_zone_models: skipped {} unreadable zone(s) (sample: {})",
+            fails.len(),
+            samples.join("; ")
+        ));
+    }
+
+    let updates = presence_updates.into_inner().unwrap_or_else(|p| p.into_inner());
+    if !updates.is_empty() && let Some(cp) = cpath.as_deref() {
+        for (k, fp, count) in updates {
+            let entry = cache.zones.entry(k).or_insert(ZonePresenceEntry {
+                fingerprint: fp,
+                models: None,
+                anims: None,
+            });
+            if entry.fingerprint != fp {
+                entry.fingerprint = fp;
+                entry.anims = None;
+            }
+            entry.models = Some(count);
+        }
+        let _ = cache.save(cp);
+    }
+
+    Ok(total_models.load(Ordering::Relaxed))
 }
 
 /// Collects deduplicated materials across every zone of an IW3, IW4, IW5, T6, or NX1 game folder (for the Materials tab).

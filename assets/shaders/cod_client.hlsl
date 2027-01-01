@@ -17,6 +17,9 @@ cbuffer Globals : register(b0)
     float4 u_dyn_pos_rad[8];             // c16..c23: xyz = pos, w = inv_radius
     float4 u_dyn_col_spot[8];            // c24..c31: xyz = linear color, w = cos_outer (-2 = omni)
     float4 u_dyn_dir_inner[8];           // c32..c39: xyz = spot axis, w = inv(cos_inner - cos_outer)
+    float4 u_vision_film;                // c40: x = brightness, y = contrast, z = desat, w = glow_boost
+    float4 u_vision_light;               // c41: xyz = light_tint, w = mode (0=norm,1=invert,2=thermal,3=nvg)
+    float4 u_vision_dark;                // c42: xyz = dark_tint, w = enable (0/1)
 };
 
 Texture2D t_color   : register(t0);
@@ -46,6 +49,9 @@ float4 u_surf_extra                : register(c15);
 float4 u_dyn_pos_rad[8]            : register(c16);
 float4 u_dyn_col_spot[8]           : register(c24);
 float4 u_dyn_dir_inner[8]          : register(c32);
+float4 u_vision_film               : register(c40);
+float4 u_vision_light              : register(c41);
+float4 u_vision_dark               : register(c42);
 
 sampler2D s_color  : register(s0);
 sampler2D s_normal : register(s1);
@@ -85,17 +91,59 @@ struct PsWorldIn
 PsWorldIn vs_world(VsWorldIn v)
 {
     PsWorldIn o;
-    o.clip_pos = mul(float4(v.pos, 1.0), u_view_proj);
-#ifndef D3D11_TARGET
-    // Direct3D 9 half-texel viewport center alignment handled via projection or raster; keep clean clip pos.
-#endif
-    o.world_p = v.pos;
+    float3 pos = v.pos;
+    // Live foliage wind sway when u_surf_extra.w >= 1.5 (foliage material flag).
+    if (u_surf_extra.w > 1.5)
+    {
+        float t = u_light_time.w;
+        float phase = t * 1.85 + pos.x * 0.032 + pos.y * 0.027;
+        float sway = (sin(phase) + 0.45 * sin(phase * 2.3 + pos.z * 0.05)) * 1.65;
+        pos.x += sway;
+        pos.y += sway * 0.65;
+    }
+    o.clip_pos = mul(float4(pos, 1.0), u_view_proj);
+    o.world_p = pos;
     o.normal = v.normal;
     o.tangent = v.tangent;
     o.uvs = float4(v.uv, v.lmap_uv);
     o.color = v.color;
     o.layer = v.layer;
     return o;
+}
+
+float3 apply_vision_grade(float3 rgb)
+{
+    if (u_vision_dark.w < 0.5)
+    {
+        return rgb;
+    }
+    float lum = dot(rgb, float3(0.299, 0.587, 0.114));
+    int vmode = (int)(u_vision_light.w + 0.5);
+    if (vmode == 2) // Thermal IR
+    {
+        float heat = saturate(pow(saturate(lum * 1.25), 0.78));
+        float3 cold = float3(0.05, 0.08, 0.22);
+        float3 mid  = float3(0.45, 0.55, 0.72);
+        float3 hot  = float3(1.00, 0.98, 0.88);
+        return (heat < 0.5) ? lerp(cold, mid, heat * 2.0) : lerp(mid, hot, (heat - 0.5) * 2.0);
+    }
+    float3 c = lerp(rgb, lum.xxx, saturate(u_vision_film.z));
+    float3 tint = lerp(u_vision_dark.xyz, u_vision_light.xyz, saturate(lum));
+    c *= tint;
+    c = (c - 0.5) * u_vision_film.y + 0.5 + u_vision_film.x;
+    // Soft bloom highlight lift from r_glowBloomIntensity0.
+    float hi = max(lum - 0.62, 0.0);
+    c += c * (hi * u_vision_film.w * 0.85);
+    if (vmode == 1) // r_filmInvert
+    {
+        c = 1.0 - saturate(c);
+    }
+    else if (vmode == 3) // Night vision green phosphor
+    {
+        float nvg = saturate(dot(saturate(c), float3(0.30, 0.59, 0.11)) * 1.35);
+        c = float3(nvg * 0.28, nvg, nvg * 0.34);
+    }
+    return saturate(c);
 }
 
 float3 unpack_cod_normal(float4 nm)
@@ -147,10 +195,10 @@ float4 ps_world(PsWorldIn i) : SV_TARGET
         return float4(sqrt(saturate(clay)), 1.0);
     }
 
-    // Mode 6: Full CoD Game-Client Textured Shading
+    // Mode 6+: Full CoD Game-Client Textured Shading & Diagnostic Buffer Views
     bool has_lmap   = u_surf_params.w > 0.5;
     bool has_layer2 = u_surf_extra.z > 0.5;
-    bool is_water   = u_surf_extra.w > 0.5;
+    bool is_water   = (u_surf_extra.w > 0.5) && (u_surf_extra.w < 1.5);
 
     float2 uv = i.uvs.xy;
     float4 tex0 = sample_tex0(uv);
@@ -173,9 +221,60 @@ float4 ps_world(PsWorldIn i) : SV_TARGET
         tex0.rgb = lerp(tex0.rgb, tex_b.rgb, h_blend);
     }
 
+    if (mode == 8) // Albedo buffer
+    {
+        return float4(saturate(tex0.rgb * i.color.rgb), 1.0);
+    }
+    if (mode == 7) // Baked Lightmap buffer
+    {
+        if (has_lmap)
+        {
+            float4 lm = sample_lmap(i.uvs.zw);
+            return float4(saturate(lm.rgb * 1.4), 1.0);
+        }
+        return float4(0.18, 0.18, 0.22, 1.0);
+    }
+    if (mode == 9) // Specular & Gloss buffer
+    {
+        float4 sp = sample_tex2(uv);
+        return float4(saturate(sp.rgb), 1.0);
+    }
+
     float3 to_eye = u_eye_mode.xyz - i.world_p;
     float view_dist = length(to_eye);
     float3 V = (view_dist > 1e-4) ? (to_eye / view_dist) : float3(0.0, 0.0, 1.0);
+
+    bool is_map = u_sun_fog.w > 0.5;
+    float fog_f = 0.0;
+    if (is_map)
+    {
+        float fog_d = max(view_dist - u_sky_fog.w, 0.0);
+        fog_f = saturate((1.0 - exp(-fog_d / max(u_sun_fog.w, 100.0))) * u_fog_col.w);
+    }
+
+    // Retail pass modes (u_surf_extra.y):
+    // 0 = lit, 1 = lit premul, 2 = multiply decal, 3 = emissive alpha, 4 = emissive additive/premul
+    int pass_mode = (int)(u_surf_extra.y + 0.5);
+    [branch]
+    if (pass_mode >= 2)
+    {
+        float3 base_col = saturate(tex0.rgb * i.color.rgb);
+        float out_a = tex0.a * i.color.a;
+        if (pass_mode == 2) // Multiply decal: unlit, fog toward white (1.0) so distant decals vanish cleanly
+        {
+            return float4(lerp(base_col, float3(1.0, 1.0, 1.0), fog_f), out_a);
+        }
+        // Emissive / Unlit: never darkened by lightmap or sun shadow
+        float3 em_lin = base_col * base_col;
+        float3 fog_target = (pass_mode == 4) ? float3(0.0, 0.0, 0.0) : u_fog_col.xyz;
+        em_lin = lerp(em_lin, fog_target, fog_f);
+        float3 out_em = apply_vision_grade(sqrt(saturate(em_lin)));
+        if (pass_mode == 4)
+        {
+            out_em *= out_a;
+        }
+        return float4(out_em, out_a);
+    }
 
     // Tangent basis + normal mapping (with live dual-wave water ripples on water surfaces!)
     float3 N = n_geom;
@@ -227,28 +326,25 @@ float4 ps_world(PsWorldIn i) : SV_TARGET
         gloss = saturate(sp.a);
     }
     float spec_pow = exp2(9.37752 * gloss);
-    float spec_norm = (spec_pow + 2.0) * 0.125;
+    float spec_norm = min((spec_pow + 2.0) * 0.04, 12.0);
 
     // Baked lightmap occlusion & irradiance when available
-    float3 lmap_irr = float3(1.0, 1.0, 1.0);
+    float3 sun_rgb = is_map ? u_sun_fog.xyz : float3(0.95, 0.94, 0.92);
+    float3 sky_rgb = is_map ? u_sky_fog.xyz : float3(0.18, 0.24, 0.34);
+    float3 gnd_rgb = is_map ? (u_fog_col.xyz * 0.45) : float3(0.10, 0.10, 0.12);
+
+    float hemi = N.z * 0.5 + 0.5;
+    float3 hemi_amb = lerp(gnd_rgb, sky_rgb * 0.65 + float3(0.08, 0.08, 0.09), hemi);
+    float3 ambient = hemi_amb;
     float sun_shadow = 1.0;
     if (has_lmap)
     {
         float4 lm = sample_lmap(i.uvs.zw);
-        float3 lm_lin = lm.rgb * lm.rgb * 2.1;
+        float3 lm_lin = lm.rgb * lm.rgb * 2.2;
         float lm_str = saturate(u_feat_counts.w);
-        lmap_irr = lerp(float3(1.0, 1.0, 1.0), lm_lin, lm_str);
-        sun_shadow = lerp(1.0, saturate(lm.a * 1.35 + dot(lm.rgb, float3(0.33, 0.34, 0.33)) * 0.5), lm_str);
+        ambient = lerp(hemi_amb, lm_lin + float3(0.035, 0.035, 0.04), lm_str);
+        sun_shadow = lerp(1.0, lm.a, lm_str);
     }
-
-    bool is_map = u_sun_fog.w > 0.5;
-    float3 sun_rgb = is_map ? u_sun_fog.xyz : float3(0.95, 0.94, 0.92);
-    float3 sky_rgb = is_map ? u_sky_fog.xyz : float3(0.18, 0.24, 0.34);
-    float3 gnd_rgb = is_map ? (u_fog_col.xyz * 0.55) : float3(0.10, 0.10, 0.12);
-
-    // Hemisphere ambient + baked lightmap bounce
-    float hemi = N.z * 0.5 + 0.5;
-    float3 ambient = lerp(gnd_rgb, sky_rgb * 1.45 + float3(0.10, 0.11, 0.13), hemi) * lmap_irr;
 
     // Sun direct diffuse & Blinn-Phong specular
     float ndl_sun = saturate(dot(N, L_sun));
@@ -292,31 +388,31 @@ float4 ps_world(PsWorldIn i) : SV_TARGET
         }
     }
 
-    // Environment reflection probe / sky reflection with CoD envMapParms Fresnel
+    // Environment reflection probe / sky reflection with CoD envMapParms Fresnel gated by specular reflectance
     float3 R = reflect(-V, N);
     float ndv = saturate(dot(N, V));
-    float f_min = u_surf_params.x;
-    float f_max = (u_surf_params.y > 0.001) ? u_surf_params.y : (is_water ? 0.85 : (0.04 + 0.32 * gloss));
-    float f_exp = (u_surf_params.z > 0.01)  ? u_surf_params.z : 4.0;
+    bool default_env = !is_water && (u_surf_params.x >= 0.99) && (u_surf_params.y >= 0.99);
+    float f_min = default_env ? 0.04 : u_surf_params.x;
+    float f_max = default_env ? 0.25 : ((u_surf_params.y > 0.001) ? u_surf_params.y : (is_water ? 0.85 : (0.04 + 0.32 * gloss)));
+    float f_exp = default_env ? 4.0  : ((u_surf_params.z > 0.01)  ? u_surf_params.z : 4.0);
     float fresnel = lerp(f_min, f_max, pow(1.0 - ndv, f_exp));
-    float3 env_sky = lerp(u_fog_col.xyz, sky_rgb * 1.6 + sun_rgb * pow(saturate(dot(R, L_sun)), 24.0) * 0.6, saturate(R.z * 0.5 + 0.5));
-    float3 env_refl = env_sky * fresnel * (is_water ? 1.0 : saturate(gloss * 1.35 + 0.15));
+    float3 env_sky = lerp(u_fog_col.xyz, sky_rgb * 1.2 + sun_rgb * pow(saturate(dot(R, L_sun)), 24.0) * 0.5, saturate(R.z * 0.5 + 0.5));
+    float3 env_tint = is_water ? float3(0.22, 0.25, 0.28) : spec_col;
+    float3 env_refl = env_sky * fresnel * env_tint * (is_water ? 1.0 : saturate(gloss * 1.25 + 0.15));
 
     float3 lit = albedo * (ambient + direct_diff) + direct_spec + env_refl;
 
     // Exponential atmospheric distance fog in map mode
     if (is_map)
     {
-        float fog_d = max(view_dist - u_sky_fog.w, 0.0);
-        float fog_f = (1.0 - exp(-fog_d / max(u_sun_fog.w, 100.0))) * u_fog_col.w;
-        lit = lerp(lit, u_fog_col.xyz, saturate(fog_f));
+        lit = lerp(lit, u_fog_col.xyz, fog_f);
     }
 
-    // CoD filmic highlight shoulder + gamma-2.0 display encode
+    // CoD filmic highlight shoulder + gamma-2.0 display encode + .vision color grading
     lit = lit / (1.0 + 0.22 * lit);
-    float3 out_rgb = sqrt(saturate(lit));
+    float3 out_rgb = apply_vision_grade(sqrt(saturate(lit)));
     float out_a = is_water ? 0.88 : (tex0.a * i.color.a);
-    if (u_surf_extra.y > 0.5)
+    if (pass_mode == 1)
     {
         out_rgb *= out_a;
     }
@@ -364,7 +460,7 @@ float4 ps_sky(PsSkyIn i) : SV_TARGET
         sky += u_sun_fog.xyz * (pow(sd, 16.0) * 0.18 + pow(sd, 380.0) * 1.65);
     }
     sky = sky / (1.0 + 0.22 * sky);
-    return float4(sqrt(saturate(sky)), 1.0);
+    return float4(apply_vision_grade(sqrt(saturate(sky))), 1.0);
 }
 
 // ---- Live Particle FX Pass ----------------------------------------------------------------------

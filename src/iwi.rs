@@ -458,6 +458,52 @@ pub fn expected_size(h: &Header) -> Option<usize> {
     })
 }
 
+/// Decodes every mip level (0 = largest) in a single pass.
+///
+/// Crucially, wavelet IWI v9 files reconstruct the whole mip pyramid in one
+/// `wavelet::decode` call instead of re-decoding all levels per mip.
+pub fn decode_all_levels(data: &[u8], h: &Header) -> Result<Vec<Level>> {
+    let fmt = check(h)?;
+    let n = h.mip_count();
+    let faces = h.face_count();
+
+    if let Some(ch) = fmt.wavelet_channels() {
+        let all = wavelet::decode(&data[h.len.min(data.len())..], h.width, h.height, n, faces, ch)?;
+        let mut out = Vec::with_capacity(n);
+        for (level, lvl) in all.into_iter().enumerate() {
+            let (w, hgt) = h.mip_dims(level);
+            let pixels = w as usize * hgt as usize;
+            let decoded_faces = lvl.into_iter().map(|f| to_rgba(fmt, &f, pixels)).collect();
+            out.push(Level { width: w, height: hgt, faces: decoded_faces });
+        }
+        return Ok(out);
+    }
+
+    // Levels are stored smallest first; decode smallest -> largest in one offset pass then reverse to 0..n.
+    let mut offset = h.len;
+    let mut rev_out = Vec::with_capacity(n);
+    for level in (0..n).rev() {
+        let (w, hgt) = h.mip_dims(level);
+        let pixels = w as usize * hgt as usize;
+        let size = h.level_bytes(fmt, level);
+        let mut level_faces = Vec::with_capacity(faces);
+        for f in 0..faces {
+            let start = offset + f * size;
+            let Some(src) = data.get(start..start + size) else {
+                bail!("file truncated in mip level {level}");
+            };
+            level_faces.push(match fmt.bc() {
+                Some(bc) => bc::decode(bc, src, w, hgt),
+                None => to_rgba(fmt, src, pixels),
+            });
+        }
+        offset += size * faces;
+        rev_out.push(Level { width: w, height: hgt, faces: level_faces });
+    }
+    rev_out.reverse();
+    Ok(rev_out)
+}
+
 /// Decodes a single mip level (0 = largest). Cheap for raw and block formats
 /// (only that level is touched); wavelet files must decode every level.
 pub fn decode_level(data: &[u8], h: &Header, level: usize) -> Result<Level> {
@@ -550,6 +596,10 @@ mod tests {
         assert_eq!(&l0.faces[0][0..4], &[3, 2, 1, 4]);
         let l1 = decode_level(&b, &h, 1).unwrap();
         assert_eq!(&l1.faces[0][0..4], &[30, 20, 10, 40]);
+        let all = decode_all_levels(&b, &h).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].faces, l0.faces);
+        assert_eq!(all[1].faces, l1.faces);
     }
 
     #[test]

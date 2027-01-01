@@ -525,22 +525,7 @@ pub(crate) fn read_iw6_material(
         if let Some((slot, idx)) = picked {
             let at = sb_table.add(idx * 28);
             if let (Some(b0), Some(b1)) = (v.u32(at), v.u32(at.add(4))) {
-                mat.state = Some(MaterialState {
-                    sort_key,
-                    src: (b0 & 15) as u8,
-                    dst: ((b0 >> 4) & 15) as u8,
-                    op: ((b0 >> 8) & 7) as u8,
-                    alpha_test: match (b0 >> 11) & 7 {
-                        2 => 1,
-                        4 => 2,
-                        6 => 3,
-                        _ => 0,
-                    },
-                    cull: ((b0 >> 14) & 3) as u8,
-                    depth_write: (b1 & 1) != 0,
-                    polygon_offset: (b1 & 0x10) != 0,
-                    technique: slot as u8,
-                });
+                mat.state = Some(MaterialState::from_packed_words(sort_key, b0, b1, slot as u8));
             }
         }
     }

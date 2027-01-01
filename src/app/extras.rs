@@ -170,7 +170,23 @@ impl App {
 
     /// Loads the active theme (a built-in or `<config_dir>/themes/<name>.json`), merges the INI colour overrides,
     /// stores it and applies it. Warnings go to the Log window.
+    pub(super) fn discover_theme_choices() -> Vec<(String, String)> {
+        let mut themes: Vec<(String, String)> = crate::theme::BUILTIN_THEMES
+            .iter()
+            .map(|(n, l)| ((*n).to_string(), (*l).to_string()))
+            .collect();
+        if let Some(dir) = crate::theme::themes_dir() {
+            for (name, _) in crate::theme::Theme::discover(&dir) {
+                if !themes.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    themes.push((name.clone(), name));
+                }
+            }
+        }
+        themes
+    }
+
     pub(super) fn refresh_theme(&mut self) {
+        self.discovered_themes = Self::discover_theme_choices();
         let (base, warnings) = crate::theme::load_active(&self.settings);
         self.theme = crate::theme::effective_theme(&base, self.settings.accent_override.then_some(self.settings.accent), &self.settings.marker_overrides);
         self.render_chrome = crate::viewer::RenderChrome::from_theme(&self.theme);
@@ -542,18 +558,7 @@ impl App {
                 ui.add(egui::Slider::new(&mut s.ui_scale, settings::SCALE_RANGE.0..=settings::SCALE_RANGE.1).step_by(0.05));
             });
             ui.separator();
-            ui.strong("Tabs & layout");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Order");
-                let order: Vec<&str> = s.tab_order.iter().map(|t| t.label()).collect();
-                ui.weak(order.join(" · "));
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Reset tab order").clicked() {
-                    s.tab_order = settings::TabId::ALL.to_vec();
-                }
-                ui.weak("drag a tab in the bar to reorder");
-            });
+            ui.strong("Workspace & layout");
             ui.horizontal(|ui| {
                 ui.label("Tab strip");
                 for (v, n) in [(settings::TabStrip::Top, "Top"), (settings::TabStrip::Bottom, "Bottom")] {
@@ -902,8 +907,11 @@ impl App {
     }
 }
 
-const SHORTCUTS: [(&str, &str); 16] = [
-    ("Ctrl+F", "search the list (images, materials, sounds)"),
+const SHORTCUTS: [(&str, &str); 19] = [
+    ("Ctrl+1..5", "switch SDK workspace (Library, World, Weapons, FX & Audio, Build & Zone)"),
+    ("Ctrl+K", "command palette"),
+    ("Ctrl+`", "toggle bottom drawer (Problems, Port Queue, Zone Diff, Log, Live Link)"),
+    ("Ctrl+F", "search the list (images, materials, models, sounds)"),
     ("Ctrl+O", "open a game folder"),
     ("Ctrl+,", "settings"),
     ("F1", "this list"),

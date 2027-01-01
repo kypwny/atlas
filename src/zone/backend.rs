@@ -187,7 +187,7 @@ impl TargetBackend for CodolBackend {
         Capabilities {
             read_zones: true,
             write_map_edits: true,
-            link_from_manifest: false,
+            link_from_manifest: true,
             validate_zone: true,
             live_link: false,
         }

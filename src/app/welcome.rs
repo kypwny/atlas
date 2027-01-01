@@ -131,12 +131,12 @@ impl App {
         });
 
         if new_project {
-            self.project_open = true;
+            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
             self.project.open_new_form(None);
         }
         if let Some(dir) = open_project {
             self.open_project(&dir);
-            self.project_open = true;
+            self.switch_workspace(crate::settings::SdkWorkspace::BuildZone);
         }
         if let Some(ff) = open_fastfile {
             self.open_fastfile(ff);

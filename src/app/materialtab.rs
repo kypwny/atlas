@@ -159,7 +159,15 @@ impl App {
     pub(super) fn poll_zone_materials(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.materials.rx else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
-        let Ok(res) = rx.try_recv() else { return };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.materials.rx = None;
+                self.materials.message = Some("Material loader worker ended unexpectedly.".into());
+                return;
+            }
+        };
         self.materials.rx = None;
         match res {
             Ok(list) => {
@@ -257,11 +265,23 @@ impl App {
             ui.separator();
             let (format, fix) = (self.settings.image_format, self.settings.normal_fix);
             let sel = self.materials.selected.as_ref().and_then(|n| all.iter().find(|m| &m.name == n).copied());
+            let mut port_mat: Option<Material> = None;
             if ui.add_enabled(sel.is_some(), egui::Button::new("Export…")).on_hover_text(format!("Writes the material as JSON and its images as {}", format.label())).clicked() {
                 if let (Some(m), Some(base)) = (sel, rfd::FileDialog::new().set_title("Folder for the material (a folder named after it is created inside)").pick_folder()) {
                     let dir = crate::export::named_dir(&base, &m.name);
                     self.finish_material_export(&[m], &dir, format, fix);
                 }
+            }
+            if ui
+                .add_enabled(sel.is_some() && self.project.workspace.is_some(), egui::Button::new("Port to Project"))
+                .on_hover_text("Copy material JSON, decoded textures, and zone_source entry into the active Atlas project")
+                .clicked()
+                && let Some(m) = sel
+            {
+                port_mat = Some(m.clone());
+            }
+            if let Some(m) = port_mat {
+                self.port_material_into_project(&m);
             }
             if ui.add_enabled(!self.materials.visible.is_empty(), egui::Button::new(format!("Export {} shown…", self.materials.visible.len()))).clicked() {
                 if let Some(base) = rfd::FileDialog::new().set_title("Folder for the materials (a \"materials\" folder is created inside)").pick_folder() {
@@ -297,10 +317,10 @@ impl App {
                         ui.weak(format!("{:<9}", semantic_name(t.semantic)));
                         match &t.image {
                             Some(img) => {
-                                if ui.link(img).on_hover_text("Show in the Images tab").clicked() {
+                                if ui.link(img).on_hover_text("Show in the Images mode").clicked() {
                                     self.filters.text = img.clone();
                                     self.applied = None;
-                                    self.tab = crate::settings::TabId::Images;
+                                    self.set_active_tab(crate::settings::TabId::Images);
                                 }
                             }
                             None => {
@@ -318,17 +338,57 @@ impl App {
             }
         }));
         let row_h = crate::app::assetlist::row_height(ui);
+        let mut ctx_port: Option<Material> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, self.materials.visible.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for k in range {
                 let Some(&mi) = self.materials.visible.get(k) else { continue };
                 let Some(&m) = all.get(mi) else { continue };
                 let text = format!("{:<54} {} images  {}", m.name, image_count(m), m.render.map_or(String::new(), |r| r.describe()));
-                if ui.selectable_label(self.materials.selected.as_deref() == Some(m.name.as_str()), egui::RichText::new(text).monospace()).clicked() {
+                let resp = ui.selectable_label(self.materials.selected.as_deref() == Some(m.name.as_str()), egui::RichText::new(text).monospace());
+                if resp.clicked() {
                     self.materials.selected = Some(m.name.clone());
                 }
+                resp.context_menu(|ui| {
+                    if ui.button("Copy Name").clicked() {
+                        ui.ctx().copy_text(m.name.clone());
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(self.project.workspace.is_some(), egui::Button::new("Port to Project"))
+                        .clicked()
+                    {
+                        ctx_port = Some(m.clone());
+                        ui.close();
+                    }
+                });
             }
         });
+        if let Some(m) = ctx_port {
+            self.port_material_into_project(&m);
+        }
+    }
+
+    fn port_material_into_project(&mut self, m: &Material) {
+        let Some(ws) = &self.project.workspace else { return };
+        let ifs = self.root.as_deref().and_then(crate::ifs::IfsStore::shared);
+        match crate::porting::port_material_to_project(ws, m, self.catalog.as_deref(), ifs.as_deref()) {
+            Ok(rep) => {
+                let msg = format!(
+                    "Ported {} ({} image(s) written, {} missing, {} manifest entry added)",
+                    m.name, rep.images_ported, rep.images_missing, rep.manifest_entries_added
+                );
+                log::log(format!("porting: {msg}"));
+                self.materials.message = Some(msg.clone());
+                self.refresh_ported_materials();
+                self.toast(super::ToastKind::Ok, msg);
+            }
+            Err(e) => {
+                let msg = format!("Port failed: {e:#}");
+                self.materials.message = Some(msg.clone());
+                self.toast(super::ToastKind::Error, msg);
+            }
+        }
     }
 
     fn finish_material_export(&mut self, mats: &[&Material], dir: &Path, format: imgexport::ImageFormat, fix: imgexport::NormalFix) {

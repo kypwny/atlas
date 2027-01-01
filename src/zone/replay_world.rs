@@ -199,8 +199,23 @@ impl<'a> Replay<'a> {
         if self.rd32(d + 32 - s) != 0 {
             let images = self.bytes(count, 8, 4)?;
             for i in 0..count as usize {
+                let mut pair = [None; 2];
                 for j in 0..2 {
-                    self.asset_reference(self.rd32(images + i * 8 + 4 * j), Kind::Image)?;
+                    let r = self.rd32(images + i * 8 + 4 * j);
+                    self.rec.g_image_start = -1;
+                    self.asset_reference(r, Kind::Image)?;
+                    if self.apply && r != 0 {
+                        pair[j] = if r >= INSERT {
+                            (self.rec.g_image_start >= 0).then_some(self.rec.g_image_start as usize)
+                        } else {
+                            self.rec.aliases.get(&(10, r)).copied()
+                        };
+                    }
+                }
+                if self.apply
+                    && let Some(w) = self.rec.world.as_mut()
+                {
+                    w.lightmaps.push((pair[0], pair[1]));
                 }
             }
         }
@@ -375,6 +390,12 @@ impl<'a> Replay<'a> {
         let d = h + self.late() + 564;
         let models = self.rd32(p);
         let surfaces = self.rd32(h + 16);
+        let static_surfs = self.rd32(p + 4) as usize;
+        if self.apply
+            && let Some(w) = self.rec.world.as_mut()
+        {
+            w.static_surface_count = Some(static_surfs);
+        }
         let sorted = self.rd32(p + 4) as u64 + self.rd32(p + 8) as u64;
         if models > i32::MAX as u32 || surfaces > i32::MAX as u32 || sorted > u32::MAX as u64 {
             return Err(self.fail("dpvs counts"));

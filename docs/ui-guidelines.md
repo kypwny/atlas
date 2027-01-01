@@ -26,20 +26,22 @@ Every screen lives inside the exact same **four-zone shell**:
 ┌────────────────────────────────────────────────────────────────┐
 │ 1. Menu Bar      File · Edit · View · Project · Tools · Help   │  slim, 1 row, never wraps
 ├────────────────────────────────────────────────────────────────┤
-│ 2. Tab Strip     Workspaces / Tabs         | Context toggles   │  navigation only
+│ 2. Workspace Bar Library · World · Weapons · FX & Audio · Build│  5 SDK workspaces + mode pills
 ├───────────────┬───────────────────────────────┬────────────────┤
 │ 3. Left Panel │     Central Canvas / Grid     │  Right Panel   │  resizable, fixed outer rect
 │   (Outliner/  │    (3D Viewport or Content)   │  (Inspector /  │  (never shrinks on empty/busy)
 │    Browser)   │                               │   Properties)  │
 ├───────────────┴───────────────────────────────┴────────────────┤
+│ 3b. Bottom Drawer (Ctrl+`, optional)  Problems · Port · Diff   │  collapsible diagnostics dock
+├────────────────────────────────────────────────────────────────┤
 │ 4. Footer Bar    Status / Progress   ·  Engine · Path · Pills  │  1 row, truncated, never wraps
 └────────────────────────────────────────────────────────────────┘
 ```
 
 1. **Menu Bar (`src/app/menubar.rs`):** Global commands only (`File`, `Edit`, `View`, `Project`, `Tools`, `Help`). Never duplicate status badges here. Never wrap onto two lines.
-2. **Tab Strip (`src/app.rs`):** Workspace/tab navigation plus at most the active tab's panel-visibility toggles (`Details`, `Zones`). Global actions (`Open`, `Rescan`, `Settings`, `Pack IWD`, `Help`) are **forbidden** in the tab strip.
-3. **Central Workbench:** When no game folder or project is open, render the **Welcome / Start screen** (`src/app/welcome.rs`). Never drop users into an empty broken grid or a blank `"Open a folder first."` label.
-4. **Footer Status Bar (`src/app.rs`):** Single-row, fixed height (`ui.spacing().interact_size.y`), text truncated cleanly. Left side: active tab status + background progress bar/spinner. Right side: active engine/version badge, active folder path, and status/drawer pills (`Project`, `Games`, `Log`, future `Validation` & `Live Link`).
+2. **Workspace Bar (`src/app.rs`):** Top-level navigation across the **5 SDK Workspaces** (`Ctrl+1..5`: **`Library`**, **`World`**, **`Weapons`**, **`FX & Audio`**, **`Build & Zone`**) plus the active workspace's sub-mode pills and panel-visibility toggles (`Details`, `Zones`, `Drawer`). Global actions (`Open`, `Rescan`, `Settings`, `Pack IWD`, `Help`) are **forbidden** in the workspace bar.
+3. **Central Workbench & Collapsible Bottom Drawer (`Ctrl+\``):** When no game folder or project is open, render the **Welcome / Start screen** (`src/app/welcome.rs`). Never drop users into an empty broken grid or a blank `"Open a folder first."` label. An optional collapsible Bottom Drawer (`Problems`, `Port Queue`, `Zone Diff`, `Log`) docks cleanly above the footer without displacing the outer shell.
+4. **Footer Status Bar (`src/app.rs`):** Single-row, fixed height (`ui.spacing().interact_size.y`), text truncated cleanly. Left side: active tab status + background progress bar/spinner. Right side: active engine/version badge, active folder path, and status/drawer pills (`Build & Zone`, `Games`, `Drawer` / `Log`, `Live Link`).
 
 **Single-source-of-truth rule:** Any action or badge may live in **one** primary chrome location. Do not show the same button/pill simultaneously in the menu bar, tab strip, and footer.
 

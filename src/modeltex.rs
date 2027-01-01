@@ -26,10 +26,12 @@ pub fn decode_iwi_bytes(name: &str, data: &[u8]) -> Result<TexImage> {
     if header.map_type() != iwi::MapType::Tex2D && header.map_type() != iwi::MapType::Cube {
         bail!("{name}: unsupported texture type");
     }
-    let mut mips = Vec::with_capacity(header.mip_count());
-    for level in 0..header.mip_count() {
-        let l = iwi::decode_level(data, &header, level)?;
-        mips.push(MipLevel { width: l.width, height: l.height, rgba: l.faces.into_iter().next().unwrap() });
+    let levels = iwi::decode_all_levels(data, &header)?;
+    let mut mips = Vec::with_capacity(levels.len());
+    for l in levels {
+        if let Some(rgba) = l.faces.into_iter().next() {
+            mips.push(MipLevel { width: l.width, height: l.height, rgba });
+        }
     }
     Ok(TexImage { mips, clamp_u: header.flags & 0x10 != 0, clamp_v: header.flags & 0x20 != 0 })
 }

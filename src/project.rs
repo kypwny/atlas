@@ -1040,6 +1040,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         Some("init") => cli_init(&args[1..]),
         Some("info") => cli_info(&args[1..]),
         Some("check") => cli_check(&args[1..]),
+        Some("check-closure") => cli_check_closure(&args[1..]),
         Some("add-source") => cli_add_source(&args[1..]),
         Some("add-target") => cli_add_target(&args[1..]),
         Some("build") => cli_build(&args[1..]),
@@ -1051,6 +1052,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
              atlas --project init DIR [--name NAME] [--target codol-3.19|codol-qa|iw3|iw4|iw5|t6] [--base-game PATH] [--stage-dir PATH]\n  \
              atlas --project info [DIR]\n  \
              atlas --project check [DIR]\n  \
+             atlas --project check-closure [DIR] [TARGET]\n  \
              atlas --project lint-gsc [DIR]\n  \
              atlas --project add-source [DIR] ID GAME PATH\n  \
              atlas --project add-target [DIR] NAME [--kind mod|map|pack] [--manifest PATH] [--map PATH] [--base-zone ZONE] [--iwd]\n  \
@@ -1059,6 +1061,33 @@ pub fn run_cli(args: &[String]) -> Result<()> {
              atlas --project import IN.atlasproj DEST_DIR [--force]"
         ),
     }
+}
+
+fn cli_check_closure(args: &[String]) -> Result<()> {
+    let mut dir: Option<&str> = None;
+    let mut target: Option<&str> = None;
+    for a in args {
+        if a.starts_with('-') {
+            bail!("unknown option for --project check-closure: {a}");
+        }
+        if dir.is_none() && Path::new(a).join(PROJECT_FILE).is_file() {
+            dir = Some(a);
+        } else if target.is_none() {
+            target = Some(a);
+        } else {
+            bail!("unexpected argument for --project check-closure: {a}");
+        }
+    }
+    let ws = open_or_discover(dir)?;
+    let report = crate::zone::linker::check_closure(&ws, target)?;
+    println!("{}", report.summary());
+    if !report.validation.is_ok() {
+        bail!(
+            "closure check failed with {} error(s)",
+            report.validation.errors()
+        );
+    }
+    Ok(())
 }
 
 fn cli_lint_gsc(args: &[String]) -> Result<()> {

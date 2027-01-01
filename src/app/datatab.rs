@@ -37,6 +37,10 @@ pub(super) struct DataState {
     filtered_tables: Vec<String>,
     filtered_files: Vec<String>,
     filtered_strings: Vec<String>,
+    /// Editable text buffer for the selected rawfile (`.gsc`, `.csc`, `.vision`, `.csv`, `.menu`).
+    edit_for: Option<String>,
+    edit_buf: String,
+    lint_summary: Option<String>,
 }
 
 fn grid(ui: &mut egui::Ui, t: &Table, limit: usize) {
@@ -85,7 +89,15 @@ impl App {
     pub(super) fn poll_data(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.data.rx else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        let Ok(result) = rx.try_recv() else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.data.rx = None;
+                self.data.message = Some("Data loader worker ended unexpectedly.".into());
+                return;
+            }
+        };
         self.data.rx = None;
         match result {
             Ok(d) => {
@@ -230,10 +242,80 @@ impl App {
                         }
                     });
                     if let Some(f) = self.data.selected.as_ref().and_then(|n| data.rawfiles.get(n)) {
-                        cols[1].weak(format!("{} - from {}", f.name, f.zone));
-                        let text = String::from_utf8_lossy(&f.bytes[..f.bytes.len().min(60_000)]).into_owned();
+                        if self.data.edit_for.as_deref() != Some(f.name.as_str()) {
+                            self.data.edit_for = Some(f.name.clone());
+                            self.data.edit_buf = String::from_utf8_lossy(&f.bytes[..f.bytes.len().min(120_000)]).into_owned();
+                            self.data.lint_summary = None;
+                        }
+                        let is_script = f.name.to_ascii_lowercase().ends_with(".gsc")
+                            || f.name.to_ascii_lowercase().ends_with(".csc");
+                        let has_proj = self.project.workspace.is_some();
+                        cols[1].horizontal_wrapped(|ui| {
+                            ui.weak(format!("{} · {}", f.name, f.zone));
+                            if is_script && ui.small_button("Lint GSC").clicked() {
+                                let rep = crate::gsc::lint_gsc(
+                                    std::path::Path::new(&f.name),
+                                    &self.data.edit_buf,
+                                    crate::gsc::GscDialect::Codol319,
+                                );
+                                if rep.diagnostics.is_empty() {
+                                    self.data.lint_summary = Some("[OK] 0 syntax/lint issues".into());
+                                } else {
+                                    let lines: Vec<String> = rep
+                                        .diagnostics
+                                        .iter()
+                                        .take(8)
+                                        .map(|d| format!("L{}: {}", d.line, d.message))
+                                        .collect();
+                                    self.data.lint_summary = Some(format!(
+                                        "{} error(s), {} warning(s):\n{}",
+                                        rep.errors(),
+                                        rep.warnings(),
+                                        lines.join("\n")
+                                    ));
+                                }
+                            }
+                            if has_proj
+                                && ui
+                                    .small_button("Save to Project raw/")
+                                    .on_hover_text("Write edited override into active project's raw/ folder")
+                                    .clicked()
+                                && let Some(ws) = &self.project.workspace
+                            {
+                                let rel = f.name.replace('\\', "/");
+                                let rel = rel.trim_start_matches('/');
+                                if !rel.contains("..") {
+                                    let dest = ws.root.join(&ws.project.paths.raw).join(rel);
+                                    let res = dest
+                                        .parent()
+                                        .map_or(Ok(()), std::fs::create_dir_all)
+                                        .and_then(|()| std::fs::write(&dest, self.data.edit_buf.as_bytes()));
+                                    match res {
+                                        Ok(()) => self.data.message = Some(format!("Saved override -> {}", dest.display())),
+                                        Err(e) => self.data.message = Some(format!("Save failed: {e}")),
+                                    }
+                                }
+                            }
+                            if ui.small_button("Save As…").clicked()
+                                && let Some(out) = rfd::FileDialog::new()
+                                    .set_file_name(f.name.rsplit(['/', '\\']).next().unwrap_or("rawfile.txt"))
+                                    .save_file()
+                            {
+                                match std::fs::write(&out, self.data.edit_buf.as_bytes()) {
+                                    Ok(()) => self.data.message = Some(format!("Saved -> {}", out.display())),
+                                    Err(e) => self.data.message = Some(format!("Save failed: {e}")),
+                                }
+                            }
+                        });
+                        if let Some(lint) = &self.data.lint_summary {
+                            cols[1].label(egui::RichText::new(lint).monospace().small());
+                        }
                         egui::ScrollArea::both().id_salt("data-file-text").auto_shrink([false, false]).show(&mut cols[1], |ui| {
-                            ui.label(egui::RichText::new(text).monospace());
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.data.edit_buf)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY),
+                            );
                         });
                     }
                 });
